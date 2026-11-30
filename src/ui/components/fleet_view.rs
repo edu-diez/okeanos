@@ -2,6 +2,7 @@
 //!
 //! Per tui-design.md §5: right-rail panel for multi-agent delegation monitoring.
 
+use super::{ListHits, WHEEL_LINES, move_selection, wrap_text};
 use crate::events::{Event, SubAgentComplete, SubAgentError, SubAgentProgress};
 use crate::ui::theme::{SemanticRole, Theme};
 use ratatui::{
@@ -12,7 +13,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -46,6 +47,9 @@ pub struct RenderedSubAgent {
 pub struct FleetView {
     agents: HashMap<String, RenderedSubAgent>,
     list_state: ListState,
+    hits: ListHits,
+    /// Ids of sub-agents whose full message is shown.
+    detailed: HashSet<String>,
     theme: Arc<Theme>,
     reduced_motion: bool,
     spinner_frame: usize,
@@ -59,6 +63,8 @@ impl FleetView {
         Self {
             agents: HashMap::new(),
             list_state: ListState::default(),
+            hits: ListHits::default(),
+            detailed: HashSet::new(),
             theme,
             reduced_motion,
             spinner_frame: 0,
@@ -177,10 +183,60 @@ impl FleetView {
         }
     }
 
+    /// Sub-agents in a stable order (oldest first), matching the rendered list.
+    fn ordered_agents(&self) -> Vec<&RenderedSubAgent> {
+        let mut agents: Vec<_> = self.agents.values().collect();
+        agents.sort_by(|a, b| {
+            a.started_at
+                .cmp(&b.started_at)
+                .then_with(|| a.subagent_id.cmp(&b.subagent_id))
+        });
+        agents
+    }
+
+    /// Forget mouse regions (panel not drawn this frame).
+    pub fn clear_hits(&mut self) {
+        self.hits.clear();
+    }
+
+    /// Handle a mouse event. Wheel scrolls the list; a left click selects a sub-agent
+    /// and shows/hides its full message. Returns true if the pointer was over this panel.
+    pub fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) -> bool {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        if !self.hits.contains(mouse.column, mouse.row) {
+            return false;
+        }
+        match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                move_selection(&mut self.list_state, self.agents.len(), -WHEEL_LINES)
+            }
+            MouseEventKind::ScrollDown => {
+                move_selection(&mut self.list_state, self.agents.len(), WHEEL_LINES)
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some((idx, _)) = self.hits.item_at(mouse.column, mouse.row)
+                    && let Some(id) = self
+                        .ordered_agents()
+                        .get(idx)
+                        .map(|a| a.subagent_id.clone())
+                {
+                    self.list_state.select(Some(idx));
+                    if !self.detailed.remove(&id) {
+                        self.detailed.insert(id);
+                    }
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
     /// Get the currently selected sub-agent ID.
     pub fn selected_subagent(&self) -> Option<String> {
         let idx = self.list_state.selected()?;
-        self.agents.keys().nth(idx).cloned()
+        self.ordered_agents()
+            .get(idx)
+            .map(|a| a.subagent_id.clone())
     }
 
     /// Select next sub-agent.
@@ -245,11 +301,20 @@ impl FleetView {
         // Build list items - extract needed values first to avoid borrow issues
         let spinner_frame = self.spinner_frame;
         let theme = self.theme.clone();
-        let agents: Vec<_> = self.agents.values().cloned().collect();
+        let agents: Vec<_> = self.ordered_agents().into_iter().cloned().collect();
+        let wrap_width = inner.width.saturating_sub(6) as usize;
         let items: Vec<ListItem> = agents
             .iter()
-            .map(|agent| Self::render_agent_item_static(agent, spinner_frame, &theme))
+            .map(|agent| {
+                let detail = if self.detailed.contains(&agent.subagent_id) {
+                    wrap_text(&agent.message, wrap_width)
+                } else {
+                    Vec::new()
+                };
+                Self::render_agent_item_static(agent, spinner_frame, &theme, detail)
+            })
             .collect();
+        let heights: Vec<usize> = items.iter().map(ListItem::height).collect();
 
         let list = List::new(items)
             .style(theme.style(SemanticRole::CanvasBg))
@@ -257,6 +322,7 @@ impl FleetView {
             .highlight_symbol("► ");
 
         ratatui::widgets::StatefulWidget::render(list, inner, buf, &mut self.list_state);
+        self.hits.record(inner, self.list_state.offset(), heights);
     }
 
     /// Render a single agent item (static to avoid borrow issues).
@@ -264,6 +330,7 @@ impl FleetView {
         agent: &'a RenderedSubAgent,
         spinner_frame: usize,
         theme: &Arc<Theme>,
+        detail: Vec<String>,
     ) -> ListItem<'a> {
         let status_icon = match agent.status {
             SubAgentStatus::Starting => "⏳",
@@ -323,7 +390,15 @@ impl FleetView {
             Span::styled(&agent.message, theme.style(SemanticRole::CanvasFg)),
         ]);
 
-        ListItem::new(line)
+        let mut lines = vec![line];
+        lines.extend(detail.into_iter().map(|text| {
+            Line::from(vec![
+                Span::raw("    "),
+                Span::styled(text, theme.style(SemanticRole::CanvasFg)),
+            ])
+        }));
+
+        ListItem::new(lines)
     }
 
     /// Get the number of active sub-agents.
@@ -357,6 +432,21 @@ mod tests {
         fleet.add_subagent("subagent-1".to_string(), "coder".to_string(), 1);
         assert_eq!(fleet.len(), 1);
         assert!(fleet.list_state.selected().is_some());
+    }
+
+    #[test]
+    fn test_fleet_view_mouse_click_selects_and_shows_message() {
+        use crate::ui::components::test_util::click;
+        let mut fleet = FleetView::new(Theme::default_dark());
+        fleet.add_subagent("subagent-1".to_string(), "coder".to_string(), 1);
+        fleet.add_subagent("subagent-2".to_string(), "tester".to_string(), 1);
+        let area = RRect::new(0, 0, 60, 10);
+        fleet.render(area, &mut Buffer::empty(area));
+
+        // Content starts at (1, 1); one row per collapsed agent.
+        assert!(fleet.handle_mouse(click(5, 2)));
+        assert_eq!(fleet.selected_subagent().as_deref(), Some("subagent-2"));
+        assert!(fleet.detailed.contains("subagent-2"));
     }
 
     #[test]

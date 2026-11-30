@@ -95,18 +95,20 @@ pub struct ProjectContext {
     pub project_root: Option<PathBuf>,
 }
 
-/// User-level okeanos directory (`$XDG_CONFIG_HOME/okeanos` or `~/.config/okeanos`).
+/// User-level okeanos directory: `$XDG_CONFIG_HOME/okeanos`, else `~/.config/okeanos`
+/// (`%USERPROFILE%\.config\okeanos` on Windows, where `HOME` is usually unset).
 pub fn user_config_dir() -> Option<PathBuf> {
-    let base = std::env::var("XDG_CONFIG_HOME")
-        .ok()
+    let base = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
         .or_else(|| {
-            std::env::var("HOME")
-                .ok()
+            std::env::var_os("HOME")
                 .filter(|s| !s.is_empty())
-                .map(|h| format!("{h}/.config"))
+                .map(PathBuf::from)
+                .or_else(dirs::home_dir)
+                .map(|h| h.join(".config"))
         })?;
-    Some(Path::new(&base).join("okeanos"))
+    Some(base.join("okeanos"))
 }
 
 /// Project-scoped memory directory.

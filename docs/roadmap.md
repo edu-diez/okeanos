@@ -2,7 +2,7 @@
 
 Where okeanos is, how work is organized, and what is next. For the full release history see [CHANGELOG.md](../CHANGELOG.md); for requirements see [design/product-spec.md](design/product-spec.md).
 
-**Current version:** `0.27.0` (pre-1.0: any minor release may contain breaking changes).
+**Current version:** `0.28.0` (pre-1.0: any minor release may contain breaking changes).
 
 ## How we work
 

@@ -3,6 +3,7 @@
 //! Uses ratatui + crossterm; themes from assets/themes/.
 //! Consumes the same event stream that headless/RPC mode emits (tui-design.md §7).
 
+pub mod clipboard;
 pub mod components;
 pub mod layout;
 pub mod theme;
@@ -10,8 +11,9 @@ pub mod theme;
 use crate::events::{Event, EventReceiver, EventSender, event_channel};
 use crate::ui::components::welcome_screen::WelcomeAction;
 use crate::ui::components::{
-    ApprovalModal, CommandAction, CommandPalette, ConfigModal, ConfigModalResult, ConversationPane,
-    FleetView, InputComposer, LogTailPanel, StatusBar, TodoPanel, ToolPanel, WelcomeScreen,
+    ApprovalModal, CommandAction, CommandPalette, ComposerMouse, ConfigModal, ConfigModalResult,
+    ConversationPane, FleetView, InputComposer, LogTailPanel, StatusBar, TodoPanel, ToolPanel,
+    WelcomeScreen,
 };
 use crate::ui::layout::LayoutRects;
 
@@ -54,6 +56,7 @@ pub struct TerminalApp {
     pub approval_modal: ApprovalModal,
     pub command_palette: CommandPalette,
     pub input_composer: InputComposer,
+    pub clipboard: clipboard::Clipboard,
     pub welcome_screen: WelcomeScreen,
     pub config_modal: ConfigModal,
     pub config_modal_tx: mpsc::Sender<ConfigModalResult>,
@@ -88,6 +91,8 @@ pub struct TerminalApp {
     pub pending_decision: Option<crate::harness::react::LoopDecision>,
     /// Whether a provider is configured (from config load or config save)
     pub provider_configured: bool,
+    /// Set when the configuration modal saved a provider (see `take_provider_reload`).
+    provider_reload_requested: bool,
     /// Shutdown sender for the current turn (to interrupt model generation)
     pub turn_shutdown_tx: Option<mpsc::Sender<()>>,
 }
@@ -122,6 +127,7 @@ impl TerminalApp {
             .map_err(|e| anyhow::anyhow!("failed to enter alternate screen: {}", e))?;
         crossterm::execute!(io::stdout(), crossterm::event::EnableMouseCapture)
             .map_err(|e| anyhow::anyhow!("failed to enable mouse capture: {}", e))?;
+        set_bracketed_paste(true);
 
         // Get initial terminal size
         let size = terminal
@@ -188,6 +194,7 @@ impl TerminalApp {
             approval_modal,
             command_palette,
             input_composer,
+            clipboard: clipboard::Clipboard::new(),
             welcome_screen,
             config_modal,
             config_modal_tx,
@@ -214,6 +221,7 @@ impl TerminalApp {
             turn_in_progress: false,
             pending_decision: None,
             provider_configured: false,
+            provider_reload_requested: false,
             turn_shutdown_tx: None,
         })
     }
@@ -293,9 +301,17 @@ impl TerminalApp {
     /// Handle a config save event: mark provider configured and update UI.
     pub fn on_config_saved(&mut self, _saved: &crate::events::ConfigSaved) {
         self.provider_configured = true;
+        self.provider_reload_requested = true;
         self.welcome_screen.set_config_status(true, None);
+        self.welcome_screen.hide();
         self.input_composer
             .set_placeholder("Type your prompt…".to_string());
+    }
+
+    /// Whether a provider was saved since the last call; the owner of the ReAct loop
+    /// should then reload the configuration and swap in the new model.
+    pub fn take_provider_reload(&mut self) -> bool {
+        std::mem::take(&mut self.provider_reload_requested)
     }
 
     /// Check if welcome screen is visible.
@@ -345,7 +361,7 @@ impl TerminalApp {
                         saved.model.clone(),
                         saved.base_url.clone(),
                     ));
-                    self.on_config_saved(&saved);
+                    // `handle_events` applies the event (`on_config_saved`) on the next pass.
                 }
                 ConfigModalResult::Cancelled => {
                     // Modal cancelled, no state change needed
@@ -364,39 +380,12 @@ impl TerminalApp {
         self.theme_manager.current()
     }
 
-    /// Handle events from the ReAct loop (public version for external loop).
-    pub async fn handle_events_from_loop<M: crate::model::Model>(
-        &mut self,
-        _loop_: &mut crate::harness::react::ReactLoop<M>,
-    ) {
-        // Process events from the loop's event channel
-        while let Ok(event) = self.event_rx.try_recv() {
-            // Update components
-            self.conversation.handle_event(&event);
-            self.tool_panel.handle_event(&event);
-            self.todo_panel.handle_event(&event);
-            self.fleet_view.handle_event(&event);
-            self.log_tail.handle_event(&event);
-            self.input_composer.handle_event(&event);
-
-            // Update status bar
-            if let Event::Status(status) = &event {
-                self.status_bar.update(status.clone());
-            }
-
-            // Show approval modal
-            if let Event::ApprovalRequest(req) = &event {
-                self.approval_modal.show(req.clone());
-            }
-
-            // Handle typing indicator for streaming
-            if let Event::Token(_) = &event {
-                self.conversation.set_typing_indicator(false);
-            }
-        }
-
-        // Also check for command palette actions
-        if let Ok(action) = self.palette_rx.try_recv() {
+    /// Drain pending harness events and command-palette actions into the UI. For callers
+    /// that own the ReAct loop themselves (the interactive mode), once per frame.
+    pub async fn process_pending(&mut self) {
+        self.config_modal.poll_models();
+        self.handle_events().await;
+        while let Ok(action) = self.palette_rx.try_recv() {
             self.handle_command_action(action).await;
         }
     }
@@ -449,6 +438,7 @@ impl TerminalApp {
 
     /// Cleanup terminal state.
     pub fn cleanup(&mut self) -> Result<()> {
+        set_bracketed_paste(false);
         crossterm::execute!(io::stdout(), crossterm::event::DisableMouseCapture)?;
         crossterm::execute!(io::stdout(), crossterm::terminal::LeaveAlternateScreen)?;
         crossterm::terminal::disable_raw_mode()?;
@@ -461,12 +451,18 @@ impl TerminalApp {
         while self.running {
             // Handle crossterm events
             if event::poll(Duration::from_millis(16))? {
-                if let CrosstermEvent::Key(key) = event::read()? {
-                    if self.handle_key(key).await? {
-                        continue;
+                match event::read()? {
+                    CrosstermEvent::Key(key)
+                        if key.kind != crossterm::event::KeyEventKind::Release =>
+                    {
+                        if self.handle_key(key).await? {
+                            continue;
+                        }
                     }
-                } else if let CrosstermEvent::Resize(w, h) = event::read()? {
-                    self.handle_resize(w, h)?;
+                    CrosstermEvent::Mouse(mouse) => self.handle_mouse(mouse).await,
+                    CrosstermEvent::Paste(text) => self.handle_paste(&text),
+                    CrosstermEvent::Resize(w, h) => self.handle_resize(w, h)?,
+                    _ => {}
                 }
             }
 
@@ -544,6 +540,94 @@ impl TerminalApp {
 
         // Mark turn as in progress
         self.set_turn_in_progress(true);
+    }
+
+    /// Handle pasted text (bracketed paste). Goes to the overlay that takes text, else the
+    /// composer when it is accepting input.
+    pub fn handle_paste(&mut self, text: &str) {
+        if self.config_modal.is_visible() {
+            self.config_modal.paste(text);
+        } else if !self.welcome_screen.is_visible()
+            && !self.approval_modal.is_visible()
+            && !self.command_palette.is_visible()
+            && !self.turn_in_progress
+        {
+            self.input_composer.paste(text);
+        }
+    }
+
+    /// Handle a mouse event. Routing mirrors `handle_key`: overlays capture input first;
+    /// otherwise the wheel scrolls the conversation.
+    pub async fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) {
+        use crossterm::event::MouseEventKind;
+
+        if self.config_modal.is_visible() {
+            self.config_modal.handle_mouse(mouse);
+            return;
+        }
+
+        if self.welcome_screen.is_visible() {
+            if self.welcome_screen.handle_mouse(mouse) == Some(WelcomeAction::ConfigureProvider) {
+                self.open_config_modal();
+            }
+            return;
+        }
+
+        if self.approval_modal.is_visible() {
+            let id = self.approval_modal.request().map(|r| r.id.clone());
+            if let (Some(id), Some(decision)) = (id, self.approval_modal.handle_mouse(mouse)) {
+                let _ = self
+                    .approval_tx
+                    .send(crate::events::Approval { id, decision })
+                    .await;
+            }
+            return;
+        }
+
+        if self.command_palette.is_visible() {
+            self.command_palette.handle_mouse(mouse);
+            return;
+        }
+
+        // The composer sits over the bottom of the conversation, so it goes first.
+        match self.input_composer.handle_mouse(mouse) {
+            ComposerMouse::Ignored => {}
+            ComposerMouse::Handled => return,
+            ComposerMouse::Copy(text) => {
+                let (level, message) = match self.clipboard.set_text(&text) {
+                    Ok(()) => (
+                        crate::events::LogLevel::Info,
+                        format!("Copied {} characters", text.chars().count()),
+                    ),
+                    Err(e) => (crate::events::LogLevel::Warn, e),
+                };
+                self.emit_log(level, message).await;
+                return;
+            }
+            ComposerMouse::Paste => {
+                if let Some(text) = self.clipboard.get_text() {
+                    self.input_composer.paste(&text);
+                }
+                return;
+            }
+        }
+
+        // Right-rail panels next: in stacked layouts they are drawn over the conversation.
+        if self.tool_panel.handle_mouse(mouse)
+            || self.todo_panel.handle_mouse(mouse)
+            || self.fleet_view.handle_mouse(mouse)
+            || self.log_tail.handle_mouse(mouse)
+            || self.conversation.handle_mouse(mouse)
+        {
+            return;
+        }
+
+        // Wheel elsewhere (header, composer, status bar) still scrolls the conversation.
+        match mouse.kind {
+            MouseEventKind::ScrollUp => self.conversation.scroll_up(),
+            MouseEventKind::ScrollDown => self.conversation.scroll_down(),
+            _ => {}
+        }
     }
 
     /// Handle a key event.
@@ -627,13 +711,11 @@ impl TerminalApp {
 
         // If modal is visible, handle modal keys first
         if self.approval_modal.is_visible() {
-            if let Some(decision) = self.approval_modal.handle_key(key) {
+            let id = self.approval_modal.request().map(|r| r.id.clone());
+            if let (Some(id), Some(decision)) = (id, self.approval_modal.handle_key(key)) {
                 let _ = self
                     .approval_tx
-                    .send(crate::events::Approval {
-                        id: self.approval_modal.request().unwrap().id.clone(),
-                        decision,
-                    })
+                    .send(crate::events::Approval { id, decision })
                     .await;
             }
             return Ok(true);
@@ -774,6 +856,7 @@ impl TerminalApp {
                     });
                 }
             }
+            CommandAction::Config => self.open_config_modal(),
             CommandAction::Custom(_) => {}
         }
     }
@@ -875,6 +958,13 @@ impl TerminalApp {
         theme: &Theme,
     ) {
         let area = frame.area();
+
+        // Panels re-register their mouse regions when drawn; drop last frame's.
+        conversation.clear_hits();
+        tool_panel.clear_hits();
+        todo_panel.clear_hits();
+        fleet_view.clear_hits();
+        log_tail.clear_hits();
 
         // Always render main layout regions (input composer always visible)
         if layout.has_right_rail() {
@@ -1099,9 +1189,27 @@ impl TerminalApp {
         crossterm::terminal::enable_raw_mode()?;
         crossterm::execute!(io::stdout(), crossterm::terminal::EnterAlternateScreen)?;
         crossterm::execute!(io::stdout(), crossterm::event::EnableMouseCapture)?;
+        set_bracketed_paste(true);
         self.suspended = false;
         Ok(())
     }
+}
+
+/// Ask the terminal to deliver a paste as one `Event::Paste` instead of keystrokes, so
+/// newlines in pasted text don't submit the prompt. Skipped on Windows: the console API
+/// would deliver the bracket markers as key presses. There the composer detects pastes by
+/// key timing instead. Failure is harmless (the terminal just sends keystrokes).
+fn set_bracketed_paste(enable: bool) {
+    #[cfg(not(windows))]
+    {
+        let _ = if enable {
+            crossterm::execute!(io::stdout(), crossterm::event::EnableBracketedPaste)
+        } else {
+            crossterm::execute!(io::stdout(), crossterm::event::DisableBracketedPaste)
+        };
+    }
+    #[cfg(windows)]
+    let _ = enable;
 }
 
 impl Drop for TerminalApp {

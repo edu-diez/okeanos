@@ -3,6 +3,7 @@
 //! Shows name chip (tool color), arguments as scrollable mono-data with key/string coloring,
 //! result block (expandable), status badge (pending → ok/error), retry counter.
 
+use super::{ListHits, move_selection};
 use crate::events::{Event, ToolCall, ToolCallStatus, ToolResult};
 use crate::ui::theme::{SemanticRole, Theme};
 use ratatui::{
@@ -23,9 +24,13 @@ const LIVE_TAIL_LINES: usize = 8;
 pub struct ToolPanel {
     tool_calls: HashMap<String, RenderedToolCall>,
     tool_results: HashMap<String, RenderedToolResult>,
+    /// Insertion order of call/result ids, so the list is stable between frames.
+    call_order: Vec<String>,
+    result_order: Vec<String>,
     /// Live output of still-running calls, keyed by call id.
     live_output: HashMap<String, String>,
     list_state: ListState,
+    hits: ListHits,
     theme: Arc<Theme>,
     reduced_motion: bool,
     spinner_frame: usize,
@@ -50,8 +55,11 @@ impl ToolPanel {
         Self {
             tool_calls: HashMap::new(),
             tool_results: HashMap::new(),
+            call_order: Vec::new(),
+            result_order: Vec::new(),
             live_output: HashMap::new(),
             list_state: ListState::default(),
+            hits: ListHits::default(),
             theme,
             reduced_motion,
             spinner_frame: 0,
@@ -74,13 +82,19 @@ impl ToolPanel {
     pub fn handle_event(&mut self, event: &Event) {
         match event {
             Event::ToolCall(call) => {
-                self.tool_calls.insert(
-                    call.id.clone(),
-                    RenderedToolCall {
-                        call: call.clone(),
-                        expanded: false,
-                    },
-                );
+                if self
+                    .tool_calls
+                    .insert(
+                        call.id.clone(),
+                        RenderedToolCall {
+                            call: call.clone(),
+                            expanded: false,
+                        },
+                    )
+                    .is_none()
+                {
+                    self.call_order.push(call.id.clone());
+                }
             }
             Event::ToolOutput(out) => {
                 self.live_output
@@ -90,13 +104,19 @@ impl ToolPanel {
             }
             Event::ToolResult(result) => {
                 self.live_output.remove(&result.id);
-                self.tool_results.insert(
-                    result.id.clone(),
-                    RenderedToolResult {
-                        result: result.clone(),
-                        expanded: false,
-                    },
-                );
+                if self
+                    .tool_results
+                    .insert(
+                        result.id.clone(),
+                        RenderedToolResult {
+                            result: result.clone(),
+                            expanded: false,
+                        },
+                    )
+                    .is_none()
+                {
+                    self.result_order.push(result.id.clone());
+                }
                 // Update the call status to Ok/Error
                 if let Some(call) = self.tool_calls.get_mut(&result.id) {
                     call.call.status = if result.ok {
@@ -166,9 +186,10 @@ impl ToolPanel {
             .style(self.theme.style(SemanticRole::CanvasBg));
 
         let items: Vec<ListItem> = self.build_items();
+        let heights: Vec<usize> = items.iter().map(ListItem::height).collect();
 
         let list = List::new(items)
-            .block(block)
+            .block(block.clone())
             .highlight_style(
                 Style::default()
                     .bg(self.theme.color(SemanticRole::CanvasBorder))
@@ -185,7 +206,43 @@ impl ToolPanel {
 
         let mut state = self.list_state.clone();
         ratatui::widgets::StatefulWidget::render(list, inner, buf, &mut state);
+        self.hits
+            .record(block.inner(inner), state.offset(), heights);
         self.list_state = state;
+    }
+
+    /// Forget mouse regions (panel not drawn this frame).
+    pub fn clear_hits(&mut self) {
+        self.hits.clear();
+    }
+
+    /// Handle a mouse event. Wheel scrolls the list; a left click selects an item and
+    /// toggles its expansion. Returns true if the pointer was over this panel.
+    pub fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) -> bool {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        if !self.hits.contains(mouse.column, mouse.row) {
+            return false;
+        }
+        let len = self.len();
+        match mouse.kind {
+            MouseEventKind::ScrollUp => move_selection(&mut self.list_state, len, -1),
+            MouseEventKind::ScrollDown => move_selection(&mut self.list_state, len, 1),
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some((idx, _)) = self.hits.item_at(mouse.column, mouse.row) {
+                    if let Some(id) = self.call_order.get(idx).cloned() {
+                        self.list_state.select(Some(idx));
+                        self.toggle_expand(&id, true);
+                    } else if let Some(id) =
+                        self.result_order.get(idx - self.call_order.len()).cloned()
+                    {
+                        self.list_state.select(Some(idx));
+                        self.toggle_expand(&id, false);
+                    }
+                }
+            }
+            _ => {}
+        }
+        true
     }
 
     /// Build list items from tool calls and results.
@@ -193,13 +250,17 @@ impl ToolPanel {
         let mut items = Vec::new();
 
         // Tool calls first
-        for (id, call) in &self.tool_calls {
-            items.push(self.render_tool_call(id, call));
+        for id in &self.call_order {
+            if let Some(call) = self.tool_calls.get(id) {
+                items.push(self.render_tool_call(id, call));
+            }
         }
 
         // Then tool results
-        for (id, result) in &self.tool_results {
-            items.push(self.render_tool_result(id, result));
+        for id in &self.result_order {
+            if let Some(result) = self.tool_results.get(id) {
+                items.push(self.render_tool_result(id, result));
+            }
         }
 
         if items.is_empty() {
@@ -457,6 +518,55 @@ mod tests {
         assert!(!panel.tool_calls["call-1"].expanded);
         panel.toggle_expand("call-1", true);
         assert!(panel.tool_calls["call-1"].expanded);
+    }
+
+    fn panel_with_calls(n: usize) -> ToolPanel {
+        let mut panel = ToolPanel::new(test_theme());
+        for i in 0..n {
+            panel.handle_event(&crate::events::Event::ToolCall(ToolCall {
+                id: format!("call-{i}"),
+                name: "read".to_string(),
+                args: serde_json::json!({"path": "test.txt"}),
+                status: ToolCallStatus::Pending,
+            }));
+        }
+        let area = RRect::new(0, 0, 60, 14);
+        panel.render(area, &mut Buffer::empty(area));
+        panel
+    }
+
+    #[test]
+    fn test_mouse_click_selects_and_expands_item() {
+        use crate::ui::components::test_util::click;
+        let mut panel = panel_with_calls(2);
+        // Content starts at (2, 2); each collapsed item is one row.
+        assert!(panel.handle_mouse(click(5, 3)));
+        assert_eq!(panel.selected(), Some(1));
+        assert!(panel.tool_calls["call-1"].expanded);
+        assert!(!panel.tool_calls["call-0"].expanded);
+        // Clicking outside the panel is not consumed.
+        assert!(!panel.handle_mouse(click(70, 3)));
+    }
+
+    #[test]
+    fn test_mouse_wheel_moves_selection() {
+        use crate::ui::components::test_util::mouse;
+        use crossterm::event::MouseEventKind;
+        let mut panel = panel_with_calls(3);
+        panel.handle_mouse(mouse(MouseEventKind::ScrollDown, 5, 3));
+        panel.handle_mouse(mouse(MouseEventKind::ScrollDown, 5, 3));
+        assert_eq!(panel.selected(), Some(2));
+        panel.handle_mouse(mouse(MouseEventKind::ScrollUp, 5, 3));
+        assert_eq!(panel.selected(), Some(1));
+    }
+
+    #[test]
+    fn test_calls_keep_insertion_order() {
+        let panel = panel_with_calls(5);
+        assert_eq!(
+            panel.call_order,
+            ["call-0", "call-1", "call-2", "call-3", "call-4"]
+        );
     }
 
     #[test]

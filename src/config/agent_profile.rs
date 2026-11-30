@@ -268,52 +268,20 @@ impl AgentRegistry {
     /// Project profiles (`.okeanos/agents/*.toml`) override user profiles (`~/.config/okeanos/agents/*.toml`).
     pub fn load(project_dir: Option<&Path>, user_dir: Option<&Path>) -> Result<Self, ConfigError> {
         let mut registry = Self::new();
+        #[cfg_attr(not(feature = "config-file"), allow(unused_mut))]
         let mut loaded_profiles: HashMap<String, AgentProfile> = builtin_profiles()
             .into_iter()
             .map(|p| (p.name.clone(), p))
             .collect();
 
-        // Load user profiles first (lower priority)
-        if let Some(user_dir) = user_dir
-            && user_dir.exists()
-        {
-            for entry in std::fs::read_dir(user_dir).map_err(|e| ConfigError::IoRead {
-                path: user_dir.display().to_string(),
-                source: e,
-            })? {
-                let entry = entry.map_err(|e| ConfigError::IoRead {
-                    path: user_dir.display().to_string(),
-                    source: e,
-                })?;
-                let path = entry.path();
-                if path.extension().and_then(|s| s.to_str()) == Some("toml")
-                    && let Some(profile) = Self::load_profile_from_file(&path)?
-                {
-                    loaded_profiles.insert(profile.name.clone(), profile);
-                }
-            }
+        // Load user profiles first (lower priority), then project profiles (override user).
+        // Reading profile files needs TOML, so without `config-file` only built-ins exist.
+        #[cfg(feature = "config-file")]
+        for dir in [user_dir, project_dir].into_iter().flatten() {
+            Self::load_profiles_from_dir(dir, &mut loaded_profiles)?;
         }
-
-        // Load project profiles (higher priority, override user)
-        if let Some(project_dir) = project_dir
-            && project_dir.exists()
-        {
-            for entry in std::fs::read_dir(project_dir).map_err(|e| ConfigError::IoRead {
-                path: project_dir.display().to_string(),
-                source: e,
-            })? {
-                let entry = entry.map_err(|e| ConfigError::IoRead {
-                    path: project_dir.display().to_string(),
-                    source: e,
-                })?;
-                let path = entry.path();
-                if path.extension().and_then(|s| s.to_str()) == Some("toml")
-                    && let Some(profile) = Self::load_profile_from_file(&path)?
-                {
-                    loaded_profiles.insert(profile.name.clone(), profile);
-                }
-            }
-        }
+        #[cfg(not(feature = "config-file"))]
+        let _ = (project_dir, user_dir);
 
         // Validate all profiles if tool registry is available
         if let Some(tool_registry) = &registry.tool_registry {
@@ -326,7 +294,32 @@ impl AgentRegistry {
         Ok(registry)
     }
 
+    /// Load every `*.toml` profile in `dir` into `profiles`, replacing same-named ones.
+    #[cfg(feature = "config-file")]
+    fn load_profiles_from_dir(
+        dir: &Path,
+        profiles: &mut HashMap<String, AgentProfile>,
+    ) -> Result<(), ConfigError> {
+        if !dir.exists() {
+            return Ok(());
+        }
+        let io_err = |e| ConfigError::IoRead {
+            path: dir.display().to_string(),
+            source: e,
+        };
+        for entry in std::fs::read_dir(dir).map_err(io_err)? {
+            let path = entry.map_err(io_err)?.path();
+            if path.extension().and_then(|s| s.to_str()) == Some("toml")
+                && let Some(profile) = Self::load_profile_from_file(&path)?
+            {
+                profiles.insert(profile.name.clone(), profile);
+            }
+        }
+        Ok(())
+    }
+
     /// Load a single profile from a TOML file.
+    #[cfg(feature = "config-file")]
     fn load_profile_from_file(path: &Path) -> Result<Option<AgentProfile>, ConfigError> {
         let text = std::fs::read_to_string(path).map_err(|e| ConfigError::IoRead {
             path: path.display().to_string(),

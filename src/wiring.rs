@@ -9,6 +9,13 @@ pub(crate) enum ActiveModel {
     Provider(Arc<dyn Model + Send + Sync>),
 }
 
+impl ActiveModel {
+    /// True for the stand-in used when no provider is configured.
+    pub(crate) fn is_mock(&self) -> bool {
+        matches!(self, ActiveModel::Mock(_))
+    }
+}
+
 #[async_trait::async_trait]
 impl Model for ActiveModel {
     fn capabilities(&self) -> &ModelCapabilities {
@@ -467,6 +474,7 @@ pub(crate) fn run_dry_run(
 }
 
 /// Get current Unix timestamp in milliseconds.
+#[cfg(feature = "tui")]
 pub(crate) fn current_timestamp() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

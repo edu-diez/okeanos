@@ -11,10 +11,13 @@ pub(crate) async fn run_interactive(
     }
     #[cfg(not(feature = "tui"))]
     {
-        let _ = apply_cli_overrides(cli, config);
-        Err::<(), anyhow::Error>(okeanos::HarnessError::UnsupportedMode(
-            "interactive TUI (compile with --features tui)".into(),
-        ))
+        let _ = (apply_cli_overrides(cli, config), prompt);
+        Err::<(), anyhow::Error>(
+            okeanos::HarnessError::UnsupportedMode(
+                "interactive TUI (compile with --features tui)".into(),
+            )
+            .into(),
+        )
         .context("interactive mode requires the 'tui' feature")
     }
 }
@@ -105,9 +108,6 @@ pub(crate) async fn run_interactive_tui(
             &tools_list(),
         );
     }
-
-    // Create event channel for logging
-    let (event_tx, _event_rx) = okeanos::events::event_channel();
 
     // Create snapshot store for git snapshots (only if enabled via config or CLI)
     let snapshots_enabled = config
@@ -270,21 +270,28 @@ pub(crate) async fn run_interactive_tui(
         .take_composer_receiver()
         .context("composer receiver not available")?;
 
-    // Create the ReAct loop with policy + approval wiring.
+    // Create the ReAct loop with policy + approval wiring. It emits on the TUI's own event
+    // channel, so everything it reports reaches the panels and the session log.
     // Note: We don't use with_session() here because we need the session_manager
     // in run_tui_and_loop to call end_session() on exit. Instead, we manually
     // log events to the session_manager in run_tui_and_loop.
-    let mut loop_ = ReactLoop::new(model, conversation, tools, react_config, event_tx)
-        .with_policy(policy)
-        .with_hooks(build_hooks(config, &project_root))
-        .with_approval_receiver(approval_rx)
-        .with_project_root(project_root.clone())
-        .with_compaction(okeanos::context::CompactionConfig::from_section(
-            config.compaction.as_ref(),
-        ))
-        .with_verify(config.verify.as_ref())
-        .with_model_overrides(config, &model_name)
-        .with_agent_registry(agent_registry.clone());
+    let mut loop_ = ReactLoop::new(
+        model,
+        conversation,
+        tools,
+        react_config,
+        tui_app.event_sender(),
+    )
+    .with_policy(policy)
+    .with_hooks(build_hooks(config, &project_root))
+    .with_approval_receiver(approval_rx)
+    .with_project_root(project_root.clone())
+    .with_compaction(okeanos::context::CompactionConfig::from_section(
+        config.compaction.as_ref(),
+    ))
+    .with_verify(config.verify.as_ref())
+    .with_model_overrides(config, &model_name)
+    .with_agent_registry(agent_registry.clone());
 
     if let Some(summarizer) = build_summarizer(config) {
         loop_ = loop_.with_summarizer_model(summarizer);
@@ -298,67 +305,33 @@ pub(crate) async fn run_interactive_tui(
         loop_ = loop_.with_cost_tracker(tracker);
     }
 
-    // Run initial prompt if provided
-    if !initial_prompt.is_empty() {
-        // Emit user message event
-        let user_msg = okeanos::events::Message {
-            role: okeanos::events::MessageRole::User,
-            content: initial_prompt.clone(),
-            tool_calls: None,
-            tool_call_id: None,
-            ts: current_timestamp(),
-            thinking: None,
-            extras: Default::default(),
-        };
-        let _ = loop_
-            .event_tx()
-            .send(okeanos::events::Event::Message(user_msg));
-
-        // Mark turn as in progress
-        tui_app.set_turn_in_progress(true);
-
-        // Create shutdown channel for this turn
-        let (shutdown_tx, shutdown_rx) = tokio::sync::mpsc::channel(1);
-        tui_app.turn_shutdown_tx = Some(shutdown_tx);
-
-        // Run a single ReAct turn with interruptible shutdown
-        match loop_.run_turn(initial_prompt, shutdown_rx).await {
-            Ok(decision) => {
-                tui_app.set_pending_decision(decision);
-            }
-            Err(e) => {
-                // Handle interruption gracefully
-                if matches!(e, okeanos::harness::react::ReactError::Interrupted) {
-                    let _ = loop_
-                        .event_tx()
-                        .send(okeanos::events::Event::interrupted(true));
-                    tui_app.set_pending_decision(okeanos::harness::react::LoopDecision::Stop(
-                        "Turn cancelled by user".to_string(),
-                    ));
-                } else {
-                    eprintln!("Initial turn error: {}", e);
-                    tui_app.set_pending_decision(okeanos::harness::react::LoopDecision::Stop(
-                        e.to_string(),
-                    ));
-                }
-            }
-        }
-
-        // Clear the shutdown sender after the turn
-        tui_app.turn_shutdown_tx = None;
-    }
-
-    // Run the combined TUI + ReAct loop event loop (single task)
-    run_tui_and_loop(tui_app, loop_, composer_rx, session_manager).await
+    // Run the combined TUI + ReAct loop (single task). A prompt given on the command line
+    // is submitted like one typed into the composer, so the UI is live while it runs.
+    let initial_prompt = (!initial_prompt.is_empty()).then_some(initial_prompt);
+    run_tui_and_loop(
+        cli,
+        tui_app,
+        loop_,
+        composer_rx,
+        session_manager,
+        initial_prompt,
+    )
+    .await
 }
 
-/// Run the TUI and ReAct loop in a single task (single-turn architecture).
-/// The TUI drives the loop by calling run_turn() for each user prompt.
+/// Run the TUI and ReAct loop in a single task.
+///
+/// The UI keeps rendering and handling input while a turn runs (the turn future is polled
+/// between frames), so tokens stream in, approvals can be answered and Esc/Ctrl+C can
+/// cancel. `initial_prompt` is submitted first, like a typed prompt.
+#[cfg(feature = "tui")]
 pub(crate) async fn run_tui_and_loop(
+    cli: &Cli,
     mut tui_app: okeanos::ui::TerminalApp,
     mut loop_: okeanos::harness::react::ReactLoop<ActiveModel>,
     mut composer_rx: tokio::sync::mpsc::Receiver<String>,
     session_manager: std::sync::Arc<tokio::sync::Mutex<okeanos::session::log::SessionManager>>,
+    initial_prompt: Option<String>,
 ) -> anyhow::Result<()> {
     // Set up signal handling for graceful shutdown
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::mpsc::channel(1);
@@ -379,6 +352,11 @@ pub(crate) async fn run_tui_and_loop(
         let _ = shutdown_tx.send(()).await;
     });
 
+    // The session log gets its own subscriber, so the UI draining its events doesn't
+    // starve it.
+    let mut log_rx = tui_app.event_sender().subscribe();
+    let mut pending_prompt = initial_prompt;
+
     loop {
         // Allow quitting via Ctrl+C / Ctrl+D handled in TerminalApp::handle_key,
         // which sets running = false.
@@ -386,20 +364,16 @@ pub(crate) async fn run_tui_and_loop(
             break;
         }
 
-        // Handle crossterm events (input, resize)
-        if crossterm::event::poll(std::time::Duration::from_millis(16))? {
-            if let crossterm::event::Event::Key(key) = crossterm::event::read()? {
-                if tui_app.handle_key(key).await? {
-                    continue;
-                }
-            } else if let crossterm::event::Event::Resize(w, h) = crossterm::event::read()? {
-                tui_app.handle_resize(w, h)?;
-            }
-        }
+        pump_ui(&mut tui_app, &mut log_rx, &session_manager).await?;
 
         // Check for shutdown signal
         if shutdown_rx.try_recv().is_ok() {
             break;
+        }
+
+        // A provider was just saved in the configuration modal: switch to it.
+        if tui_app.take_provider_reload() {
+            reload_provider(cli, &mut loop_, &tui_app).await;
         }
 
         // Check for undo/redo actions from command palette
@@ -500,108 +474,24 @@ pub(crate) async fn run_tui_and_loop(
             }
         }
 
-        // Check for composer input (user submitted a prompt)
-        if let Ok(user_prompt) = composer_rx.try_recv() {
-            // Hide welcome screen on first user input
-            if tui_app.welcome_screen_visible() {
-                // Welcome screen hides automatically on first key press
-            }
-
-            // Emit user message event
-            let user_msg = okeanos::events::Message {
-                role: okeanos::events::MessageRole::User,
-                content: user_prompt.clone(),
-                tool_calls: None,
-                tool_call_id: None,
-                ts: current_timestamp(),
-                thinking: None,
-                extras: Default::default(),
-            };
-            let _ = loop_
-                .event_tx()
-                .send(okeanos::events::Event::Message(user_msg));
-
-            // Mark turn as in progress
-            tui_app.set_turn_in_progress(true);
-
-            // Create shutdown channel for this turn
-            let (shutdown_tx, shutdown_rx) = tokio::sync::mpsc::channel(1);
-            tui_app.turn_shutdown_tx = Some(shutdown_tx);
-
-            // Run a single ReAct turn with interruptible shutdown
-            match loop_.run_turn(user_prompt, shutdown_rx).await {
-                Ok(decision) => {
-                    tui_app.set_pending_decision(decision);
-                }
-                Err(e) => {
-                    // Handle interruption gracefully - emit event and return to composer
-                    if matches!(e, okeanos::harness::react::ReactError::Interrupted) {
-                        let _ = loop_
-                            .event_tx()
-                            .send(okeanos::events::Event::interrupted(true));
-                        tui_app.set_pending_decision(okeanos::harness::react::LoopDecision::Stop(
-                            "Turn cancelled by user".to_string(),
-                        ));
-                    } else {
-                        eprintln!("ReAct turn error: {}", e);
-                        tui_app.set_pending_decision(okeanos::harness::react::LoopDecision::Stop(
-                            e.to_string(),
-                        ));
-                    }
-                }
-            }
-
-            // Clear the shutdown sender after the turn
-            tui_app.turn_shutdown_tx = None;
-        }
-
-        // Handle events from the harness
-        tui_app.handle_events_from_loop(&mut loop_).await;
-        // Log events to session manager
-        while let Ok(event) = tui_app.event_rx.try_recv() {
-            let sm = session_manager.clone();
-            tokio::spawn(async move {
-                let mut sm = sm.lock().await;
-                sm.log_event(event).ok();
-            });
-        }
-
-        // Check for completed turn
-        if tui_app.is_turn_in_progress() && tui_app.pending_decision().is_some() {
-            tui_app.on_turn_complete().await;
-        }
-
-        // Tick animations
-        tui_app.tick();
-
-        // Render - extract values to avoid borrow issues
-        let theme = tui_app.theme_manager.current();
-        let layout = &tui_app.layout;
-        let welcome_screen = &tui_app.welcome_screen;
-        let approval_modal = &tui_app.approval_modal;
-        let command_palette = &tui_app.command_palette;
-
-        tui_app.terminal.draw(|frame| {
-            okeanos::ui::TerminalApp::render_ui(
-                frame,
-                layout,
-                &mut tui_app.conversation,
-                &mut tui_app.tool_panel,
-                &mut tui_app.todo_panel,
-                &mut tui_app.fleet_view,
-                &mut tui_app.status_bar,
-                &mut tui_app.log_tail,
-                approval_modal,
-                command_palette,
-                &mut tui_app.input_composer,
-                welcome_screen,
-                &tui_app.config_modal,
-                &theme,
+        // A prompt from the command line goes first, then whatever the composer submits.
+        let prompt = pending_prompt
+            .take()
+            .or_else(|| composer_rx.try_recv().ok());
+        if let Some(user_prompt) = prompt {
+            run_turn(
+                &mut tui_app,
+                &mut loop_,
+                &session_manager,
+                &mut log_rx,
+                &mut shutdown_rx,
+                user_prompt,
             )
-        })?;
+            .await?;
+        }
 
         // Cap frame rate
-        tokio::time::sleep(std::time::Duration::from_millis(16)).await;
+        tokio::time::sleep(FRAME).await;
     }
 
     // Cleanup
@@ -613,4 +503,192 @@ pub(crate) async fn run_tui_and_loop(
         sm.end_session().context("failed to end session")?;
     }
     Ok(())
+}
+
+/// Frame interval of the TUI loop.
+#[cfg(feature = "tui")]
+const FRAME: std::time::Duration = std::time::Duration::from_millis(16);
+
+/// One UI frame: handle all pending terminal input, apply harness events, append them to
+/// the session log, finish a completed turn and redraw. It never waits, so it is safe
+/// to call between polls of a running turn.
+#[cfg(feature = "tui")]
+async fn pump_ui(
+    tui_app: &mut okeanos::ui::TerminalApp,
+    log_rx: &mut tokio::sync::broadcast::Receiver<okeanos::events::Event>,
+    session_manager: &std::sync::Arc<tokio::sync::Mutex<okeanos::session::log::SessionManager>>,
+) -> anyhow::Result<()> {
+    use crossterm::event::{Event as Term, KeyEventKind, poll, read};
+
+    // Everything that arrived since the last frame (a burst of keys is a paste).
+    while poll(std::time::Duration::ZERO)? {
+        match read()? {
+            Term::Key(key) if key.kind != KeyEventKind::Release => {
+                tui_app.handle_key(key).await?;
+            }
+            Term::Mouse(mouse) => tui_app.handle_mouse(mouse).await,
+            Term::Paste(text) => tui_app.handle_paste(&text),
+            Term::Resize(w, h) => tui_app.handle_resize(w, h)?,
+            _ => {}
+        }
+    }
+
+    tui_app.process_pending().await;
+
+    // Append events to the session log, in order.
+    {
+        use tokio::sync::broadcast::error::TryRecvError;
+        let mut sm = session_manager.lock().await;
+        loop {
+            match log_rx.try_recv() {
+                Ok(event) => {
+                    sm.log_event(event).ok();
+                }
+                Err(TryRecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            }
+        }
+    }
+
+    if tui_app.is_turn_in_progress() && tui_app.pending_decision().is_some() {
+        tui_app.on_turn_complete().await;
+    }
+
+    tui_app.tick();
+
+    // Render - extract values to avoid borrow issues
+    let theme = tui_app.theme_manager.current();
+    let layout = &tui_app.layout;
+    let welcome_screen = &tui_app.welcome_screen;
+    let approval_modal = &tui_app.approval_modal;
+    let command_palette = &tui_app.command_palette;
+
+    tui_app.terminal.draw(|frame| {
+        okeanos::ui::TerminalApp::render_ui(
+            frame,
+            layout,
+            &mut tui_app.conversation,
+            &mut tui_app.tool_panel,
+            &mut tui_app.todo_panel,
+            &mut tui_app.fleet_view,
+            &mut tui_app.status_bar,
+            &mut tui_app.log_tail,
+            approval_modal,
+            command_palette,
+            &mut tui_app.input_composer,
+            welcome_screen,
+            &tui_app.config_modal,
+            &theme,
+        )
+    })?;
+    Ok(())
+}
+
+/// Run one user turn while keeping the UI responsive.
+#[cfg(feature = "tui")]
+async fn run_turn(
+    tui_app: &mut okeanos::ui::TerminalApp,
+    loop_: &mut okeanos::harness::react::ReactLoop<ActiveModel>,
+    session_manager: &std::sync::Arc<tokio::sync::Mutex<okeanos::session::log::SessionManager>>,
+    log_rx: &mut tokio::sync::broadcast::Receiver<okeanos::events::Event>,
+    shutdown_rx: &mut tokio::sync::mpsc::Receiver<()>,
+    user_prompt: String,
+) -> anyhow::Result<()> {
+    use okeanos::events::{Event, LogLevel, Message, MessageRole};
+    use okeanos::harness::react::{LoopDecision, ReactError};
+
+    // Without a provider the loop would answer from the offline mock model. Send the
+    // user to the setup instead of pretending the task ran.
+    if loop_.model().is_mock() && std::env::var_os("OKEANOS_REPLAY_SESSION").is_none() {
+        tui_app.input_composer.paste(&user_prompt);
+        tui_app
+            .emit_log(
+                LogLevel::Warn,
+                "No provider is configured yet. Set one up to continue (press : then /config to reopen this)."
+                    .to_string(),
+            )
+            .await;
+        tui_app.open_config_modal();
+        return Ok(());
+    }
+
+    let _ = loop_.event_tx().send(Event::Message(Message {
+        role: MessageRole::User,
+        content: user_prompt.clone(),
+        tool_calls: None,
+        tool_call_id: None,
+        ts: current_timestamp(),
+        thinking: None,
+        extras: Default::default(),
+    }));
+
+    tui_app.set_turn_in_progress(true);
+
+    // Esc / Ctrl+C in the UI fire this to interrupt model generation.
+    let (turn_shutdown_tx, turn_shutdown_rx) = tokio::sync::mpsc::channel(1);
+    tui_app.turn_shutdown_tx = Some(turn_shutdown_tx);
+
+    let result = {
+        let turn = loop_.run_turn(user_prompt, turn_shutdown_rx);
+        tokio::pin!(turn);
+        loop {
+            tokio::select! {
+                result = &mut turn => break Some(result),
+                () = tokio::time::sleep(FRAME) => {
+                    pump_ui(tui_app, log_rx, session_manager).await?;
+                    // Quitting abandons the turn (dropping the future cancels it).
+                    if !tui_app.running || shutdown_rx.try_recv().is_ok() {
+                        tui_app.running = false;
+                        break None;
+                    }
+                }
+            }
+        }
+    };
+    tui_app.turn_shutdown_tx = None;
+
+    match result {
+        Some(Ok(decision)) => tui_app.set_pending_decision(decision),
+        Some(Err(ReactError::Interrupted)) => {
+            let _ = loop_.event_tx().send(Event::interrupted(true));
+            tui_app.set_pending_decision(LoopDecision::Stop("Turn cancelled by user".into()));
+        }
+        Some(Err(e)) => tui_app.set_pending_decision(LoopDecision::Stop(e.to_string())),
+        None => tui_app.set_pending_decision(LoopDecision::Stop("Quit during a turn".into())),
+    }
+    Ok(())
+}
+
+/// Rebuild the model from the configuration just saved in the setup modal and switch the
+/// running loop to it. Conversation history is kept.
+#[cfg(feature = "tui")]
+async fn reload_provider(
+    cli: &Cli,
+    loop_: &mut okeanos::harness::react::ReactLoop<ActiveModel>,
+    tui_app: &okeanos::ui::TerminalApp,
+) {
+    use okeanos::events::LogLevel;
+
+    let loaded = Config::load_raw(cli.root.as_deref()).and_then(|c| c.validate().map(|()| c));
+    let (level, message) = match loaded {
+        Err(e) => (
+            LogLevel::Error,
+            format!("Saved, but the configuration did not reload: {e}"),
+        ),
+        Ok(config) => {
+            let (name, caps, _) = apply_cli_overrides(cli, &config);
+            let model = build_active_model(&config, &name, &caps);
+            if model.is_mock() {
+                (
+                    LogLevel::Error,
+                    "Saved, but the configuration has no usable provider (is an API key set?)."
+                        .to_string(),
+                )
+            } else {
+                loop_.set_model(model);
+                (LogLevel::Info, format!("Now using {name}."))
+            }
+        }
+    };
+    tui_app.emit_log(level, message).await;
 }

@@ -10,6 +10,7 @@ pub mod classifier;
 pub mod discovery;
 pub mod google;
 pub mod http;
+pub mod list;
 pub mod mock;
 pub mod model_trait;
 pub mod openai;

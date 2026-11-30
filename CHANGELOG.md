@@ -4,6 +4,30 @@ All notable changes to okeanos are documented here. The format follows [Keep a C
 
 Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](docs/roadmap.md).
 
+## [0.28.0]
+### Added
+- Provider setup: the model step now fetches the provider's model list from the base URL and API key you entered, with type-to-filter, arrow/wheel/click selection and `Ctrl+R` to reload; typing a model name by hand still works.
+- TUI: `/config` command in the command palette reopens the provider setup.
+- TUI input composer: click to place the cursor, drag to select, right click to copy the selection or paste the clipboard (system clipboard via `arboard`).
+- Pasting multi-line text with the terminal's paste shortcut no longer submits the prompt at the first newline (bracketed paste on Unix; key-burst detection on Windows).
+- TUI mouse support: wheel scrolls the conversation and right-rail panels; click selects items and expands details (tool calls, todos, sub-agents, log lines); click/wheel in the command palette, approval modal, welcome screen and provider step of the configuration modal.
+- Configuration modal now offers Anthropic, OpenAI and Google Gemini and writes the matching `provider.kind`.
+### Fixed
+- Log panel timestamps counted up like a stopwatch (time since the entry); they now show the fixed time the line was logged.
+- TUI showed a blank screen until the mouse moved (event loop read a second event after a non-key event, blocking on Windows).
+- Arrow keys skipped rows on Windows (key-release events were handled as presses).
+- A config saved by the provider setup failed validation ("model.capabilities must be explicitly set…") for almost every model, because only ~10 hardcoded model names were recognised. Validation now also accepts any model in the model catalog, and the setup writes explicit, cautious `[model.capabilities]` (small tier, text tool calls) for models the catalog doesn't know, and no longer pins `tier = "frontier"`.
+- Configuring a provider in the TUI did nothing until restart: the loop kept the offline mock model, so prompts were answered with a canned "Task complete" that only showed in the logs. The saved provider now takes effect immediately, and submitting a prompt with no provider opens the setup instead of running the mock.
+- Nothing the ReAct loop emitted reached the conversation, tool, todo or status panels in interactive mode (the loop was wired to a channel the UI never read), and the session log received no events.
+- The UI froze while a turn ran, so approvals couldn't be answered and tokens didn't stream; the turn now runs concurrently with the UI and can be cancelled.
+- The provider setup wrote `okeanos.toml` into the repository (risking a committed API key), overwrote an existing file, built the TOML by string interpolation (a quote in the key broke it) and skipped the model step for Ollama. It now merges into the user config (with a `.bak`), escapes values and always asks for the model.
+- The user config directory was looked up through `$HOME`, which Windows doesn't set, so `~/.config/okeanos` was never found there.
+- Welcome screen's action line was clipped by the panel height.
+- Builds with `--no-default-features` (and `tui` or `config-file` alone) failed to compile. The library now builds with any feature combination; `tui` now pulls in `toml` (theme files) and the `okeanos` binary declares `required-features = ["config-file"]`.
+- Input composer: editing non-ASCII text could panic (cursor mixed byte and char offsets), and a one-line composer had no row to draw its text in.
+- Tool calls and FleetView agents were listed in random (hash) order and could reshuffle between frames; they now keep insertion/start order.
+- Answering an approval prompt from the keyboard panicked after the modal cleared its request.
+
 ## [0.27.1]
 ### Changed
 - Relicensed under AGPL-3.0-or-later (previously MIT).

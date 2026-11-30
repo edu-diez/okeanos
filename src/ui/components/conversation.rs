@@ -7,6 +7,7 @@
 //! - Newest message at bottom; autoscroll follows stream unless user scrolls up
 //! - Typewriter cursor blink; typing indicator (three pulsing dots) while model thinking
 
+use super::ListHits;
 use crate::events::{Event, Message, MessageRole, ToolCall, ToolCallStatus, ToolResult};
 #[cfg(feature = "markdown")]
 use crate::ui::components::markdown::{RenderMode, render_markdown};
@@ -60,11 +61,19 @@ pub struct RenderedToolResult {
     pub expanded: bool,
 }
 
+/// `(line within the message, is_call, index)` of a tool call/result header.
+type HeaderLine = (usize, bool, usize);
+
+/// A rendered message item and its tool call/result header lines.
+type MessageItem<'a> = (ListItem<'a>, Vec<HeaderLine>);
+
 /// Conversation pane state.
 #[derive(Debug)]
 pub struct ConversationPane {
     messages: VecDeque<RenderedMessage>,
     list_state: ListState,
+    hits: ListHits,
+    headers: Vec<Vec<HeaderLine>>,
     auto_scroll: bool,
     typing_indicator: bool,
     typing_frame: usize,
@@ -83,6 +92,8 @@ impl ConversationPane {
         Self {
             messages: VecDeque::with_capacity(MAX_MESSAGES),
             list_state: ListState::default(),
+            hits: ListHits::default(),
+            headers: Vec::new(),
             auto_scroll: true,
             typing_indicator: false,
             typing_frame: 0,
@@ -297,14 +308,50 @@ impl ConversationPane {
         }
     }
 
+    /// Forget mouse regions (pane not drawn this frame).
+    pub fn clear_hits(&mut self) {
+        self.hits.clear();
+    }
+
+    /// Handle a mouse event. Wheel scrolls by message; a left click selects a message and,
+    /// when it lands on a tool call/result header, expands or collapses it.
+    /// Returns true if the pointer was over this pane.
+    pub fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) -> bool {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        if !self.hits.contains(mouse.column, mouse.row) {
+            return false;
+        }
+        match mouse.kind {
+            MouseEventKind::ScrollUp => self.scroll_up(),
+            MouseEventKind::ScrollDown => self.scroll_down(),
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some((idx, line)) = self.hits.item_at(mouse.column, mouse.row) {
+                    self.auto_scroll = false;
+                    self.list_state.select(Some(idx));
+                    let header = self.headers.get(idx).and_then(|hs| {
+                        hs.iter()
+                            .find(|(l, _, _)| *l == line as usize)
+                            .map(|&(_, is_call, item)| (is_call, item))
+                    });
+                    if let Some((is_call, item)) = header {
+                        self.toggle_expand(idx, is_call, item);
+                    }
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
     /// Render the conversation pane.
     pub fn render(&mut self, area: RRect, buf: &mut Buffer) {
-        let items: Vec<ListItem> = self
+        let (items, headers): (Vec<ListItem>, Vec<Vec<HeaderLine>>) = self
             .messages
             .iter()
             .enumerate()
             .map(|(idx, msg)| self.render_message(idx, msg))
-            .collect();
+            .unzip();
+        let heights: Vec<usize> = items.iter().map(ListItem::height).collect();
 
         let block = Block::default()
             .title(" Conversation ")
@@ -313,7 +360,7 @@ impl ConversationPane {
             .style(self.theme.style(SemanticRole::CanvasBg));
 
         let list = List::new(items)
-            .block(block)
+            .block(block.clone())
             .highlight_style(
                 Style::default()
                     .bg(self.theme.color(SemanticRole::CanvasBorder))
@@ -333,6 +380,9 @@ impl ConversationPane {
         // For now, render the list widget directly
         let mut state = self.list_state.clone();
         ratatui::widgets::StatefulWidget::render(list, list_area, buf, &mut state);
+        self.hits
+            .record(block.inner(list_area), state.offset(), heights);
+        self.headers = headers;
         self.list_state = state;
 
         // Render scrollbar if needed
@@ -348,8 +398,9 @@ impl ConversationPane {
         }
     }
 
-    /// Render a single message as a ListItem.
-    fn render_message(&self, idx: usize, msg: &RenderedMessage) -> ListItem<'_> {
+    /// Render a single message as a ListItem, plus the item-relative lines of its
+    /// tool call/result headers as `(line, is_call, index)` for mouse hit-testing.
+    fn render_message(&self, idx: usize, msg: &RenderedMessage) -> MessageItem<'_> {
         let mut lines = Vec::new();
 
         // Role chip + content
@@ -475,12 +526,15 @@ impl ConversationPane {
         }
 
         // Tool calls
+        let mut headers = Vec::new();
         for (tc_idx, tc) in msg.tool_calls.iter().enumerate() {
+            headers.push((lines.len(), true, tc_idx));
             lines.extend(self.render_tool_call(idx, tc_idx, tc));
         }
 
         // Tool results
         for (tr_idx, tr) in msg.tool_results.iter().enumerate() {
+            headers.push((lines.len(), false, tr_idx));
             lines.extend(self.render_tool_result(idx, tr_idx, tr));
         }
 
@@ -493,7 +547,10 @@ impl ConversationPane {
             )]));
         }
 
-        ListItem::new(lines).style(self.theme.style(SemanticRole::CanvasBg))
+        (
+            ListItem::new(lines).style(self.theme.style(SemanticRole::CanvasBg)),
+            headers,
+        )
     }
 
     /// Render a tool call.
@@ -804,6 +861,67 @@ mod tests {
         assert_eq!(pane.selected(), Some(8));
         pane.scroll_down();
         assert_eq!(pane.selected(), Some(9));
+    }
+
+    #[test]
+    fn test_mouse_click_expands_tool_call_header_only() {
+        use crate::ui::components::test_util::click;
+        let mut pane = ConversationPane::new(test_theme());
+        pane.handle_event(&crate::events::Event::Message(Message {
+            role: MessageRole::Assistant,
+            content: "Let me run a tool".to_string(),
+            tool_calls: None,
+            tool_call_id: None,
+            ts: 1,
+            thinking: None,
+            extras: Default::default(),
+        }));
+        pane.handle_event(&crate::events::Event::ToolCall(ToolCall {
+            id: "call-1".to_string(),
+            name: "read".to_string(),
+            args: serde_json::json!({"path": "test.txt"}),
+            status: ToolCallStatus::Pending,
+        }));
+        let area = RRect::new(0, 0, 80, 20);
+        pane.render(area, &mut Buffer::empty(area));
+
+        // Message content occupies the first row(s); the header is recorded per message.
+        let (header_line, _, _) = pane.headers[0][0];
+        let first_row = 2;
+        pane.handle_mouse(click(10, first_row));
+        assert!(!pane.messages[0].tool_calls[0].expanded);
+        assert!(!pane.auto_scroll);
+
+        pane.handle_mouse(click(10, first_row + header_line as u16));
+        assert!(pane.messages[0].tool_calls[0].expanded);
+    }
+
+    #[test]
+    fn test_mouse_wheel_down_to_end_resumes_autoscroll() {
+        use crate::ui::components::test_util::mouse;
+        use crossterm::event::MouseEventKind;
+        let mut pane = ConversationPane::new(test_theme());
+        for i in 0..5 {
+            pane.handle_event(&crate::events::Event::Message(Message {
+                role: MessageRole::User,
+                content: format!("Msg {}", i),
+                tool_calls: None,
+                tool_call_id: None,
+                ts: i as u64,
+                thinking: None,
+                extras: Default::default(),
+            }));
+        }
+        let area = RRect::new(0, 0, 80, 20);
+        pane.render(area, &mut Buffer::empty(area));
+
+        pane.handle_mouse(mouse(MouseEventKind::ScrollUp, 10, 5));
+        assert!(!pane.auto_scroll);
+        pane.handle_mouse(mouse(MouseEventKind::ScrollDown, 10, 5));
+        assert!(!pane.auto_scroll);
+        // Scrolling past the newest message resumes autoscroll.
+        pane.handle_mouse(mouse(MouseEventKind::ScrollDown, 10, 5));
+        assert!(pane.auto_scroll);
     }
 
     #[test]

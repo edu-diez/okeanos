@@ -2,6 +2,7 @@
 //!
 //! Autoscroll on new lines; level color (system/ok/error); optional filter chips.
 
+use super::{ListHits, WHEEL_LINES, wrap_text};
 use crate::events::{Event, Log, LogLevel};
 use crate::ui::theme::{SemanticRole, Theme};
 use ratatui::{
@@ -11,7 +12,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, List, ListItem, ListState, Scrollbar, ScrollbarOrientation},
 };
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
 /// Maximum log lines to keep.
@@ -22,6 +23,10 @@ const MAX_LOG_LINES: usize = 500;
 pub struct LogTailPanel {
     logs: VecDeque<LogEntry>,
     list_state: ListState,
+    hits: ListHits,
+    next_seq: u64,
+    /// Sequence numbers of entries whose full message is shown.
+    detailed: HashSet<u64>,
     auto_scroll: bool,
     theme: Arc<Theme>,
     reduced_motion: bool,
@@ -31,7 +36,9 @@ pub struct LogTailPanel {
 #[derive(Debug, Clone)]
 struct LogEntry {
     log: Log,
-    timestamp: std::time::Instant,
+    /// Local time the entry was logged, formatted once so it never changes.
+    time: String,
+    seq: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -49,6 +56,9 @@ impl LogTailPanel {
         Self {
             logs: VecDeque::with_capacity(MAX_LOG_LINES),
             list_state: ListState::default(),
+            hits: ListHits::default(),
+            next_seq: 0,
+            detailed: HashSet::new(),
             auto_scroll: true,
             theme,
             reduced_motion,
@@ -78,12 +88,16 @@ impl LogTailPanel {
     fn add_log(&mut self, log: Log) {
         let entry = LogEntry {
             log,
-            timestamp: std::time::Instant::now(),
+            time: chrono::Local::now().format("%H:%M:%S").to_string(),
+            seq: self.next_seq,
         };
+        self.next_seq += 1;
 
         self.logs.push_back(entry);
-        if self.logs.len() > MAX_LOG_LINES {
-            self.logs.pop_front();
+        if self.logs.len() > MAX_LOG_LINES
+            && let Some(old) = self.logs.pop_front()
+        {
+            self.detailed.remove(&old.seq);
         }
 
         if self.auto_scroll {
@@ -143,6 +157,46 @@ impl LogTailPanel {
         }
     }
 
+    /// Forget mouse regions (panel not drawn this frame).
+    pub fn clear_hits(&mut self) {
+        self.hits.clear();
+    }
+
+    /// Handle a mouse event. Wheel scrolls (reaching the bottom resumes autoscroll); a
+    /// left click selects a line and shows/hides its full wrapped message.
+    /// Returns true if the pointer was over this panel.
+    pub fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) -> bool {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        if !self.hits.contains(mouse.column, mouse.row) {
+            return false;
+        }
+        match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                for _ in 0..WHEEL_LINES {
+                    self.scroll_up();
+                }
+            }
+            MouseEventKind::ScrollDown => {
+                for _ in 0..WHEEL_LINES {
+                    self.scroll_down();
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some((idx, _)) = self.hits.item_at(mouse.column, mouse.row)
+                    && let Some(seq) = self.filtered_logs().get(idx).map(|e| e.seq)
+                {
+                    self.auto_scroll = false;
+                    self.list_state.select(Some(idx));
+                    if !self.detailed.remove(&seq) {
+                        self.detailed.insert(seq);
+                    }
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
     /// Get filtered log count.
     fn filtered_count(&self) -> usize {
         self.logs
@@ -177,11 +231,21 @@ impl LogTailPanel {
             .border_style(self.theme.style(SemanticRole::CanvasBorder))
             .style(self.theme.style(SemanticRole::CanvasBg));
 
+        let inner = RRect {
+            x: area.x + 1,
+            y: area.y + 1,
+            width: area.width.saturating_sub(2),
+            height: area.height.saturating_sub(2),
+        };
+        let content = block.inner(inner);
+        let wrap_width = content.width.saturating_sub(6) as usize;
+
         let items: Vec<ListItem> = self
             .filtered_logs()
             .iter()
-            .map(|entry| self.render_log_entry(entry))
+            .map(|entry| self.render_log_entry(entry, wrap_width))
             .collect();
+        let heights: Vec<usize> = items.iter().map(ListItem::height).collect();
 
         let list = List::new(items)
             .block(block)
@@ -192,15 +256,9 @@ impl LogTailPanel {
             )
             .highlight_symbol("► ");
 
-        let inner = RRect {
-            x: area.x + 1,
-            y: area.y + 1,
-            width: area.width.saturating_sub(2),
-            height: area.height.saturating_sub(2),
-        };
-
         let mut state = self.list_state.clone();
         ratatui::widgets::StatefulWidget::render(list, inner, buf, &mut state);
+        self.hits.record(content, state.offset(), heights);
         self.list_state = state;
 
         // Scrollbar
@@ -228,7 +286,7 @@ impl LogTailPanel {
     }
 
     /// Render a single log entry.
-    fn render_log_entry(&self, entry: &LogEntry) -> ListItem<'_> {
+    fn render_log_entry(&self, entry: &LogEntry, wrap_width: usize) -> ListItem<'_> {
         let log = &entry.log;
 
         let (level_glyph, level_role) = match log.level {
@@ -239,15 +297,9 @@ impl LogTailPanel {
             LogLevel::Error => ("✗", SemanticRole::Error),
         };
 
-        // Format timestamp
-        let elapsed = entry.timestamp.elapsed();
-        let ts = if elapsed.as_secs() < 60 {
-            format!("{:.1}s", elapsed.as_secs_f32())
-        } else {
-            format!("{}m", elapsed.as_secs() / 60)
-        };
+        let ts = entry.time.clone();
 
-        let line = Line::from(vec![
+        let mut lines = vec![Line::from(vec![
             Span::styled(
                 level_glyph,
                 self.theme.style(level_role).add_modifier(Modifier::BOLD),
@@ -256,9 +308,18 @@ impl LogTailPanel {
             Span::styled(ts, self.theme.style(SemanticRole::CanvasMuted)),
             Span::raw(" "),
             Span::styled(log.message.clone(), self.log_level_style(log.level.clone())),
-        ]);
+        ])];
 
-        ListItem::new(line)
+        if self.detailed.contains(&entry.seq) {
+            for text in wrap_text(&log.message, wrap_width) {
+                lines.push(Line::from(vec![
+                    Span::raw("    "),
+                    Span::styled(text, self.log_level_style(log.level.clone())),
+                ]));
+            }
+        }
+
+        ListItem::new(lines)
     }
 
     /// Get style for log level.
@@ -317,6 +378,51 @@ mod tests {
         };
         panel.handle_event(&crate::events::Event::Log(log));
         assert_eq!(panel.len(), 1);
+    }
+
+    fn rendered_panel(n: usize) -> LogTailPanel {
+        let mut panel = LogTailPanel::new(test_theme());
+        for i in 0..n {
+            panel.handle_event(&crate::events::Event::Log(Log {
+                level: LogLevel::Info,
+                message: format!("message {i}"),
+            }));
+        }
+        let area = RRect::new(0, 0, 50, 10);
+        panel.render(area, &mut Buffer::empty(area));
+        panel
+    }
+
+    #[test]
+    fn test_mouse_wheel_scrolls_and_bottom_resumes_autoscroll() {
+        use crate::ui::components::test_util::mouse;
+        use crossterm::event::MouseEventKind;
+        let mut panel = rendered_panel(30);
+        assert_eq!(panel.list_state.selected(), Some(29));
+
+        panel.handle_mouse(mouse(MouseEventKind::ScrollUp, 5, 4));
+        assert_eq!(panel.list_state.selected(), Some(26));
+        assert!(!panel.auto_scroll);
+
+        panel.handle_mouse(mouse(MouseEventKind::ScrollDown, 5, 4));
+        panel.handle_mouse(mouse(MouseEventKind::ScrollDown, 5, 4));
+        assert!(panel.auto_scroll);
+        assert_eq!(panel.list_state.selected(), Some(29));
+    }
+
+    #[test]
+    fn test_mouse_click_toggles_full_message() {
+        use crate::ui::components::test_util::click;
+        let mut panel = rendered_panel(3);
+        // Content starts at (2, 2); the first entry is on row 2.
+        panel.handle_mouse(click(6, 2));
+        assert!(panel.detailed.contains(&0));
+        assert!(!panel.auto_scroll);
+
+        let area = RRect::new(0, 0, 50, 10);
+        panel.render(area, &mut Buffer::empty(area));
+        panel.handle_mouse(click(6, 2));
+        assert!(panel.detailed.is_empty());
     }
 
     #[test]

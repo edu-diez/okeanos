@@ -12,7 +12,9 @@
 //! `permissions.deny/ask/allow` lists, and `deny` > `ask` > `allow` still
 //! applies. An untrusted project file can only add `deny`/`ask` rules.
 
-use super::rules::{RUN_TOOL, Rule, Rules};
+use super::rules::Rules;
+#[cfg(feature = "config-file")]
+use super::rules::{RUN_TOOL, Rule};
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
@@ -36,11 +38,7 @@ pub fn loaded() -> Rules {
 
 /// The user-level file path (`$XDG_CONFIG_HOME/okeanos/exec-policy.toml`).
 pub fn user_file() -> Option<PathBuf> {
-    let home = std::env::var("XDG_CONFIG_HOME")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var("HOME").ok().map(|h| format!("{h}/.config")))?;
-    Some(Path::new(&home).join("okeanos").join(FILE_NAME))
+    crate::context::memory::user_config_dir().map(|d| d.join(FILE_NAME))
 }
 
 /// The project-level file path.

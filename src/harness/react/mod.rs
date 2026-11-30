@@ -348,6 +348,13 @@ impl<M: Model + 'static> ReactLoop<M> {
         &self.model
     }
 
+    /// Replace the model between turns, e.g. after the provider was (re)configured.
+    /// The conversation keeps its history, tier and context cap.
+    pub fn set_model(&mut self, model: Arc<M>) {
+        self.recovery.model_id = model.model_id().to_string();
+        self.model = model;
+    }
+
     /// Get the model capabilities.
     pub fn model_capabilities(&self) -> &ModelCapabilities {
         self.model.capabilities()

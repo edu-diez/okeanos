@@ -15,6 +15,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph, Widget},
 };
+use std::cell::RefCell;
 use std::sync::Arc;
 
 /// Action returned by the welcome screen when a key is handled.
@@ -35,6 +36,8 @@ pub struct WelcomeScreen {
     provider_configured: bool,
     model_name: Option<String>,
     version: String,
+    /// Clickable regions from the last render: (rect, action).
+    hit_regions: RefCell<Vec<(RRect, WelcomeAction)>>,
 }
 
 impl WelcomeScreen {
@@ -47,6 +50,7 @@ impl WelcomeScreen {
             provider_configured: false,
             model_name: None,
             version,
+            hit_regions: RefCell::new(Vec::new()),
         }
     }
 
@@ -100,6 +104,24 @@ impl WelcomeScreen {
         }
     }
 
+    /// Handle a mouse event. A left click on a call-to-action triggers it.
+    pub fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) -> Option<WelcomeAction> {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        if !self.visible || mouse.kind != MouseEventKind::Down(MouseButton::Left) {
+            return None;
+        }
+        let action = self
+            .hit_regions
+            .borrow()
+            .iter()
+            .find(|(r, _)| super::rect_contains(*r, mouse.column, mouse.row))
+            .map(|(_, a)| *a)?;
+        if action == WelcomeAction::Dismiss {
+            self.hide();
+        }
+        Some(action)
+    }
+
     /// Render the welcome screen as a centered modal overlay.
     pub fn render(&self, area: RRect, buf: &mut Buffer) {
         if !self.visible {
@@ -110,7 +132,7 @@ impl WelcomeScreen {
 
         // Centered panel dimensions
         let panel_width = (area.width as f32 * 0.7).clamp(60.0, 90.0) as u16;
-        let panel_height = 18u16;
+        let panel_height = 20u16;
 
         let panel_area = centered_rect(panel_width, panel_height, area);
 
@@ -213,14 +235,32 @@ impl WelcomeScreen {
         lines.push(Line::from(""));
 
         // Call to action
+        let cta_y = inner.y + lines.len() as u16;
+        let cta_visible = cta_y < inner.y + inner.height;
+        let mut regions = Vec::new();
         if self.provider_configured {
+            let text = "Press any key to begin…";
+            let width = text.chars().count() as u16;
+            regions.push((RRect::new(inner.x, cta_y, width, 1), WelcomeAction::Dismiss));
             lines.push(Line::from(vec![Span::styled(
-                "Press any key to begin…",
+                text,
                 self.theme
                     .style(SemanticRole::Ok)
                     .add_modifier(Modifier::BOLD),
             )]));
         } else {
+            // "Configure provider — Enter" + 3 spaces + "Dismiss — Esc"
+            const CONFIGURE_W: u16 = 26;
+            const GAP_W: u16 = 3;
+            const DISMISS_W: u16 = 13;
+            regions.push((
+                RRect::new(inner.x, cta_y, CONFIGURE_W, 1),
+                WelcomeAction::ConfigureProvider,
+            ));
+            regions.push((
+                RRect::new(inner.x + CONFIGURE_W + GAP_W, cta_y, DISMISS_W, 1),
+                WelcomeAction::Dismiss,
+            ));
             lines.push(Line::from(vec![
                 Span::styled(
                     "Configure provider",
@@ -251,6 +291,8 @@ impl WelcomeScreen {
                 ),
             ]));
         }
+
+        *self.hit_regions.borrow_mut() = if cta_visible { regions } else { Vec::new() };
 
         let paragraph = Paragraph::new(lines)
             .alignment(Alignment::Left)
@@ -341,5 +383,37 @@ mod tests {
         let action = screen.handle_key(key);
         assert_eq!(action, None);
         assert!(screen.is_visible());
+    }
+
+    fn click(column: u16, row: u16) -> crossterm::event::MouseEvent {
+        crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column,
+            row,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn test_mouse_click_actions() {
+        let area = RRect::new(0, 0, 100, 40);
+        let mut screen = WelcomeScreen::new(test_theme(), "0.1.0".to_string());
+        screen.render(area, &mut Buffer::empty(area));
+        let regions = screen.hit_regions.borrow().clone();
+        assert_eq!(regions.len(), 2);
+
+        let (configure, _) = regions[0];
+        assert_eq!(
+            screen.handle_mouse(click(configure.x + 1, configure.y)),
+            Some(WelcomeAction::ConfigureProvider)
+        );
+        assert!(screen.is_visible());
+
+        let (dismiss, _) = regions[1];
+        assert_eq!(
+            screen.handle_mouse(click(dismiss.x + 1, dismiss.y)),
+            Some(WelcomeAction::Dismiss)
+        );
+        assert!(!screen.is_visible());
     }
 }

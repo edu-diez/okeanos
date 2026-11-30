@@ -14,6 +14,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph, Widget},
 };
+use std::cell::Cell;
 use std::sync::Arc;
 
 /// Approval modal state.
@@ -24,7 +25,12 @@ pub struct ApprovalModal {
     reduced_motion: bool,
     focused_button: usize, // 0=Allow, 1=Deny, 2=Allow Always
     visible: bool,
+    /// Button rects from the last render, for mouse hit-testing.
+    button_rects: Cell<[RRect; 3]>,
 }
+
+const BUTTON_LABELS: [&str; 3] = [" Allow ", " Deny ", " Allow Always "];
+const BUTTON_GAP: u16 = 2;
 
 impl ApprovalModal {
     pub fn new(theme: Arc<Theme>) -> Self {
@@ -35,7 +41,36 @@ impl ApprovalModal {
             reduced_motion,
             focused_button: 0,
             visible: false,
+            button_rects: Cell::new([RRect::default(); 3]),
         }
+    }
+
+    /// Handle a mouse event. A left click on a button decides; clicks elsewhere
+    /// are swallowed so they can't leak to the UI underneath or approve by accident.
+    pub fn handle_mouse(
+        &mut self,
+        mouse: crossterm::event::MouseEvent,
+    ) -> Option<ApprovalDecision> {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        if !self.visible || mouse.kind != MouseEventKind::Down(MouseButton::Left) {
+            return None;
+        }
+        let idx = self
+            .button_rects
+            .get()
+            .iter()
+            .position(|r| super::rect_contains(*r, mouse.column, mouse.row))?;
+        Some(self.decide(idx))
+    }
+
+    fn decide(&mut self, button: usize) -> ApprovalDecision {
+        let decision = match button {
+            0 => ApprovalDecision::Allow,
+            2 => ApprovalDecision::AllowAlways,
+            _ => ApprovalDecision::Deny,
+        };
+        self.hide();
+        decision
     }
 
     /// Set the theme (for runtime theme switching).
@@ -82,16 +117,7 @@ impl ApprovalModal {
         use crossterm::event::{KeyCode, KeyModifiers};
 
         match key.code {
-            KeyCode::Enter => {
-                let decision = match self.focused_button {
-                    0 => ApprovalDecision::Allow,
-                    1 => ApprovalDecision::Deny,
-                    2 => ApprovalDecision::AllowAlways,
-                    _ => ApprovalDecision::Deny,
-                };
-                self.hide();
-                Some(decision)
-            }
+            KeyCode::Enter => Some(self.decide(self.focused_button)),
             KeyCode::Esc => {
                 self.hide();
                 Some(ApprovalDecision::Deny)
@@ -209,6 +235,17 @@ impl ApprovalModal {
 
         // Buttons
         let buttons = self.render_buttons();
+        let total: u16 = BUTTON_LABELS.iter().map(|l| l.len() as u16).sum::<u16>()
+            + BUTTON_GAP * (BUTTON_LABELS.len() as u16 - 1);
+        let row = content_layout[3];
+        let mut x = row.x + row.width.saturating_sub(total) / 2;
+        let mut rects = [RRect::default(); 3];
+        for (rect, label) in rects.iter_mut().zip(BUTTON_LABELS) {
+            let w = label.len() as u16;
+            *rect = RRect::new(x, row.y, w, 1).intersection(row);
+            x += w + BUTTON_GAP;
+        }
+        self.button_rects.set(rects);
         Paragraph::new(buttons)
             .alignment(Alignment::Center)
             .render(content_layout[3], buf);
@@ -426,5 +463,54 @@ mod tests {
         );
         let decision = modal.handle_key(key);
         assert_eq!(decision, Some(ApprovalDecision::AllowAlways));
+    }
+
+    fn click(column: u16, row: u16) -> crossterm::event::MouseEvent {
+        crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column,
+            row,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn test_mouse_click_buttons() {
+        let area = RRect::new(0, 0, 100, 30);
+        for (idx, expected) in [
+            (0, ApprovalDecision::Allow),
+            (1, ApprovalDecision::Deny),
+            (2, ApprovalDecision::AllowAlways),
+        ] {
+            let mut modal = ApprovalModal::new(test_theme());
+            modal.show(ApprovalRequest {
+                id: "test-1".to_string(),
+                tool: "write".to_string(),
+                args: serde_json::json!({}),
+            });
+            modal.render(area, &mut Buffer::empty(area));
+
+            let rect = modal.button_rects.get()[idx];
+            assert_eq!(
+                modal.handle_mouse(click(rect.x + 1, rect.y)),
+                Some(expected)
+            );
+            assert!(!modal.is_visible());
+        }
+    }
+
+    #[test]
+    fn test_mouse_click_outside_buttons_does_nothing() {
+        let area = RRect::new(0, 0, 100, 30);
+        let mut modal = ApprovalModal::new(test_theme());
+        modal.show(ApprovalRequest {
+            id: "test-1".to_string(),
+            tool: "write".to_string(),
+            args: serde_json::json!({}),
+        });
+        modal.render(area, &mut Buffer::empty(area));
+
+        assert_eq!(modal.handle_mouse(click(0, 0)), None);
+        assert!(modal.is_visible());
     }
 }

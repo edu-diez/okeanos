@@ -22,14 +22,20 @@ pub enum ProviderKind {
     OpenRouter,
     OpenAICompatible,
     Ollama,
+    Anthropic,
+    OpenAI,
+    Google,
 }
 
 impl ProviderKind {
-    pub fn all() -> [ProviderKind; 3] {
+    pub fn all() -> [ProviderKind; 6] {
         [
             ProviderKind::OpenRouter,
             ProviderKind::OpenAICompatible,
             ProviderKind::Ollama,
+            ProviderKind::Anthropic,
+            ProviderKind::OpenAI,
+            ProviderKind::Google,
         ]
     }
 
@@ -38,6 +44,19 @@ impl ProviderKind {
             ProviderKind::OpenRouter => "OpenRouter (OpenAI-compatible)",
             ProviderKind::OpenAICompatible => "Custom OpenAI-compatible",
             ProviderKind::Ollama => "Ollama (local)",
+            ProviderKind::Anthropic => "Anthropic",
+            ProviderKind::OpenAI => "OpenAI",
+            ProviderKind::Google => "Google Gemini",
+        }
+    }
+
+    /// Value written to `provider.kind` in okeanos.toml.
+    pub fn config_kind(&self) -> &'static str {
+        match self {
+            ProviderKind::Anthropic => "anthropic",
+            ProviderKind::OpenAI => "openai",
+            ProviderKind::Google => "google",
+            _ => "openai-compatible",
         }
     }
 
@@ -46,6 +65,9 @@ impl ProviderKind {
             ProviderKind::OpenRouter => "https://openrouter.ai/api/v1",
             ProviderKind::OpenAICompatible => "https://api.openai.com/v1",
             ProviderKind::Ollama => "http://localhost:11434/v1",
+            ProviderKind::Anthropic => crate::model::ANTHROPIC_DEFAULT_BASE_URL,
+            ProviderKind::OpenAI => crate::model::OPENAI_DEFAULT_BASE_URL,
+            ProviderKind::Google => crate::model::GOOGLE_DEFAULT_BASE_URL,
         }
     }
 
@@ -104,6 +126,16 @@ pub enum ConfigModalResult {
     Cancelled,
 }
 
+/// The provider's model list, as fetched for the Model step.
+#[derive(Debug)]
+enum ModelList {
+    /// Nothing requested yet.
+    Idle,
+    Loading,
+    Loaded(Vec<String>),
+    Failed(String),
+}
+
 /// Configuration modal state.
 #[derive(Debug)]
 pub struct ConfigModal {
@@ -114,10 +146,67 @@ pub struct ConfigModal {
     form: ConfigFormData,
     provider_selected: usize, // index into ProviderKind::all()
     api_key_masked: bool,
+    /// Why the last save failed, shown on the confirm step.
+    error: Option<String>,
     result_tx: Option<tokio::sync::mpsc::Sender<ConfigModalResult>>,
+    inner_area: std::cell::Cell<RRect>,
+    models: ModelList,
+    models_rx: Option<tokio::sync::oneshot::Receiver<Result<Vec<String>, String>>>,
+    /// Provider/URL/key the current `models` were requested for, to avoid refetching.
+    models_for: Option<String>,
+    /// Highlighted row in the filtered list; `None` means "use what is typed".
+    model_highlight: Option<usize>,
+    /// `(first screen row, first visible list position, rows shown)` of the model list
+    /// from the last render, for mouse hit-testing.
+    model_list_hit: std::cell::Cell<(u16, usize, usize)>,
 }
 
 impl ConfigModal {
+    /// First provider row offset inside the modal body (hint, blank, heading, blank).
+    const PROVIDER_ROWS_OFFSET: u16 = 4;
+
+    /// Handle a mouse event. On the provider and model steps the wheel moves the
+    /// selection and a left click on a row picks it and continues.
+    pub fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) -> bool {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        if !self.visible {
+            return false;
+        }
+        let inner = self.inner_area.get();
+        let in_x = mouse.column >= inner.x && mouse.column < inner.x + inner.width;
+        match (self.step, mouse.kind) {
+            (ConfigStep::Provider, MouseEventKind::ScrollUp) => {
+                self.provider_selected = self.provider_selected.saturating_sub(1);
+            }
+            (ConfigStep::Provider, MouseEventKind::ScrollDown) => {
+                self.provider_selected =
+                    (self.provider_selected + 1).min(ProviderKind::all().len() - 1);
+            }
+            (ConfigStep::Provider, MouseEventKind::Down(MouseButton::Left)) => {
+                let first = inner.y + Self::PROVIDER_ROWS_OFFSET;
+                if in_x && mouse.row >= first {
+                    let idx = (mouse.row - first) as usize;
+                    if idx < ProviderKind::all().len() {
+                        self.provider_selected = idx;
+                        self.next_step();
+                    }
+                }
+            }
+            (ConfigStep::Model, MouseEventKind::ScrollUp) => self.move_model_highlight(-3),
+            (ConfigStep::Model, MouseEventKind::ScrollDown) => self.move_model_highlight(3),
+            (ConfigStep::Model, MouseEventKind::Down(MouseButton::Left)) => {
+                let (top, offset, shown) = self.model_list_hit.get();
+                if in_x && mouse.row >= top && ((mouse.row - top) as usize) < shown {
+                    self.model_highlight = Some(offset + (mouse.row - top) as usize);
+                    self.accept_highlighted_model();
+                    self.next_step();
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
     pub fn new(theme: Arc<Theme>) -> Self {
         let reduced_motion = theme.reduced_motion.enabled;
         Self {
@@ -128,8 +217,110 @@ impl ConfigModal {
             form: ConfigFormData::default(),
             provider_selected: 0,
             api_key_masked: true,
+            error: None,
             result_tx: None,
+            inner_area: std::cell::Cell::new(RRect::default()),
+            models: ModelList::Idle,
+            models_rx: None,
+            models_for: None,
+            model_highlight: None,
+            model_list_hit: std::cell::Cell::new((0, 0, 0)),
         }
+    }
+
+    /// Ask the provider for its model list (once per provider/URL/key, unless `force`).
+    /// The result arrives later through [`ConfigModal::poll_models`].
+    fn start_model_fetch(&mut self, force: bool) {
+        let Some(kind) = self.form.provider_kind else {
+            return;
+        };
+        let base_url = self.form.base_url.trim().to_string();
+        let signature = format!("{kind:?}|{base_url}|{}", self.form.api_key);
+        if !force && self.models_for.as_deref() == Some(signature.as_str()) {
+            return;
+        }
+        self.models_for = Some(signature);
+        self.models_rx = None;
+        self.model_highlight = None;
+
+        // `{env:VAR}` / `{file:path}` references are resolved here, as the app would.
+        let api_key = match crate::config::resolve_secret(self.form.api_key.trim()) {
+            Ok(key) => key,
+            Err(e) => {
+                self.models = ModelList::Failed(e);
+                return;
+            }
+        };
+        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+            self.models = ModelList::Failed("no async runtime".to_string());
+            return;
+        };
+        let wire = crate::model::registry::ProviderKind::parse(Some(kind.config_kind()));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        runtime.spawn(async move {
+            let _ = tx.send(crate::model::list::list_models(wire, &base_url, &api_key).await);
+        });
+        self.models = ModelList::Loading;
+        self.models_rx = Some(rx);
+    }
+
+    /// Pick up a finished model-list request. Call once per frame.
+    pub fn poll_models(&mut self) {
+        use tokio::sync::oneshot::error::TryRecvError;
+        let Some(rx) = self.models_rx.as_mut() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(result) => {
+                self.models = match result {
+                    Ok(ids) => ModelList::Loaded(ids),
+                    Err(e) => ModelList::Failed(e),
+                };
+                self.models_rx = None;
+            }
+            Err(TryRecvError::Empty) => {}
+            Err(TryRecvError::Closed) => {
+                self.models = ModelList::Failed("the request was cancelled".to_string());
+                self.models_rx = None;
+            }
+        }
+    }
+
+    /// Positions in the loaded list that match what is typed in the model field.
+    fn filtered_models(&self) -> Vec<usize> {
+        match &self.models {
+            ModelList::Loaded(ids) => crate::model::list::filter_models(ids, &self.form.model),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Move the highlight by `delta` rows. Moving up from the first row returns to
+    /// the typed text (no highlight).
+    fn move_model_highlight(&mut self, delta: isize) {
+        let count = self.filtered_models().len();
+        if count == 0 {
+            self.model_highlight = None;
+            return;
+        }
+        let next = match self.model_highlight {
+            None if delta > 0 => Some((delta as usize - 1).min(count - 1)),
+            None => None,
+            Some(h) => {
+                let moved = h as isize + delta;
+                (moved >= 0).then(|| (moved as usize).min(count - 1))
+            }
+        };
+        self.model_highlight = next;
+    }
+
+    /// Copy the highlighted list entry into the model field.
+    fn accept_highlighted_model(&mut self) {
+        if let (ModelList::Loaded(ids), Some(h)) = (&self.models, self.model_highlight)
+            && let Some(&i) = self.filtered_models().get(h)
+        {
+            self.form.model = ids[i].clone();
+        }
+        self.model_highlight = None;
     }
 
     /// Set the theme (for runtime theme switching).
@@ -155,6 +346,11 @@ impl ConfigModal {
         self.form = ConfigFormData::default();
         self.provider_selected = 0;
         self.api_key_masked = true;
+        self.error = None;
+        self.models = ModelList::Idle;
+        self.models_rx = None;
+        self.models_for = None;
+        self.model_highlight = None;
         // Pre-select the default provider
         self.form.provider_kind = Some(ProviderKind::all()[self.provider_selected]);
         self.form.base_url = ProviderKind::all()[self.provider_selected]
@@ -205,6 +401,9 @@ impl ConfigModal {
                 if self.step == ConfigStep::Confirm {
                     self.save_and_complete();
                 } else {
+                    if self.step == ConfigStep::Model {
+                        self.accept_highlighted_model();
+                    }
                     self.next_step();
                 }
                 return true;
@@ -225,9 +424,34 @@ impl ConfigModal {
             ConfigStep::Provider => self.handle_provider_key(key),
             ConfigStep::BaseUrl => Self::handle_text_input(key, &mut self.form.base_url),
             ConfigStep::ApiKey => Self::handle_text_input(key, &mut self.form.api_key),
-            ConfigStep::Model => Self::handle_text_input(key, &mut self.form.model),
+            ConfigStep::Model => self.handle_model_key(key),
             ConfigStep::Confirm => false, // no text input on confirm
         }
+    }
+
+    /// The model field doubles as the list filter: typing narrows the list, ↑/↓ move
+    /// through it, and Ctrl+R reloads it.
+    fn handle_model_key(&mut self, key: crossterm::event::KeyEvent) -> bool {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        let page = self.model_list_hit.get().2.max(1) as isize;
+        match key.code {
+            KeyCode::Down => self.move_model_highlight(1),
+            KeyCode::Up => self.move_model_highlight(-1),
+            KeyCode::PageDown => self.move_model_highlight(page),
+            KeyCode::PageUp => self.move_model_highlight(-page),
+            KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.start_model_fetch(true);
+            }
+            _ if key.modifiers.contains(KeyModifiers::CONTROL) => return false,
+            _ => {
+                let handled = Self::handle_text_input(key, &mut self.form.model);
+                if handled {
+                    self.model_highlight = None;
+                }
+                return handled;
+            }
+        }
+        true
     }
 
     fn handle_provider_key(&mut self, key: crossterm::event::KeyEvent) -> bool {
@@ -242,23 +466,32 @@ impl ConfigModal {
                 self.provider_selected = (self.provider_selected + 1).min(providers.len() - 1);
                 true
             }
-            KeyCode::Char('1') => {
-                self.provider_selected = 0;
-                true
-            }
-            KeyCode::Char('2') => {
-                if providers.len() > 1 {
-                    self.provider_selected = 1;
-                }
-                true
-            }
-            KeyCode::Char('3') => {
-                if providers.len() > 2 {
-                    self.provider_selected = 2;
+            KeyCode::Char(c @ '1'..='9') => {
+                let idx = c as usize - '1' as usize;
+                if idx < providers.len() {
+                    self.provider_selected = idx;
                 }
                 true
             }
             _ => false,
+        }
+    }
+
+    /// Paste text into the focused text field (base URL, API key or model). Surrounding
+    /// whitespace and control characters, such as a trailing newline, are dropped.
+    pub fn paste(&mut self, text: &str) {
+        if !self.visible {
+            return;
+        }
+        let clean: String = text.trim().chars().filter(|c| !c.is_control()).collect();
+        match self.step {
+            ConfigStep::BaseUrl => self.form.base_url.push_str(&clean),
+            ConfigStep::ApiKey => self.form.api_key.push_str(&clean),
+            ConfigStep::Model => {
+                self.form.model.push_str(&clean);
+                self.model_highlight = None;
+            }
+            ConfigStep::Provider | ConfigStep::Confirm => {}
         }
     }
 
@@ -291,20 +524,14 @@ impl ConfigModal {
                 ConfigStep::BaseUrl
             }
             ConfigStep::BaseUrl => ConfigStep::ApiKey,
-            ConfigStep::ApiKey => {
-                if self
-                    .form
-                    .provider_kind
-                    .is_none_or(|k| !k.requires_api_key())
-                {
-                    ConfigStep::Confirm
-                } else {
-                    ConfigStep::Model
-                }
-            }
+            ConfigStep::ApiKey => ConfigStep::Model,
             ConfigStep::Model => ConfigStep::Confirm,
             ConfigStep::Confirm => ConfigStep::Confirm,
         };
+        self.error = None;
+        if self.step == ConfigStep::Model {
+            self.start_model_fetch(false);
+        }
         self.emit_step_event();
     }
 
@@ -316,6 +543,7 @@ impl ConfigModal {
             ConfigStep::Model => ConfigStep::ApiKey,
             ConfigStep::Confirm => ConfigStep::Model,
         };
+        self.error = None;
         self.emit_step_event();
     }
 
@@ -357,18 +585,15 @@ impl ConfigModal {
         if !self.validate_current_step() {
             return;
         }
-        // Determine provider kind
         let kind = self.form.provider_kind.unwrap_or(ProviderKind::OpenRouter);
 
-        // Find config path (git root or CWD)
-        let path = find_config_path();
-
-        // Write okeanos.toml
-        let content = self.render_toml();
-        if let Err(e) = std::fs::write(&path, &content) {
-            // In a real implementation, we'd show an error. For now, just abort.
-            eprintln!("Failed to write config: {e}");
-            self.abort();
+        let Some(path) = user_config_path() else {
+            self.error = Some("Cannot locate your home directory for the config file.".into());
+            return;
+        };
+        if let Err(e) = write_config_file(&path, &self.form) {
+            // Stay on the confirm step so the user can read why and retry or abort.
+            self.error = Some(e);
             return;
         }
 
@@ -418,40 +643,6 @@ impl ConfigModal {
         })
     }
 
-    fn render_toml(&self) -> String {
-        let api_key_line = if self.form.api_key.is_empty() {
-            String::new()
-        } else {
-            format!(r#"api_key = "{}""#, self.form.api_key)
-        };
-
-        format!(
-            r#"# okeanos configuration
-# Created by in-TUI provider configuration (M12.1)
-
-[model]
-name = "{}"
-tier = "frontier"
-
-[provider]
-kind = "openai-compatible"
-base_url = "{}"
-{}
-
-[context]
-max_iterations = 50
-max_elapsed_sec = 300
-
-[permissions]
-allow_list = ["todo", "read", "grep"]
-
-[ui]
-theme = "dark"
-"#,
-            self.form.model, self.form.base_url, api_key_line
-        )
-    }
-
     /// Render the modal.
     pub fn render(&self, area: RRect, buf: &mut Buffer) {
         if !self.visible {
@@ -486,6 +677,7 @@ theme = "dark"
         };
 
         block.render(panel_area, buf);
+        self.inner_area.set(inner);
 
         let mut lines: Vec<Line> = Vec::new();
 
@@ -511,7 +703,11 @@ theme = "dark"
             ConfigStep::Provider => self.render_provider_step(&mut lines),
             ConfigStep::BaseUrl => self.render_base_url_step(&mut lines),
             ConfigStep::ApiKey => self.render_api_key_step(&mut lines),
-            ConfigStep::Model => self.render_model_step(&mut lines),
+            ConfigStep::Model => {
+                // Room for the list: the body minus the fixed lines around it.
+                let rows = inner.height.saturating_sub(9).clamp(1, 10) as usize;
+                self.render_model_step(&mut lines, rows)
+            }
             ConfigStep::Confirm => self.render_confirm_step(&mut lines),
         }
 
@@ -549,7 +745,7 @@ theme = "dark"
         }
         lines.push(Line::from(""));
         lines.push(Line::from(vec![Span::styled(
-            "Press Enter to continue, or use ↑/↓ (or 1/2/3) to select.",
+            "Press Enter to continue, or use ↑/↓ (or 1-6) to select.",
             self.theme.style(SemanticRole::CanvasMuted),
         )]));
     }
@@ -602,7 +798,7 @@ theme = "dark"
             )]));
             lines.push(Line::from(""));
             let display = if self.api_key_masked {
-                "*".repeat(self.form.api_key.len())
+                "*".repeat(self.form.api_key.chars().count())
             } else {
                 self.form.api_key.clone()
             };
@@ -622,7 +818,7 @@ theme = "dark"
         )]));
     }
 
-    fn render_model_step(&self, lines: &mut Vec<Line>) {
+    fn render_model_step(&self, lines: &mut Vec<Line>, max_rows: usize) {
         lines.push(Line::from(vec![Span::styled(
             "Model:",
             self.theme
@@ -634,16 +830,87 @@ theme = "dark"
             format!("> {}", self.form.model),
             self.theme.style(SemanticRole::CanvasFg),
         )]));
-        if self.form.model.is_empty() {
-            lines.push(Line::from(vec![Span::styled(
+
+        let muted = self.theme.style(SemanticRole::CanvasMuted);
+        let mut list_rows = Vec::new();
+        let status = match &self.models {
+            ModelList::Idle => None,
+            ModelList::Loading => Some(("Fetching the provider's models…".to_string(), muted)),
+            ModelList::Failed(e) => Some((
+                format!("Couldn't list models: {e}. Type the name instead."),
+                self.theme.style(SemanticRole::Warn),
+            )),
+            ModelList::Loaded(ids) => {
+                let matches = self.filtered_models();
+                let text = if matches.is_empty() {
+                    format!(
+                        "{} models, none match. Enter uses what you typed.",
+                        ids.len()
+                    )
+                } else {
+                    format!(
+                        "{} of {} models · ↑/↓ choose, Enter confirm, type to filter",
+                        matches.len(),
+                        ids.len()
+                    )
+                };
+                // Keep the highlighted row on screen.
+                let offset = self
+                    .model_highlight
+                    .map_or(0, |h| h.saturating_sub(max_rows - 1));
+                for (pos, &i) in matches.iter().enumerate().skip(offset).take(max_rows) {
+                    let selected = self.model_highlight == Some(pos);
+                    let style = if selected {
+                        self.theme
+                            .style(SemanticRole::Tool)
+                            .add_modifier(Modifier::BOLD)
+                    } else {
+                        self.theme.style(SemanticRole::CanvasFg)
+                    };
+                    list_rows.push(Line::from(vec![Span::styled(
+                        format!("{}{}", if selected { "▸ " } else { "  " }, ids[i]),
+                        style,
+                    )]));
+                }
+                let hidden = matches.len().saturating_sub(offset + max_rows);
+                if hidden > 0 {
+                    list_rows.push(Line::from(vec![Span::styled(
+                        format!("  … {hidden} more, keep typing to narrow"),
+                        muted,
+                    )]));
+                }
+                Some((text, muted))
+            }
+        };
+        match status {
+            Some((text, style)) => lines.push(Line::from(vec![Span::styled(text, style)])),
+            None if self.form.model.is_empty() => lines.push(Line::from(vec![Span::styled(
                 "  (e.g., gpt-4o, gpt-4o-mini, claude-3-5-sonnet)",
-                self.theme.style(SemanticRole::CanvasMuted),
-            )]));
+                muted,
+            )])),
+            None => {}
         }
+
+        // Remember where the list sits for mouse clicks.
+        if matches!(self.models, ModelList::Loaded(_)) {
+            let offset = self
+                .model_highlight
+                .map_or(0, |h| h.saturating_sub(max_rows - 1));
+            let total = self.filtered_models().len();
+            self.model_list_hit.set((
+                self.inner_area.get().y + lines.len() as u16,
+                offset,
+                total.saturating_sub(offset).min(max_rows),
+            ));
+        } else {
+            self.model_list_hit.set((0, 0, 0));
+        }
+        lines.extend(list_rows);
+
         lines.push(Line::from(""));
         lines.push(Line::from(vec![Span::styled(
-            "Enter the model name to use. OpenRouter supports model discovery.",
-            self.theme.style(SemanticRole::CanvasMuted),
+            "Type a model name or pick one from the list. Ctrl+R reloads the list.",
+            muted,
         )]));
     }
 
@@ -682,10 +949,28 @@ theme = "dark"
         }
 
         lines.push(Line::from(""));
+        let target = user_config_path().map_or_else(
+            || "your user config".to_string(),
+            |p| p.display().to_string(),
+        );
         lines.push(Line::from(vec![Span::styled(
-            "Config will be written to okeanos.toml at git root/CWD.",
+            format!("Saved to {target} (applies to every project)."),
             self.theme.style(SemanticRole::CanvasMuted),
         )]));
+        if !crate::config::is_known_model(self.form.model.trim()) {
+            lines.push(Line::from(vec![Span::styled(
+                "Unknown model: saving cautious [model.capabilities] (edit the file to change).",
+                self.theme.style(SemanticRole::Warn),
+            )]));
+        }
+        if let Some(error) = &self.error {
+            lines.push(Line::from(vec![Span::styled(
+                format!("Could not save: {error}"),
+                self.theme
+                    .style(SemanticRole::Error)
+                    .add_modifier(Modifier::BOLD),
+            )]));
+        }
         lines.push(Line::from(vec![Span::styled(
             "Press Enter to save and continue, or Esc to go back.",
             self.theme.style(SemanticRole::CanvasMuted),
@@ -698,20 +983,115 @@ theme = "dark"
     }
 }
 
-/// Find the config file path: git root if available, otherwise CWD.
-fn find_config_path() -> PathBuf {
-    if let Ok(cwd) = std::env::current_dir() {
-        let mut dir = cwd.clone();
-        loop {
-            if dir.join(".git").exists() {
-                return dir.join("okeanos.toml");
-            }
-            if !dir.pop() {
-                return cwd.join("okeanos.toml");
-            }
+/// The user-level config file the setup writes (`<user config dir>/config.toml`), which
+/// is the global layer every project reads. Kept out of the repo so a pasted API key
+/// can't be committed, and read even from untrusted projects.
+fn user_config_path() -> Option<PathBuf> {
+    crate::context::memory::user_config_dir().map(|d| d.join("config.toml"))
+}
+
+/// Merge the form into `root`, leaving every other setting alone.
+fn apply_form(root: &mut toml::Table, form: &ConfigFormData) {
+    fn table<'a>(root: &'a mut toml::Table, key: &str) -> &'a mut toml::Table {
+        let entry = root
+            .entry(key)
+            .or_insert_with(|| toml::Value::Table(Default::default()));
+        if !entry.is_table() {
+            *entry = toml::Value::Table(Default::default());
+        }
+        match entry {
+            toml::Value::Table(t) => t,
+            _ => unreachable!("replaced with a table above"),
         }
     }
-    PathBuf::from("okeanos.toml")
+    let kind = form.provider_kind.unwrap_or(ProviderKind::OpenRouter);
+
+    let model = table(root, "model");
+    let name = form.model.trim();
+    model.insert("name".into(), name.to_string().into());
+    if !crate::config::is_known_model(name) {
+        // okeanos never guesses a self-hosted model's abilities, so a model it can't
+        // look up must declare them. Start conservative; the file is meant to be edited.
+        let caps = table(model, "capabilities");
+        for (key, value) in [
+            ("tool_calling", toml::Value::Boolean(false)),
+            ("structured_output", toml::Value::Boolean(false)),
+            ("thinking", toml::Value::Boolean(false)),
+            ("temperature_supported", toml::Value::Boolean(true)),
+            ("max_context", toml::Value::Integer(32_768)),
+            ("max_output", toml::Value::Integer(4_096)),
+            ("tier", toml::Value::String("small".into())),
+        ] {
+            caps.entry(key).or_insert(value);
+        }
+    }
+
+    // Local Ollama ignores the key, but a provider section only counts as configured
+    // when it has one.
+    let api_key = match form.api_key.trim() {
+        "" if !kind.requires_api_key() => "ollama",
+        key => key,
+    };
+    let provider = table(root, "provider");
+    provider.insert("kind".into(), kind.config_kind().to_string().into());
+    provider.insert("base_url".into(), form.base_url.trim().to_string().into());
+    provider.insert("api_key".into(), api_key.to_string().into());
+
+    table(root, "permissions")
+        .entry("allow_list")
+        .or_insert_with(|| ["todo", "read", "grep"].map(String::from).to_vec().into());
+}
+
+/// Write the form into the config at `path`, creating it (and its directory) if needed.
+/// An existing file is merged, not replaced, and copied to `<path>.bak` first. Invalid
+/// TOML in an existing file is an error rather than something to overwrite.
+fn write_config_file(path: &std::path::Path, form: &ConfigFormData) -> Result<(), String> {
+    use std::io::Write;
+
+    let (mut root, existed) = match std::fs::read_to_string(path) {
+        Ok(text) => {
+            let root = text.parse::<toml::Table>().map_err(|e| {
+                format!(
+                    "{} is not valid TOML ({e}); fix or remove it first",
+                    path.display()
+                )
+            })?;
+            (root, true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => (toml::Table::new(), false),
+        Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+    };
+    apply_form(&mut root, form);
+
+    let mut out = String::new();
+    if !existed {
+        out.push_str(
+            "# okeanos configuration, created by the in-app provider setup.\n\
+             # Secrets can also be written as {env:VAR} or {file:path}.\n\n",
+        );
+    }
+    out.push_str(&toml::to_string_pretty(&root).map_err(|e| e.to_string())?);
+
+    let io = |what: &str, e: std::io::Error| format!("{what} {}: {e}", path.display());
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| io("cannot create the directory for", e))?;
+    }
+    if existed {
+        let backup = path.with_extension("toml.bak");
+        std::fs::copy(path, &backup).map_err(|e| io("cannot back up", e))?;
+    }
+
+    // Write beside the target and rename, so a crash never leaves a half-written config.
+    let tmp = path.with_extension("toml.tmp");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(out.as_bytes()))
+        .map_err(|e| io("cannot write", e))?;
+    std::fs::rename(&tmp, path).map_err(|e| io("cannot replace", e))
 }
 
 impl Default for ConfigModal {
@@ -776,18 +1156,295 @@ mod tests {
         assert_eq!(modal.step(), ConfigStep::BaseUrl);
     }
 
+    fn loaded_modal(ids: &[&str]) -> ConfigModal {
+        let mut modal = ConfigModal::new(test_theme());
+        modal.show();
+        modal.step = ConfigStep::Model;
+        modal.models = ModelList::Loaded(ids.iter().map(|s| s.to_string()).collect());
+        modal
+    }
+
+    fn press(modal: &mut ConfigModal, code: crossterm::event::KeyCode) {
+        modal.handle_key(crossterm::event::KeyEvent::new(
+            code,
+            crossterm::event::KeyModifiers::NONE,
+        ));
+    }
+
     #[test]
-    fn test_next_step_skips_model_for_ollama() {
+    fn test_typing_filters_models_and_arrows_pick_one() {
+        use crossterm::event::KeyCode;
+        let mut modal = loaded_modal(&["gpt-4o", "gpt-4o-mini", "claude-3", "gpt-3.5"]);
+        for c in "gpt mini".chars() {
+            press(&mut modal, KeyCode::Char(c));
+        }
+        assert_eq!(modal.filtered_models(), [1]);
+
+        // Enter with nothing highlighted keeps exactly what was typed.
+        let mut typed = loaded_modal(&["gpt-4o"]);
+        typed.form.model = "my-custom-model".into();
+        press(&mut typed, KeyCode::Enter);
+        assert_eq!(typed.step, ConfigStep::Confirm);
+        assert_eq!(typed.form.model, "my-custom-model");
+
+        // Down highlights the first match, Enter takes it.
+        press(&mut modal, KeyCode::Down);
+        assert_eq!(modal.model_highlight, Some(0));
+        press(&mut modal, KeyCode::Enter);
+        assert_eq!(modal.form.model, "gpt-4o-mini");
+        assert_eq!(modal.step, ConfigStep::Confirm);
+    }
+
+    #[test]
+    fn test_highlight_clamps_returns_to_typing_and_resets_on_edit() {
+        use crossterm::event::KeyCode;
+        let mut modal = loaded_modal(&["a", "b", "c"]);
+        for _ in 0..10 {
+            press(&mut modal, KeyCode::Down);
+        }
+        assert_eq!(modal.model_highlight, Some(2));
+        press(&mut modal, KeyCode::Up);
+        press(&mut modal, KeyCode::Up);
+        press(&mut modal, KeyCode::Up);
+        assert_eq!(
+            modal.model_highlight, None,
+            "up from the first row returns to typing"
+        );
+
+        press(&mut modal, KeyCode::Down);
+        press(&mut modal, KeyCode::Char('x'));
+        assert_eq!(modal.model_highlight, None, "editing resets the highlight");
+    }
+
+    #[test]
+    fn test_clicking_a_listed_model_selects_it() {
+        use crate::ui::components::test_util::click;
+        let mut modal = loaded_modal(&["alpha", "beta", "gamma"]);
+        let area = RRect::new(0, 0, 100, 30);
+        modal.render(area, &mut Buffer::empty(area));
+
+        let (top, _, shown) = modal.model_list_hit.get();
+        assert_eq!(shown, 3);
+        let inner = modal.inner_area.get();
+        modal.handle_mouse(click(inner.x + 3, top + 1));
+        assert_eq!(modal.form.model, "beta");
+        assert_eq!(modal.step, ConfigStep::Confirm);
+    }
+
+    #[test]
+    fn test_long_model_list_scrolls_with_the_highlight() {
+        use crossterm::event::KeyCode;
+        let ids: Vec<String> = (0..50).map(|i| format!("model-{i:02}")).collect();
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let mut modal = loaded_modal(&refs);
+        let area = RRect::new(0, 0, 100, 30);
+        for _ in 0..30 {
+            press(&mut modal, KeyCode::Down);
+        }
+        let mut buf = Buffer::empty(area);
+        modal.render(area, &mut buf);
+        let text: String = (0..area.height)
+            .flat_map(|y| (0..area.width).map(move |x| (x, y)))
+            .map(|(x, y)| buf[(x, y)].symbol().to_string())
+            .collect();
+        assert!(
+            text.contains("▸ model-29"),
+            "highlighted row must be visible"
+        );
+        assert!(!text.contains("model-00"));
+    }
+
+    #[test]
+    fn test_error_state_still_allows_typing_a_model() {
+        use crossterm::event::KeyCode;
+        let mut modal = ConfigModal::new(test_theme());
+        modal.show();
+        modal.step = ConfigStep::Model;
+        modal.models = ModelList::Failed("the request timed out".into());
+        for c in "m1".chars() {
+            press(&mut modal, KeyCode::Char(c));
+        }
+        press(&mut modal, KeyCode::Down); // nothing to highlight
+        assert_eq!(modal.model_highlight, None);
+        press(&mut modal, KeyCode::Enter);
+        assert_eq!(modal.form.model, "m1");
+        assert_eq!(modal.step, ConfigStep::Confirm);
+    }
+
+    #[tokio::test]
+    async fn test_entering_the_model_step_fetches_the_list() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf).await;
+            let body = r#"{"data":[{"id":"zeta"},{"id":"alpha"}]}"#;
+            let _ = s
+                .write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                )
+                .await;
+        });
+
+        let mut modal = ConfigModal::new(test_theme());
+        modal.show();
+        modal.form.provider_kind = Some(ProviderKind::OpenAICompatible);
+        modal.form.base_url = base;
+        modal.form.api_key = "k".into();
+        modal.step = ConfigStep::ApiKey;
+        modal.next_step();
+        assert_eq!(modal.step, ConfigStep::Model);
+        assert!(matches!(modal.models, ModelList::Loading));
+
+        for _ in 0..200 {
+            modal.poll_models();
+            if !matches!(modal.models, ModelList::Loading) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        match &modal.models {
+            ModelList::Loaded(ids) => assert_eq!(ids, &["alpha", "zeta"]),
+            other => panic!("expected a loaded list, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_ollama_still_asks_for_a_model() {
         let mut modal = ConfigModal::new(test_theme());
         modal.show();
         modal.provider_selected = 2; // Ollama
-        assert!(modal.validate_current_step());
         modal.next_step(); // Provider -> BaseUrl
-        assert_eq!(modal.step(), ConfigStep::BaseUrl);
-        modal.next_step(); // BaseUrl -> ApiKey
+        modal.next_step(); // BaseUrl -> ApiKey (optional for Ollama)
         assert_eq!(modal.step(), ConfigStep::ApiKey);
-        modal.next_step(); // ApiKey -> Confirm (skips Model for Ollama)
-        assert_eq!(modal.step(), ConfigStep::Confirm);
+        modal.next_step(); // ApiKey -> Model
+        assert_eq!(modal.step(), ConfigStep::Model);
+        // A model name is required before moving on.
+        modal.next_step();
+        assert_eq!(modal.step(), ConfigStep::Model);
+    }
+
+    fn form(kind: ProviderKind, key: &str) -> ConfigFormData {
+        ConfigFormData {
+            provider_kind: Some(kind),
+            base_url: "https://example.com/v1".into(),
+            api_key: key.into(),
+            model: "my-model".into(),
+        }
+    }
+
+    fn temp_config() -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("okeanos-cfg-{}", uuid::Uuid::new_v4()));
+        (dir.join("nested").join("config.toml"), dir)
+    }
+
+    #[cfg(feature = "config-file")]
+    #[test]
+    fn test_write_config_creates_file_that_loads_as_config() {
+        let (path, dir) = temp_config();
+        // Quotes and backslashes in the key must survive.
+        write_config_file(&path, &form(ProviderKind::OpenAICompatible, r#"sk-"a\b"#)).unwrap();
+
+        let config = crate::config::Config::load_from_raw(Some(&path), None).unwrap();
+        // The saved file must pass validation, or the app can't start with it.
+        config.validate().unwrap();
+        let provider = config.provider.unwrap();
+        assert_eq!(provider.kind.as_deref(), Some("openai-compatible"));
+        assert_eq!(provider.base_url.as_deref(), Some("https://example.com/v1"));
+        assert_eq!(provider.api_key.as_deref(), Some(r#"sk-"a\b"#));
+        assert_eq!(config.model.unwrap().name.as_deref(), Some("my-model"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_write_config_merges_and_backs_up_existing_file() {
+        let (path, dir) = temp_config();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = "[ui]\ntheme = \"light\"\n\n[model]\nname = \"old\"\ntier = \"small\"\n";
+        std::fs::write(&path, original).unwrap();
+
+        write_config_file(&path, &form(ProviderKind::Anthropic, "sk-ant")).unwrap();
+
+        let merged: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert_eq!(merged["ui"]["theme"].as_str(), Some("light"));
+        assert_eq!(merged["model"]["name"].as_str(), Some("my-model"));
+        assert_eq!(merged["model"]["tier"].as_str(), Some("small"));
+        assert_eq!(merged["provider"]["kind"].as_str(), Some("anthropic"));
+        assert_eq!(
+            std::fs::read_to_string(path.with_extension("toml.bak")).unwrap(),
+            original
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_write_config_refuses_to_overwrite_invalid_toml() {
+        let (path, dir) = temp_config();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "this is = = not toml").unwrap();
+
+        let err = write_config_file(&path, &form(ProviderKind::OpenRouter, "k")).unwrap_err();
+        assert!(err.contains("not valid TOML"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "this is = = not toml"
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn test_known_model_gets_no_capabilities_or_tier_pin() {
+        let mut root = toml::Table::new();
+        let mut known = form(ProviderKind::OpenAI, "k");
+        known.model = "gpt-4o".into();
+        apply_form(&mut root, &known);
+        assert!(
+            root["model"]
+                .as_table()
+                .unwrap()
+                .get("capabilities")
+                .is_none()
+        );
+        assert!(root["model"].as_table().unwrap().get("tier").is_none());
+    }
+
+    #[test]
+    fn test_unknown_model_declares_cautious_capabilities() {
+        let mut root = toml::Table::new();
+        apply_form(&mut root, &form(ProviderKind::OpenAICompatible, "k"));
+        let caps = root["model"]["capabilities"].as_table().unwrap();
+        assert_eq!(caps["tool_calling"].as_bool(), Some(false));
+        assert_eq!(caps["tier"].as_str(), Some("small"));
+    }
+
+    #[test]
+    fn test_ollama_without_key_still_counts_as_configured() {
+        let mut root = toml::Table::new();
+        apply_form(&mut root, &form(ProviderKind::Ollama, ""));
+        assert_eq!(root["provider"]["api_key"].as_str(), Some("ollama"));
+    }
+
+    #[test]
+    fn test_paste_goes_to_current_text_field_cleaned() {
+        let mut modal = ConfigModal::new(test_theme());
+        modal.show();
+        modal.paste("ignored on the provider step");
+        assert!(modal.form.api_key.is_empty());
+
+        modal.next_step(); // BaseUrl
+        modal.form.base_url.clear();
+        modal.paste("  https://example.com/v1\r\n");
+        assert_eq!(modal.form.base_url, "https://example.com/v1");
+
+        modal.next_step(); // ApiKey
+        modal.paste("sk-abc\n");
+        assert_eq!(modal.form.api_key, "sk-abc");
     }
 
     #[test]
@@ -798,5 +1455,54 @@ mod tests {
         assert_eq!(modal.step(), ConfigStep::BaseUrl);
         modal.prev_step();
         assert_eq!(modal.step(), ConfigStep::Provider);
+    }
+
+    fn mouse(
+        kind: crossterm::event::MouseEventKind,
+        column: u16,
+        row: u16,
+    ) -> crossterm::event::MouseEvent {
+        crossterm::event::MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn test_mouse_click_selects_provider_and_continues() {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let mut modal = ConfigModal::new(test_theme());
+        modal.show();
+        let area = RRect::new(0, 0, 100, 30);
+        modal.render(area, &mut Buffer::empty(area));
+
+        let inner = modal.inner_area.get();
+        let row = inner.y + ConfigModal::PROVIDER_ROWS_OFFSET + 2;
+        modal.handle_mouse(mouse(
+            MouseEventKind::Down(MouseButton::Left),
+            inner.x + 3,
+            row,
+        ));
+
+        assert_eq!(modal.provider_selected, 2);
+        assert_eq!(modal.step(), ConfigStep::BaseUrl);
+        assert_eq!(modal.form.provider_kind, Some(ProviderKind::Ollama));
+    }
+
+    #[test]
+    fn test_mouse_wheel_moves_provider_selection_within_bounds() {
+        use crossterm::event::MouseEventKind;
+        let mut modal = ConfigModal::new(test_theme());
+        modal.show();
+        modal.handle_mouse(mouse(MouseEventKind::ScrollUp, 0, 0));
+        assert_eq!(modal.provider_selected, 0);
+        modal.handle_mouse(mouse(MouseEventKind::ScrollDown, 0, 0));
+        assert_eq!(modal.provider_selected, 1);
+        for _ in 0..10 {
+            modal.handle_mouse(mouse(MouseEventKind::ScrollDown, 0, 0));
+        }
+        assert_eq!(modal.provider_selected, ProviderKind::all().len() - 1);
     }
 }

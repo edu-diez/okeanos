@@ -11,6 +11,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Widget},
 };
+use std::cell::Cell;
 use std::sync::Arc;
 
 /// Command palette action.
@@ -25,6 +26,7 @@ pub enum CommandAction {
     Logs,
     Compact,
     Rotate,
+    Config,
     Custom(String),
 }
 
@@ -41,6 +43,7 @@ impl CommandAction {
             CommandAction::Logs => "/logs",
             CommandAction::Compact => "/compact",
             CommandAction::Rotate => "/rotate",
+            CommandAction::Config => "/config",
             CommandAction::Custom(s) => s,
         }
     }
@@ -57,6 +60,7 @@ impl CommandAction {
             CommandAction::Logs => "Show/hide log panel",
             CommandAction::Compact => "Compact context (summarize history)",
             CommandAction::Rotate => "Rotate session log (start new segment)",
+            CommandAction::Config => "Configure provider and model",
             CommandAction::Custom(_) => "Custom command",
         }
     }
@@ -73,6 +77,7 @@ impl CommandAction {
             CommandAction::Logs,
             CommandAction::Compact,
             CommandAction::Rotate,
+            CommandAction::Config,
         ]
     }
 }
@@ -86,6 +91,10 @@ pub struct CommandPalette {
     reduced_motion: bool,
     visible: bool,
     on_execute: Option<Box<dyn FnMut(CommandAction) + Send + Sync>>,
+    /// Palette panel and list rects/offset from the last render, for mouse hit-testing.
+    panel_area: Cell<RRect>,
+    list_area: Cell<RRect>,
+    list_offset: Cell<usize>,
 }
 
 impl CommandPalette {
@@ -100,6 +109,48 @@ impl CommandPalette {
             reduced_motion,
             visible: false,
             on_execute: None,
+            panel_area: Cell::new(RRect::default()),
+            list_area: Cell::new(RRect::default()),
+            list_offset: Cell::new(0),
+        }
+    }
+
+    /// Handle a mouse event: click runs the clicked command, click outside closes,
+    /// wheel moves the selection.
+    pub fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) -> bool {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        if !self.visible {
+            return false;
+        }
+        match mouse.kind {
+            MouseEventKind::ScrollUp => self.select_prev(),
+            MouseEventKind::ScrollDown => self.select_next(),
+            MouseEventKind::Down(MouseButton::Left) => {
+                let list = self.list_area.get();
+                if super::rect_contains(list, mouse.column, mouse.row) {
+                    let idx = self.list_offset.get() + (mouse.row - list.y) as usize;
+                    if idx < self.filtered.len() {
+                        self.list_state.select(Some(idx));
+                        self.execute_selected();
+                    }
+                } else if !super::rect_contains(self.panel_area.get(), mouse.column, mouse.row) {
+                    self.hide();
+                }
+            }
+            _ => {}
+        }
+        true
+    }
+
+    fn execute_selected(&mut self) {
+        if let Some(selected) = self.list_state.selected()
+            && let Some(action) = self.filtered.get(selected).cloned()
+        {
+            if let Some(mut callback) = self.on_execute.take() {
+                callback(action);
+                self.on_execute = Some(callback);
+            }
+            self.hide();
         }
     }
 
@@ -166,15 +217,7 @@ impl CommandPalette {
                 true
             }
             KeyCode::Enter => {
-                if let Some(selected) = self.list_state.selected()
-                    && let Some(action) = self.filtered.get(selected).cloned()
-                {
-                    if let Some(mut callback) = self.on_execute.take() {
-                        callback(action);
-                        self.on_execute = Some(callback);
-                    }
-                    self.hide();
-                }
+                self.execute_selected();
                 true
             }
             KeyCode::Tab | KeyCode::Down => {
@@ -293,6 +336,7 @@ impl CommandPalette {
         };
 
         block.render(palette_area, buf);
+        self.panel_area.set(palette_area);
 
         // Layout: query input + list
         let layout = Layout::default()
@@ -351,7 +395,10 @@ impl CommandPalette {
 
             let mut state = self.list_state.clone();
             ratatui::widgets::StatefulWidget::render(list, list_area, buf, &mut state);
+            self.list_area.set(list_area);
+            self.list_offset.set(state.offset());
         } else {
+            self.list_area.set(RRect::default());
             // No matches
             let line = Line::from(vec![
                 Span::styled(
@@ -428,7 +475,7 @@ mod tests {
         let palette = CommandPalette::new(test_theme());
         assert!(!palette.is_visible());
         assert_eq!(palette.query(), "");
-        assert_eq!(palette.filtered.len(), 9); // 9 built-in commands (including /compact, /rotate)
+        assert_eq!(palette.filtered.len(), 10); // built-in commands (including /compact, /rotate, /config)
     }
 
     #[test]
@@ -542,6 +589,55 @@ mod tests {
         palette.handle_key(key);
 
         assert_eq!(*executed.lock().unwrap(), Some(CommandAction::Help));
+        assert!(!palette.is_visible());
+    }
+
+    fn click(column: u16, row: u16) -> crossterm::event::MouseEvent {
+        crossterm::event::MouseEvent {
+            kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+            column,
+            row,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        }
+    }
+
+    fn rendered_palette() -> CommandPalette {
+        let mut palette = CommandPalette::new(test_theme());
+        palette.show();
+        let area = RRect::new(0, 0, 100, 30);
+        palette.render(area, &mut Buffer::empty(area));
+        palette
+    }
+
+    #[test]
+    fn test_mouse_click_runs_clicked_command() {
+        let mut palette = rendered_palette();
+        let executed = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let executed_clone = executed.clone();
+        palette.on_execute(move |action| *executed_clone.lock().unwrap() = Some(action));
+
+        let list = palette.list_area.get();
+        palette.handle_mouse(click(list.x + 2, list.y + 2));
+
+        assert_eq!(*executed.lock().unwrap(), Some(CommandAction::Redo));
+        assert!(!palette.is_visible());
+    }
+
+    #[test]
+    fn test_mouse_click_outside_closes_and_wheel_selects() {
+        let mut palette = rendered_palette();
+        let wheel = |kind| crossterm::event::MouseEvent {
+            kind,
+            column: 0,
+            row: 0,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        };
+        palette.handle_mouse(wheel(crossterm::event::MouseEventKind::ScrollDown));
+        assert_eq!(palette.list_state.selected(), Some(1));
+        palette.handle_mouse(wheel(crossterm::event::MouseEventKind::ScrollUp));
+        assert_eq!(palette.list_state.selected(), Some(0));
+
+        palette.handle_mouse(click(0, 0));
         assert!(!palette.is_visible());
     }
 }

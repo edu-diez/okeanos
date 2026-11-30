@@ -4,6 +4,7 @@
 //! Add via `/todo`; completing toggles the row.
 //! Completed items fade to `muted`.
 
+use super::{ListHits, WHEEL_LINES, move_selection, wrap_text};
 use crate::events::{Event, Todo};
 use crate::ui::theme::{SemanticRole, Theme};
 use ratatui::{
@@ -13,6 +14,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Widget},
 };
+use std::collections::HashSet;
 use std::sync::Arc;
 
 /// Todo panel state.
@@ -20,6 +22,9 @@ use std::sync::Arc;
 pub struct TodoPanel {
     todos: Vec<Todo>,
     list_state: ListState,
+    hits: ListHits,
+    /// Ids of todos whose full title is shown.
+    detailed: HashSet<String>,
     theme: Arc<Theme>,
     reduced_motion: bool,
     expanded: bool,
@@ -31,10 +36,49 @@ impl TodoPanel {
         Self {
             todos: Vec::new(),
             list_state: ListState::default(),
+            hits: ListHits::default(),
+            detailed: HashSet::new(),
             theme,
             reduced_motion,
             expanded: true,
         }
+    }
+
+    /// Forget mouse regions (panel not drawn this frame).
+    pub fn clear_hits(&mut self) {
+        self.hits.clear();
+    }
+
+    /// Handle a mouse event. Wheel scrolls the list; a left click selects a todo and
+    /// shows/hides its full title; clicking the collapsed summary expands the panel.
+    /// Returns true if the pointer was over this panel.
+    pub fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) -> bool {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        if !self.hits.contains(mouse.column, mouse.row) {
+            return false;
+        }
+        match mouse.kind {
+            MouseEventKind::ScrollUp => {
+                move_selection(&mut self.list_state, self.todos.len(), -WHEEL_LINES)
+            }
+            MouseEventKind::ScrollDown => {
+                move_selection(&mut self.list_state, self.todos.len(), WHEEL_LINES)
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                if !self.expanded {
+                    self.expanded = true;
+                } else if let Some((idx, _)) = self.hits.item_at(mouse.column, mouse.row)
+                    && let Some(todo) = self.todos.get(idx)
+                {
+                    self.list_state.select(Some(idx));
+                    if !self.detailed.remove(&todo.id) {
+                        self.detailed.insert(todo.id.clone());
+                    }
+                }
+            }
+            _ => {}
+        }
+        true
     }
 
     /// Set the theme (for runtime theme switching).
@@ -132,12 +176,23 @@ impl TodoPanel {
             .border_style(self.theme.style(SemanticRole::CanvasBorder))
             .style(self.theme.style(SemanticRole::CanvasBg));
 
+        let inner = RRect {
+            x: area.x + 1,
+            y: area.y + 1,
+            width: area.width.saturating_sub(2),
+            height: area.height.saturating_sub(2),
+        };
+        let content = block.inner(inner);
+        // Leave room for the highlight symbol and indent when wrapping full titles.
+        let wrap_width = content.width.saturating_sub(6) as usize;
+
         let items: Vec<ListItem> = self
             .todos
             .iter()
             .enumerate()
-            .map(|(idx, todo)| self.render_todo(idx, todo))
+            .map(|(idx, todo)| self.render_todo(idx, todo, wrap_width))
             .collect();
+        let heights: Vec<usize> = items.iter().map(ListItem::height).collect();
 
         let list = List::new(items)
             .block(block)
@@ -148,20 +203,15 @@ impl TodoPanel {
             )
             .highlight_symbol("► ");
 
-        let inner = RRect {
-            x: area.x + 1,
-            y: area.y + 1,
-            width: area.width.saturating_sub(2),
-            height: area.height.saturating_sub(2),
-        };
-
         let mut state = self.list_state.clone();
         ratatui::widgets::StatefulWidget::render(list, inner, buf, &mut state);
+        self.hits.record(content, state.offset(), heights);
         self.list_state = state;
     }
 
     /// Render collapsed state (just a summary line).
-    fn render_collapsed(&self, area: RRect, buf: &mut Buffer) {
+    fn render_collapsed(&mut self, area: RRect, buf: &mut Buffer) {
+        self.hits.set_area(area);
         let total = self.todos.len();
         let done = self.todos.iter().filter(|t| t.done).count();
         let pending = total - done;
@@ -190,7 +240,7 @@ impl TodoPanel {
     }
 
     /// Render a single todo item.
-    fn render_todo(&self, _idx: usize, todo: &Todo) -> ListItem<'_> {
+    fn render_todo(&self, _idx: usize, todo: &Todo, wrap_width: usize) -> ListItem<'_> {
         let checkbox = if todo.done { "[x]" } else { "[ ]" };
         let checkbox_style = if todo.done {
             self.theme.style(SemanticRole::Ok)
@@ -212,15 +262,24 @@ impl TodoPanel {
             Span::styled(" pending ", self.chip_style(SemanticRole::Pending))
         };
 
-        let line = Line::from(vec![
+        let mut lines = vec![Line::from(vec![
             Span::styled(checkbox, checkbox_style.add_modifier(Modifier::BOLD)),
             Span::raw(" "),
             Span::styled(todo.title.clone(), title_style),
             Span::raw(" "),
             status_chip,
-        ]);
+        ])];
 
-        ListItem::new(line).style(self.theme.style(SemanticRole::CanvasBg))
+        if self.detailed.contains(&todo.id) {
+            for text in wrap_text(&todo.title, wrap_width) {
+                lines.push(Line::from(vec![
+                    Span::raw("    "),
+                    Span::styled(text, self.theme.style(SemanticRole::CanvasFg)),
+                ]));
+            }
+        }
+
+        ListItem::new(lines).style(self.theme.style(SemanticRole::CanvasBg))
     }
 
     /// Get chip style for a semantic role.
@@ -291,6 +350,55 @@ mod tests {
         panel.handle_event(&crate::events::Event::Todo(todo));
         assert_eq!(panel.len(), 1);
         assert_eq!(panel.pending_count(), 1);
+    }
+
+    fn rendered_panel(titles: &[&str]) -> TodoPanel {
+        let mut panel = TodoPanel::new(test_theme());
+        for (i, title) in titles.iter().enumerate() {
+            panel.handle_event(&crate::events::Event::Todo(Todo {
+                id: i.to_string(),
+                title: title.to_string(),
+                done: false,
+            }));
+        }
+        let area = RRect::new(0, 0, 40, 12);
+        panel.render(area, &mut Buffer::empty(area));
+        panel
+    }
+
+    #[test]
+    fn test_mouse_click_shows_full_title_and_moves_following_rows() {
+        use crate::ui::components::test_util::click;
+        let mut panel = rendered_panel(&["first task", "second task"]);
+
+        // Content starts at (2, 2).
+        assert!(panel.handle_mouse(click(5, 2)));
+        assert!(panel.detailed.contains("0"));
+        assert_eq!(panel.selected(), Some(0));
+
+        // After re-rendering, item 0 spans two or more rows, so row 3 is still item 0.
+        let area = RRect::new(0, 0, 40, 12);
+        panel.render(area, &mut Buffer::empty(area));
+        panel.handle_mouse(click(5, 3));
+        assert!(!panel.detailed.contains("0"));
+        assert!(!panel.detailed.contains("1"));
+
+        // Clicking again hides it; the second item is now on row 3.
+        panel.render(area, &mut Buffer::empty(area));
+        panel.handle_mouse(click(5, 3));
+        assert!(panel.detailed.contains("1"));
+    }
+
+    #[test]
+    fn test_mouse_click_on_collapsed_summary_expands() {
+        use crate::ui::components::test_util::click;
+        let mut panel = rendered_panel(&["task"]);
+        panel.set_expanded(false);
+        let area = RRect::new(0, 0, 40, 12);
+        panel.render(area, &mut Buffer::empty(area));
+
+        assert!(panel.handle_mouse(click(3, 1)));
+        assert!(panel.expanded);
     }
 
     #[test]

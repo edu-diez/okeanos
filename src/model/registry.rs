@@ -147,7 +147,7 @@ pub fn build_from_config(
     Some(build_model(&spec, &model_id, caps.clone(), pricing))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "config-file"))]
 mod tests {
     use super::*;
 

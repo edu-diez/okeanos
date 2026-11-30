@@ -137,15 +137,7 @@ pub mod file_load {
         Ok((config, dropped))
     }
     pub fn discover_global_config() -> Option<PathBuf> {
-        let config_home = std::env::var("XDG_CONFIG_HOME")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                std::env::var("HOME")
-                    .map(|h| format!("{h}/.config"))
-                    .unwrap_or_else(|_| ".config".to_string())
-            });
-        let path = Path::new(&config_home).join("okeanos").join("config.toml");
+        let path = crate::context::memory::user_config_dir()?.join("config.toml");
         if path.is_file() { Some(path) } else { None }
     }
 
@@ -195,15 +187,7 @@ pub mod file_load {
 
     /// Discover the user/global agents directory (`~/.config/okeanos/agents`).
     pub fn discover_user_agents_dir() -> Option<PathBuf> {
-        let config_home = std::env::var("XDG_CONFIG_HOME")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| {
-                std::env::var("HOME")
-                    .map(|h| format!("{h}/.config"))
-                    .unwrap_or_else(|_| ".config".to_string())
-            });
-        let path = Path::new(&config_home).join("okeanos").join("agents");
+        let path = crate::context::memory::user_config_dir()?.join("agents");
         if path.is_dir() { Some(path) } else { None }
     }
 }
@@ -223,8 +207,42 @@ use serde::{Deserialize, Serialize};
 #[cfg(feature = "config-file")]
 use std::path::Path;
 use std::path::PathBuf;
+#[cfg(feature = "config-file")]
 use std::sync::Arc;
 use thiserror::Error;
+
+/// Resolve `{env:VAR}` / `{file:path}` references in a secret typed into the setup, the
+/// same way loading the saved config will. Returns the value unchanged without the
+/// `config-file` feature.
+pub fn resolve_secret(value: &str) -> Result<String, String> {
+    #[cfg(feature = "config-file")]
+    {
+        secret::substitute(value, "provider.api_key").map_err(|e| e.to_string())
+    }
+    #[cfg(not(feature = "config-file"))]
+    {
+        Ok(value.to_string())
+    }
+}
+
+/// Whether `name` is a model whose capabilities okeanos already knows: a few built-in
+/// names or anything in the model catalog (bundled snapshot plus the refreshed cache).
+/// Other models must declare `[model.capabilities]`.
+pub fn is_known_model(name: &str) -> bool {
+    matches!(
+        name,
+        "gpt-4o"
+            | "gpt-4o-mini"
+            | "gpt-4-turbo"
+            | "gpt-3.5-turbo"
+            | "claude-3-5-sonnet"
+            | "claude-3-haiku"
+            | "gemini-1.5-pro"
+            | "gemini-1.5-flash"
+            | "gemini-1.0-pro"
+            | "gemini-1.0-ultra"
+    ) || crate::model::catalog::lookup(name).is_some()
+}
 
 /// Top-level configuration, populated from layered TOML files or programmatically.
 ///
@@ -797,21 +815,9 @@ impl Config {
 
         // Validate model section
         if let Some(model) = &self.model {
-            // If model name is explicitly set and it's not a known model, require explicit capabilities
+            // A model that isn't recognised needs explicit capabilities (never guessed).
             let is_known_model = model.name.as_ref().is_some_and(|n| {
-                matches!(
-                    n.as_str(),
-                    "gpt-4o"
-                        | "gpt-4o-mini"
-                        | "gpt-4-turbo"
-                        | "gpt-3.5-turbo"
-                        | "claude-3-5-sonnet"
-                        | "claude-3-haiku"
-                        | "gemini-1.5-pro"
-                        | "gemini-1.5-flash"
-                        | "gemini-1.0-pro"
-                        | "gemini-1.0-ultra"
-                )
+                is_known_model(n) || is_known_model(&crate::model::registry::resolve(self, n).1)
             });
 
             if model.name.is_some() && !is_known_model {
@@ -1388,7 +1394,7 @@ impl Config {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "config-file"))]
 mod tests {
     use super::*;
     use crate::config::secret::substitute;
