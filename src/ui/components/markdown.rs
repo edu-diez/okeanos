@@ -87,7 +87,7 @@ fn render_plain_text(content: &str, theme: &Theme) -> Vec<Line<'static>> {
         .map(|line| {
             Line::from(vec![Span::styled(
                 line.to_string(),
-                theme.style(SemanticRole::Assistant),
+                theme.style(SemanticRole::CanvasFg),
             )])
         })
         .collect()
@@ -262,7 +262,7 @@ fn render_markdown_internal(content: &str, theme: &Theme, max_width: u16) -> Vec
                 if in_code_block {
                     code_block_content.push_str(&text);
                 } else {
-                    let mut style = theme.style(SemanticRole::Assistant);
+                    let mut style = theme.style(SemanticRole::CanvasFg);
                     if heading_level > 0 {
                         style = style.add_modifier(Modifier::BOLD);
                     }

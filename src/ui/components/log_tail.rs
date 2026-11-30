@@ -2,7 +2,7 @@
 //!
 //! Autoscroll on new lines; level color (system/ok/error); optional filter chips.
 
-use super::{ListHits, WHEEL_LINES, wrap_text};
+use super::{ListHits, WHEEL_LINES, wrap_line};
 use crate::events::{Event, Log, LogLevel};
 use crate::ui::theme::{SemanticRole, Theme};
 use ratatui::{
@@ -12,7 +12,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, List, ListItem, ListState, Scrollbar, ScrollbarOrientation},
 };
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 use std::sync::Arc;
 
 /// Maximum log lines to keep.
@@ -24,9 +24,6 @@ pub struct LogTailPanel {
     logs: VecDeque<LogEntry>,
     list_state: ListState,
     hits: ListHits,
-    next_seq: u64,
-    /// Sequence numbers of entries whose full message is shown.
-    detailed: HashSet<u64>,
     auto_scroll: bool,
     theme: Arc<Theme>,
     reduced_motion: bool,
@@ -38,7 +35,6 @@ struct LogEntry {
     log: Log,
     /// Local time the entry was logged, formatted once so it never changes.
     time: String,
-    seq: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -57,8 +53,6 @@ impl LogTailPanel {
             logs: VecDeque::with_capacity(MAX_LOG_LINES),
             list_state: ListState::default(),
             hits: ListHits::default(),
-            next_seq: 0,
-            detailed: HashSet::new(),
             auto_scroll: true,
             theme,
             reduced_motion,
@@ -89,15 +83,11 @@ impl LogTailPanel {
         let entry = LogEntry {
             log,
             time: chrono::Local::now().format("%H:%M:%S").to_string(),
-            seq: self.next_seq,
         };
-        self.next_seq += 1;
 
         self.logs.push_back(entry);
-        if self.logs.len() > MAX_LOG_LINES
-            && let Some(old) = self.logs.pop_front()
-        {
-            self.detailed.remove(&old.seq);
+        if self.logs.len() > MAX_LOG_LINES {
+            self.logs.pop_front();
         }
 
         if self.auto_scroll {
@@ -163,7 +153,7 @@ impl LogTailPanel {
     }
 
     /// Handle a mouse event. Wheel scrolls (reaching the bottom resumes autoscroll); a
-    /// left click selects a line and shows/hides its full wrapped message.
+    /// left click selects a line.
     /// Returns true if the pointer was over this panel.
     pub fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) -> bool {
         use crossterm::event::{MouseButton, MouseEventKind};
@@ -182,14 +172,9 @@ impl LogTailPanel {
                 }
             }
             MouseEventKind::Down(MouseButton::Left) => {
-                if let Some((idx, _)) = self.hits.item_at(mouse.column, mouse.row)
-                    && let Some(seq) = self.filtered_logs().get(idx).map(|e| e.seq)
-                {
+                if let Some((idx, _)) = self.hits.item_at(mouse.column, mouse.row) {
                     self.auto_scroll = false;
                     self.list_state.select(Some(idx));
-                    if !self.detailed.remove(&seq) {
-                        self.detailed.insert(seq);
-                    }
                 }
             }
             _ => {}
@@ -227,18 +212,14 @@ impl LogTailPanel {
     pub fn render(&mut self, area: RRect, buf: &mut Buffer) {
         let block = Block::default()
             .title(self.title())
+            .title_style(self.theme.title_style())
             .borders(Borders::ALL)
+            .padding(ratatui::widgets::Padding::horizontal(1))
             .border_style(self.theme.style(SemanticRole::CanvasBorder))
             .style(self.theme.style(SemanticRole::CanvasBg));
 
-        let inner = RRect {
-            x: area.x + 1,
-            y: area.y + 1,
-            width: area.width.saturating_sub(2),
-            height: area.height.saturating_sub(2),
-        };
-        let content = block.inner(inner);
-        let wrap_width = content.width.saturating_sub(6) as usize;
+        let content = block.inner(area);
+        let wrap_width = content.width.saturating_sub(2) as usize;
 
         let items: Vec<ListItem> = self
             .filtered_logs()
@@ -254,15 +235,16 @@ impl LogTailPanel {
                     .bg(self.theme.color(SemanticRole::CanvasBorder))
                     .add_modifier(Modifier::BOLD),
             )
-            .highlight_symbol("► ");
+            .highlight_symbol("► ")
+            .highlight_spacing(ratatui::widgets::HighlightSpacing::Always);
 
         let mut state = self.list_state.clone();
-        ratatui::widgets::StatefulWidget::render(list, inner, buf, &mut state);
+        ratatui::widgets::StatefulWidget::render(list, area, buf, &mut state);
         self.hits.record(content, state.offset(), heights);
         self.list_state = state;
 
         // Scrollbar
-        if self.filtered_count() > inner.height as usize {
+        if self.filtered_count() > content.height as usize {
             let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
                 .begin_symbol(Some("▲"))
                 .end_symbol(Some("▼"))
@@ -299,7 +281,7 @@ impl LogTailPanel {
 
         let ts = entry.time.clone();
 
-        let mut lines = vec![Line::from(vec![
+        let line = Line::from(vec![
             Span::styled(
                 level_glyph,
                 self.theme.style(level_role).add_modifier(Modifier::BOLD),
@@ -308,18 +290,11 @@ impl LogTailPanel {
             Span::styled(ts, self.theme.style(SemanticRole::CanvasMuted)),
             Span::raw(" "),
             Span::styled(log.message.clone(), self.log_level_style(log.level.clone())),
-        ])];
+        ]);
 
-        if self.detailed.contains(&entry.seq) {
-            for text in wrap_text(&log.message, wrap_width) {
-                lines.push(Line::from(vec![
-                    Span::raw("    "),
-                    Span::styled(text, self.log_level_style(log.level.clone())),
-                ]));
-            }
-        }
-
-        ListItem::new(lines)
+        // Long messages wrap under the message text, after the glyph and time.
+        let prefix = 1 + 1 + entry.time.chars().count() + 1;
+        ListItem::new(wrap_line(line, wrap_width, 4, prefix))
     }
 
     /// Get style for log level.
@@ -411,18 +386,30 @@ mod tests {
     }
 
     #[test]
-    fn test_mouse_click_toggles_full_message() {
+    fn test_mouse_click_selects_a_line() {
         use crate::ui::components::test_util::click;
         let mut panel = rendered_panel(3);
-        // Content starts at (2, 2); the first entry is on row 2.
-        panel.handle_mouse(click(6, 2));
-        assert!(panel.detailed.contains(&0));
+        // Content starts at (1, 1); the first entry is on row 1.
+        panel.handle_mouse(click(6, 1));
+        assert_eq!(panel.list_state.selected(), Some(0));
         assert!(!panel.auto_scroll);
+    }
 
-        let area = RRect::new(0, 0, 50, 10);
-        panel.render(area, &mut Buffer::empty(area));
-        panel.handle_mouse(click(6, 2));
-        assert!(panel.detailed.is_empty());
+    #[test]
+    fn test_long_messages_wrap_instead_of_being_cut_off() {
+        let mut panel = LogTailPanel::new(test_theme());
+        panel.handle_event(&crate::events::Event::Log(Log {
+            level: LogLevel::Info,
+            message: "alpha beta gamma delta epsilon zeta eta theta iota kappa omega".to_string(),
+        }));
+        let area = RRect::new(0, 0, 40, 8);
+        let mut buf = Buffer::empty(area);
+        panel.render(area, &mut buf);
+        let text: String = (0..area.height)
+            .flat_map(|y| (0..area.width).map(move |x| (x, y)))
+            .map(|(x, y)| buf[(x, y)].symbol().to_string())
+            .collect();
+        assert!(text.contains("omega"), "the end of the message is cut off");
     }
 
     #[test]

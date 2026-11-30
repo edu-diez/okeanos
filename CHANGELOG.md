@@ -4,6 +4,23 @@ All notable changes to okeanos are documented here. The format follows [Keep a C
 
 Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](docs/roadmap.md).
 
+## [0.29.0]
+### Added
+- TUI: slash commands typed in the prompt (`/undo`, `/redo`, `/provider`, …) now run instead of being sent to the model; unknown ones show an error. `Ctrl+P` opens the command palette and is shown in the key hints.
+- TUI: `/model` opens a picker with the models of your configured providers and switches the running session to the one you choose (session only, history kept; only catalog models). `/provider` (alias `/config`) opens the provider setup.
+- TUI: `↑`/`↓` in the prompt recall earlier prompts and commands from the session (and restore your draft); `PgUp`/`PgDn` now scroll the conversation even while the prompt is empty.
+- TUI: when you scroll up and the newest message is out of view, a "↓ Jump to latest" button appears in the conversation; click it or press `Ctrl+End` to return to the end (`Ctrl+Home` goes to the oldest). `Home`/`End` during a turn were swapped and now go to the oldest/newest message.
+- TUI status bar shows an MCP chip (`mcp: ✓ 2/2 (14 tools)`: how many enabled servers have tools available); the `status` event gains an optional `mcp` field.
+### Changed
+- TUI status bar is a single row: model, tokens, cost, retries (only when non-zero), MCP chip and permission mode. Elapsed time and the interactive mode are gone from it; the `status` event still carries them.
+- TUI panes are flush with the screen edges and each other, with bold foreground titles; assistant text uses the normal foreground and keeps the accent color for highlights (role chip, inline code, links, heading markers). The right rail splits roughly 30% tool calls, 22% todos, 14% FleetView, rest logs.
+- Log lines are always shown in full (wrapped); clicking one only selects it.
+### Fixed
+- Long messages in the conversation (assistant text, tool calls and results) and long Logs lines were cut off at the pane edge instead of wrapping. They now wrap on word boundaries with a hanging indent and re-wrap on resize.
+- The input composer cut off the bottom of the conversation and right rail; panes now end above it. FleetView's frame was a different size from the other panes.
+- Every reply was logged a second time in the Logs panel as "Task complete: <reply>".
+- Typing `:` anywhere in the prompt opened the command palette instead of inserting a colon; `:` now only opens it on an empty prompt.
+
 ## [0.28.0]
 ### Added
 - Provider setup: the model step now fetches the provider's model list from the base URL and API key you entered, with type-to-filter, arrow/wheel/click selection and `Ctrl+R` to reload; typing a model name by hand still works.

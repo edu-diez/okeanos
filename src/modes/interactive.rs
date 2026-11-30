@@ -199,6 +199,13 @@ pub(crate) async fn run_interactive_tui(
     // Initialize MCP client and register discovered tools (feature-gated)
     #[cfg(feature = "mcp")]
     let _mcp_client = { init_mcp_client(&mut tools, config).await? };
+    #[cfg(feature = "mcp")]
+    let mcp_summary = match &_mcp_client {
+        Some(client) => Some(client.summary().await),
+        None => None,
+    };
+    #[cfg(not(feature = "mcp"))]
+    let mcp_summary: Option<okeanos::events::McpSummary> = None;
 
     // Load agent registry for sub-agent delegation
     let agent_registry = Arc::new(
@@ -258,6 +265,13 @@ pub(crate) async fn run_interactive_tui(
 
     // Set provider/model configuration status for welcome screen
     tui_app.set_permission_mode(permission_mode);
+    tui_app.set_current_model(&model_name);
+    let config_root = cli.root.clone();
+    tui_app.set_model_sources(Arc::new(move || {
+        Config::load_raw(config_root.as_deref())
+            .map(|c| okeanos::ui::components::ModelSource::from_config(&c))
+            .unwrap_or_default()
+    }));
     tui_app.set_config_status(provider_configured, configured_model);
 
     // Get the approval receiver from the TUI app for the ReAct loop
@@ -291,6 +305,7 @@ pub(crate) async fn run_interactive_tui(
     ))
     .with_verify(config.verify.as_ref())
     .with_model_overrides(config, &model_name)
+    .with_mcp_summary(mcp_summary)
     .with_agent_registry(agent_registry.clone());
 
     if let Some(summarizer) = build_summarizer(config) {
@@ -373,7 +388,12 @@ pub(crate) async fn run_tui_and_loop(
 
         // A provider was just saved in the configuration modal: switch to it.
         if tui_app.take_provider_reload() {
-            reload_provider(cli, &mut loop_, &tui_app).await;
+            reload_provider(cli, &mut loop_, &mut tui_app).await;
+        }
+
+        // A model was picked with `/model`: switch to it.
+        if let Some(name) = tui_app.take_model_switch() {
+            switch_model(cli, &mut loop_, &mut tui_app, &name).await;
         }
 
         // Check for undo/redo actions from command palette
@@ -578,6 +598,7 @@ async fn pump_ui(
             &mut tui_app.input_composer,
             welcome_screen,
             &tui_app.config_modal,
+            &tui_app.model_picker,
             &theme,
         )
     })?;
@@ -604,7 +625,7 @@ async fn run_turn(
         tui_app
             .emit_log(
                 LogLevel::Warn,
-                "No provider is configured yet. Set one up to continue (press : then /config to reopen this)."
+                "No provider is configured yet. Set one up to continue (type /provider to reopen this)."
                     .to_string(),
             )
             .await;
@@ -665,7 +686,7 @@ async fn run_turn(
 async fn reload_provider(
     cli: &Cli,
     loop_: &mut okeanos::harness::react::ReactLoop<ActiveModel>,
-    tui_app: &okeanos::ui::TerminalApp,
+    tui_app: &mut okeanos::ui::TerminalApp,
 ) {
     use okeanos::events::LogLevel;
 
@@ -686,9 +707,66 @@ async fn reload_provider(
                 )
             } else {
                 loop_.set_model(model);
+                tui_app.set_current_model(&name);
                 (LogLevel::Info, format!("Now using {name}."))
             }
         }
+    };
+    tui_app.emit_log(level, message).await;
+}
+
+/// Switch the running loop to `name` (`model` or `<provider>/<model>`) picked with `/model`.
+/// This session only; nothing is written to the config. History is kept.
+#[cfg(feature = "tui")]
+async fn switch_model(
+    cli: &Cli,
+    loop_: &mut okeanos::harness::react::ReactLoop<ActiveModel>,
+    tui_app: &mut okeanos::ui::TerminalApp,
+    name: &str,
+) {
+    use okeanos::events::LogLevel;
+
+    let outcome = Config::load_raw(cli.root.as_deref())
+        .map_err(|e| format!("the configuration did not reload: {e}"))
+        .and_then(|mut config| {
+            let (spec, id) = okeanos::model::registry::resolve(&config, name);
+            if spec.is_none() {
+                return Err("no provider with an API key serves it".to_string());
+            }
+            // Capabilities are never guessed: only catalog models can be switched to.
+            if !(okeanos::config::is_known_model(name) || okeanos::config::is_known_model(&id)) {
+                return Err(format!(
+                    "capabilities of '{id}' are unknown (not in the model catalog); \
+                     set it as model.name with [model.capabilities] instead"
+                ));
+            }
+            // Pinned limits and capabilities in the config describe the configured model,
+            // not the one picked here.
+            let section = config.model.get_or_insert_with(Default::default);
+            section.name = Some(name.to_string());
+            section.tier = None;
+            section.max_context = None;
+            section.max_output = None;
+            section.temperature = None;
+            section.capabilities = None;
+            let mut caps = config.to_model_capabilities(None);
+            apply_learned_tier(&config, name, &mut caps);
+            let model = build_active_model(&config, name, &caps);
+            if model.is_mock() {
+                return Err("no usable provider (is an API key set?)".to_string());
+            }
+            Ok(model)
+        });
+    let (level, message) = match outcome {
+        Ok(model) => {
+            loop_.set_model(model);
+            tui_app.set_current_model(name);
+            (
+                LogLevel::Info,
+                format!("Now using {name} (this session only)."),
+            )
+        }
+        Err(e) => (LogLevel::Error, format!("Couldn't switch to {name}: {e}.")),
     };
     tui_app.emit_log(level, message).await;
 }

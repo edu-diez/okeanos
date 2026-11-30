@@ -194,6 +194,13 @@ pub(crate) async fn run_headless(
     // Initialize MCP client and register discovered tools (feature-gated)
     #[cfg(feature = "mcp")]
     let _mcp_client = { init_mcp_client(&mut tools, config).await? };
+    #[cfg(feature = "mcp")]
+    let mcp_summary = match &_mcp_client {
+        Some(client) => Some(client.summary().await),
+        None => None,
+    };
+    #[cfg(not(feature = "mcp"))]
+    let mcp_summary: Option<okeanos::events::McpSummary> = None;
 
     // Load agent registry for sub-agent delegation
     let agent_registry = Arc::new(
@@ -254,6 +261,7 @@ pub(crate) async fn run_headless(
         ))
         .with_verify(config.verify.as_ref())
         .with_model_overrides(config, &model_name)
+        .with_mcp_summary(mcp_summary)
         .with_agent_registry(agent_registry.clone());
 
     if let Some(summarizer) = build_summarizer(config) {

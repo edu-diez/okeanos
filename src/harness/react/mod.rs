@@ -164,6 +164,8 @@ pub struct ReactLoop<M: Model> {
     project_root: Option<std::path::PathBuf>,
     /// Agent registry for sub-agent delegation.
     agent_registry: Option<Arc<crate::config::AgentRegistry>>,
+    /// MCP availability reported in status events.
+    mcp_summary: Option<crate::events::McpSummary>,
     /// Active sub-agent handles for monitoring and cleanup.
     subagent_handles: Vec<crate::harness::SubAgentHandle>,
     /// Remaining spawn budget for sub-agent delegation (default 64).
@@ -308,6 +310,7 @@ impl<M: Model + 'static> ReactLoop<M> {
             event_index: 0,
             project_root: None,
             agent_registry: None,
+            mcp_summary: None,
             subagent_handles: Vec::new(),
             spawn_budget: 64,
             delegation_depth: 0,
@@ -534,6 +537,12 @@ impl<M: Model + 'static> ReactLoop<M> {
     /// Set the tool result cache for idempotent tool calls (read, grep).
     pub fn with_tool_cache(mut self, config: CacheConfig) -> Self {
         self.tool_cache = Some(ToolResultCache::new(config));
+        self
+    }
+
+    /// Report MCP availability in status events.
+    pub fn with_mcp_summary(mut self, summary: Option<crate::events::McpSummary>) -> Self {
+        self.mcp_summary = summary;
         self
     }
 
@@ -1888,6 +1897,7 @@ impl<M: Model + 'static> ReactLoop<M> {
             elapsed_ms: self.start_time.elapsed().as_millis() as u64,
             retries: self.retries,
             mode: self.policy.mode().as_str().to_string(),
+            mcp: self.mcp_summary,
         }));
     }
 

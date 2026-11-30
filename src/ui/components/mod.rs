@@ -9,6 +9,7 @@ pub mod input_composer;
 pub mod log_tail;
 #[cfg(feature = "markdown")]
 pub mod markdown;
+pub mod model_picker;
 pub mod status_bar;
 pub mod todo_panel;
 pub mod tool_panel;
@@ -23,6 +24,7 @@ pub use input_composer::{ComposerMouse, ComposerStatus, InputComposer};
 pub use log_tail::{LogFilter, LogTailPanel};
 #[cfg(feature = "markdown")]
 pub use markdown::{RenderMode, render_markdown};
+pub use model_picker::{ModelPicker, ModelSource};
 pub use status_bar::StatusBar;
 pub use todo_panel::TodoPanel;
 pub use tool_panel::ToolPanel;
@@ -73,6 +75,98 @@ pub(crate) fn wrap_text(text: &str, width: usize) -> Vec<String> {
         lines.push(current.trim_end().to_string());
     }
     lines
+}
+
+/// Wrap one styled line to `width` cells on word boundaries, keeping each span's style.
+///
+/// The first `keep` spans (a role chip and its spacer) stay together on the first row.
+/// Continuation rows are indented by `hang` cells, and long words are split. `\n` inside
+/// a span forces a break.
+pub(crate) fn wrap_line<'a>(
+    line: ratatui::text::Line<'a>,
+    width: usize,
+    keep: usize,
+    hang: usize,
+) -> Vec<ratatui::text::Line<'a>> {
+    use ratatui::style::Style;
+    use ratatui::text::{Line, Span};
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+
+    let width = width.max(1);
+    let hang = hang.min(width.saturating_sub(1));
+    let line_style = line.style;
+    let alignment = line.alignment;
+    let mut rows: Vec<Vec<Span<'a>>> = vec![Vec::new()];
+    let mut used = 0usize;
+
+    let new_row = |rows: &mut Vec<Vec<Span<'a>>>, used: &mut usize| {
+        rows.push(if hang > 0 {
+            vec![Span::raw(" ".repeat(hang))]
+        } else {
+            Vec::new()
+        });
+        *used = hang;
+    };
+    let push = |rows: &mut Vec<Vec<Span<'a>>>, used: &mut usize, text: &str, style: Style| {
+        *used += text.width();
+        rows.last_mut()
+            .unwrap()
+            .push(Span::styled(text.to_string(), style));
+    };
+
+    for (i, span) in line.spans.into_iter().enumerate() {
+        let style = span.style;
+        if i < keep {
+            push(&mut rows, &mut used, &span.content, style);
+            continue;
+        }
+        for (n, part) in span.content.split('\n').enumerate() {
+            if n > 0 {
+                new_row(&mut rows, &mut used);
+            }
+            for token in part.split_inclusive(' ') {
+                let word_w = token.trim_end_matches(' ').width();
+                // A row that holds only its indent can't be wrapped any earlier.
+                let at_start = used <= hang;
+                if used + word_w > width && !at_start {
+                    new_row(&mut rows, &mut used);
+                }
+                if token.trim_end_matches(' ').is_empty() && rows.len() > 1 && used <= hang {
+                    continue; // no leading blanks on continuation rows
+                }
+                if used + word_w <= width {
+                    push(&mut rows, &mut used, token, style);
+                    continue;
+                }
+                // Longer than a whole row: split it by characters.
+                let mut chunk = String::new();
+                let mut chunk_w = 0;
+                for ch in token.chars() {
+                    let w = ch.width().unwrap_or(0);
+                    if used + chunk_w + w > width && !chunk.is_empty() {
+                        push(&mut rows, &mut used, &chunk, style);
+                        chunk.clear();
+                        chunk_w = 0;
+                        new_row(&mut rows, &mut used);
+                    }
+                    chunk.push(ch);
+                    chunk_w += w;
+                }
+                if !chunk.is_empty() {
+                    push(&mut rows, &mut used, &chunk, style);
+                }
+            }
+        }
+    }
+
+    rows.into_iter()
+        .map(|spans| {
+            let mut l = Line::from(spans);
+            l.style = line_style;
+            l.alignment = alignment;
+            l
+        })
+        .collect()
 }
 
 /// On-screen item rows of a list widget, recorded at render time for mouse hit-testing.

@@ -209,7 +209,7 @@ impl WelcomeScreen {
         )]));
 
         let bindings = [
-            (":", "Open command palette"),
+            ("Ctrl+P", "Open command palette"),
             ("Enter", "Send prompt (in composer)"),
             ("Shift+Enter", "New line (in composer)"),
             ("Ctrl+C", "Cancel in-flight turn / Exit"),

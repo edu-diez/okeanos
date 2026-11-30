@@ -172,17 +172,13 @@ impl TodoPanel {
 
         let block = Block::default()
             .title(" Todos ")
+            .title_style(self.theme.title_style())
             .borders(Borders::ALL)
+            .padding(ratatui::widgets::Padding::horizontal(1))
             .border_style(self.theme.style(SemanticRole::CanvasBorder))
             .style(self.theme.style(SemanticRole::CanvasBg));
 
-        let inner = RRect {
-            x: area.x + 1,
-            y: area.y + 1,
-            width: area.width.saturating_sub(2),
-            height: area.height.saturating_sub(2),
-        };
-        let content = block.inner(inner);
+        let content = block.inner(area);
         // Leave room for the highlight symbol and indent when wrapping full titles.
         let wrap_width = content.width.saturating_sub(6) as usize;
 
@@ -204,7 +200,7 @@ impl TodoPanel {
             .highlight_symbol("► ");
 
         let mut state = self.list_state.clone();
-        ratatui::widgets::StatefulWidget::render(list, inner, buf, &mut state);
+        ratatui::widgets::StatefulWidget::render(list, area, buf, &mut state);
         self.hits.record(content, state.offset(), heights);
         self.list_state = state;
     }
@@ -371,21 +367,21 @@ mod tests {
         use crate::ui::components::test_util::click;
         let mut panel = rendered_panel(&["first task", "second task"]);
 
-        // Content starts at (2, 2).
-        assert!(panel.handle_mouse(click(5, 2)));
+        // Content starts at (1, 1).
+        assert!(panel.handle_mouse(click(5, 1)));
         assert!(panel.detailed.contains("0"));
         assert_eq!(panel.selected(), Some(0));
 
-        // After re-rendering, item 0 spans two or more rows, so row 3 is still item 0.
+        // After re-rendering, item 0 spans two or more rows, so row 2 is still item 0.
         let area = RRect::new(0, 0, 40, 12);
         panel.render(area, &mut Buffer::empty(area));
-        panel.handle_mouse(click(5, 3));
+        panel.handle_mouse(click(5, 2));
         assert!(!panel.detailed.contains("0"));
         assert!(!panel.detailed.contains("1"));
 
-        // Clicking again hides it; the second item is now on row 3.
+        // Clicking again hides it; the second item is now on row 2.
         panel.render(area, &mut Buffer::empty(area));
-        panel.handle_mouse(click(5, 3));
+        panel.handle_mouse(click(5, 2));
         assert!(panel.detailed.contains("1"));
     }
 

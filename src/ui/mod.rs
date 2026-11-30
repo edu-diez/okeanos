@@ -12,8 +12,8 @@ use crate::events::{Event, EventReceiver, EventSender, event_channel};
 use crate::ui::components::welcome_screen::WelcomeAction;
 use crate::ui::components::{
     ApprovalModal, CommandAction, CommandPalette, ComposerMouse, ConfigModal, ConfigModalResult,
-    ConversationPane, FleetView, InputComposer, LogTailPanel, StatusBar, TodoPanel, ToolPanel,
-    WelcomeScreen,
+    ConversationPane, FleetView, InputComposer, LogTailPanel, ModelPicker, ModelSource, StatusBar,
+    TodoPanel, ToolPanel, WelcomeScreen,
 };
 use crate::ui::layout::LayoutRects;
 
@@ -41,6 +41,9 @@ pub enum CompactionAction {
     Compact,
 }
 
+/// Supplies the providers the model picker lists.
+pub type ModelSourcesFn = Arc<dyn Fn() -> Vec<ModelSource> + Send + Sync>;
+
 /// TUI application state for single-turn interactive mode.
 pub struct TerminalApp {
     pub theme_manager: ThemeManager,
@@ -59,6 +62,11 @@ pub struct TerminalApp {
     pub clipboard: clipboard::Clipboard,
     pub welcome_screen: WelcomeScreen,
     pub config_modal: ConfigModal,
+    pub model_picker: ModelPicker,
+    /// Lists the configured providers when /model opens the picker (reads the config afresh).
+    model_sources: Option<ModelSourcesFn>,
+    /// `model.name` of the running model, marked in the picker.
+    current_model: String,
     pub config_modal_tx: mpsc::Sender<ConfigModalResult>,
     pub config_modal_rx: Option<mpsc::Receiver<ConfigModalResult>>,
     pub event_rx: EventReceiver,
@@ -180,6 +188,7 @@ impl TerminalApp {
         // Set up input composer callback
         let mut input_composer = input_composer;
         input_composer.on_submit(composer_tx.clone());
+        input_composer.on_command(palette_tx.clone());
 
         Ok(Self {
             theme_manager,
@@ -197,6 +206,9 @@ impl TerminalApp {
             clipboard: clipboard::Clipboard::new(),
             welcome_screen,
             config_modal,
+            model_picker: ModelPicker::new(theme.clone()),
+            model_sources: None,
+            current_model: String::new(),
             config_modal_tx,
             config_modal_rx: Some(config_modal_rx),
             event_rx,
@@ -255,11 +267,6 @@ impl TerminalApp {
     pub fn set_turn_in_progress(&mut self, in_progress: bool) {
         self.turn_in_progress = in_progress;
         self.input_composer.set_disabled(in_progress);
-        if in_progress {
-            self.status_bar.set_mode("running");
-        } else {
-            self.status_bar.set_mode("interactive");
-        }
     }
 
     /// Set the pending turn decision.
@@ -312,6 +319,45 @@ impl TerminalApp {
     /// should then reload the configuration and swap in the new model.
     pub fn take_provider_reload(&mut self) -> bool {
         std::mem::take(&mut self.provider_reload_requested)
+    }
+
+    /// Provide the providers `/model` lists; called each time the picker opens.
+    pub fn set_model_sources(&mut self, sources: ModelSourcesFn) {
+        self.model_sources = Some(sources);
+    }
+
+    /// Record the running model's `model.name` (marked in the `/model` picker).
+    pub fn set_current_model(&mut self, name: &str) {
+        self.current_model = name.to_string();
+    }
+
+    /// The `model.name` picked in `/model` since the last call; the owner of the ReAct loop
+    /// should then switch to it.
+    pub fn take_model_switch(&mut self) -> Option<String> {
+        self.model_picker.take_selection()
+    }
+
+    /// Open the model picker (`/model`).
+    async fn open_model_picker(&mut self) {
+        use crate::events::LogLevel;
+        if self.turn_in_progress {
+            self.emit_log(
+                LogLevel::Warn,
+                "Wait for the current turn to finish before switching models.".to_string(),
+            )
+            .await;
+            return;
+        }
+        let sources = self.model_sources.as_ref().map(|f| f()).unwrap_or_default();
+        if sources.is_empty() {
+            self.emit_log(
+                LogLevel::Warn,
+                "No provider with an API key is configured. Use /provider to add one.".to_string(),
+            )
+            .await;
+            return;
+        }
+        self.model_picker.show(sources, &self.current_model);
     }
 
     /// Check if welcome screen is visible.
@@ -384,6 +430,7 @@ impl TerminalApp {
     /// that own the ReAct loop themselves (the interactive mode), once per frame.
     pub async fn process_pending(&mut self) {
         self.config_modal.poll_models();
+        self.model_picker.poll();
         self.handle_events().await;
         while let Ok(action) = self.palette_rx.try_recv() {
             self.handle_command_action(action).await;
@@ -396,17 +443,9 @@ impl TerminalApp {
             self.set_turn_in_progress(false);
 
             match decision {
-                crate::harness::react::LoopDecision::Continue => {
-                    // Turn completed, ready for next input
-                }
-                crate::harness::react::LoopDecision::Complete(result) => {
-                    // Task completed - could show a completion message
-                    self.emit_log(
-                        crate::events::LogLevel::Info,
-                        format!("Task complete: {}", result),
-                    )
-                    .await;
-                }
+                // The final answer is already in the conversation; nothing to add.
+                crate::harness::react::LoopDecision::Continue
+                | crate::harness::react::LoopDecision::Complete(_) => {}
                 crate::harness::react::LoopDecision::Stop(reason) => {
                     // Loop stopped
                     self.emit_log(
@@ -506,6 +545,7 @@ impl TerminalApp {
                     &mut self.input_composer,
                     &self.welcome_screen,
                     &self.config_modal,
+                    &self.model_picker,
                     &theme,
                 )
             })?;
@@ -547,6 +587,8 @@ impl TerminalApp {
     pub fn handle_paste(&mut self, text: &str) {
         if self.config_modal.is_visible() {
             self.config_modal.paste(text);
+        } else if self.model_picker.is_visible() {
+            self.model_picker.paste(text);
         } else if !self.welcome_screen.is_visible()
             && !self.approval_modal.is_visible()
             && !self.command_palette.is_visible()
@@ -563,6 +605,11 @@ impl TerminalApp {
 
         if self.config_modal.is_visible() {
             self.config_modal.handle_mouse(mouse);
+            return;
+        }
+
+        if self.model_picker.is_visible() {
+            self.model_picker.handle_mouse(mouse);
             return;
         }
 
@@ -638,6 +685,11 @@ impl TerminalApp {
             return Ok(true);
         }
 
+        if self.model_picker.is_visible() {
+            self.model_picker.handle_key(key);
+            return Ok(true);
+        }
+
         // Handle welcome screen (Esc dismiss, Enter configure provider; other keys ignored)
         if self.welcome_screen.is_visible() {
             if let Some(action) = self.welcome_screen.handle_key(key) {
@@ -671,6 +723,14 @@ impl TerminalApp {
             }
             (KeyCode::Char('q'), KeyModifiers::CONTROL) => {
                 self.running = false;
+                return Ok(true);
+            }
+            (KeyCode::End, KeyModifiers::CONTROL) => {
+                self.conversation.scroll_to_bottom();
+                return Ok(true);
+            }
+            (KeyCode::Home, KeyModifiers::CONTROL) => {
+                self.conversation.scroll_to_top();
                 return Ok(true);
             }
             (KeyCode::Char('t'), KeyModifiers::CONTROL) => {
@@ -727,8 +787,13 @@ impl TerminalApp {
             return Ok(true);
         }
 
-        // Handle command palette trigger
-        if key.code == KeyCode::Char(':') && key.modifiers == KeyModifiers::NONE {
+        // Handle command palette trigger: Ctrl+P anywhere, `:` only on an empty composer
+        // so colons can be typed in prompts.
+        let ctrl_p = key.code == KeyCode::Char('p') && key.modifiers == KeyModifiers::CONTROL;
+        let colon = key.code == KeyCode::Char(':')
+            && key.modifiers == KeyModifiers::NONE
+            && self.input_composer.get_input().is_empty();
+        if ctrl_p || colon {
             self.command_palette.show();
             return Ok(true);
         }
@@ -755,10 +820,10 @@ impl TerminalApp {
                     .scroll_page_down(self.layout.conversation.height as usize);
             }
             KeyCode::Home => {
-                self.conversation.scroll_to_bottom();
+                self.conversation.scroll_to_top();
             }
             KeyCode::End => {
-                self.conversation.scroll_to_top();
+                self.conversation.scroll_to_bottom();
             }
             KeyCode::Tab => {
                 // Cycle focus between panels (simplified)
@@ -790,7 +855,7 @@ impl TerminalApp {
             CommandAction::Help => {
                 self.emit_log(
                     crate::events::LogLevel::Info,
-                    "Help: Commands: /help, /undo, /redo, /todos, /logs, /approve, /deny"
+                    "Help: Ctrl+P opens the command palette; type a command (/undo, /redo, /todos, /logs, /compact, /rotate, /provider, /model, /approve, /deny) in the prompt to run it"
                         .to_string(),
                 )
                 .await;
@@ -856,7 +921,8 @@ impl TerminalApp {
                     });
                 }
             }
-            CommandAction::Config => self.open_config_modal(),
+            CommandAction::Provider => self.open_config_modal(),
+            CommandAction::Model => self.open_model_picker().await,
             CommandAction::Custom(_) => {}
         }
     }
@@ -871,8 +937,6 @@ impl TerminalApp {
         self.layout = LayoutRects::new(area, &theme);
 
         // Update component widths
-        self.conversation
-            .set_max_width(self.layout.conversation.width);
         self.status_bar.set_width(width);
         self.input_composer.set_max_width(width);
 
@@ -892,6 +956,7 @@ impl TerminalApp {
             self.log_tail.set_theme(theme.clone());
             self.approval_modal.set_theme(theme.clone());
             self.command_palette.set_theme(theme.clone());
+            self.model_picker.set_theme(theme.clone());
             self.input_composer.set_theme(theme.clone());
             self.welcome_screen.set_theme(theme.clone());
             self.layout = LayoutRects::new(
@@ -955,6 +1020,7 @@ impl TerminalApp {
         input_composer: &mut InputComposer,
         welcome_screen: &WelcomeScreen,
         config_modal: &ConfigModal,
+        model_picker: &ModelPicker,
         theme: &Theme,
     ) {
         let area = frame.area();
@@ -1006,6 +1072,10 @@ impl TerminalApp {
             config_modal.render(area, frame.buffer_mut());
         }
 
+        if model_picker.is_visible() {
+            model_picker.render(area, frame.buffer_mut());
+        }
+
         // Render approval modal overlay
         if approval_modal.is_visible() {
             approval_modal.render(area, frame.buffer_mut());
@@ -1034,18 +1104,30 @@ impl TerminalApp {
         // Header
         Self::render_header(frame, layout.header, theme);
 
+        // The composer sits above the status bar; the panes end where it begins.
+        let composer_height = input_composer.required_height();
+        let pane_height = |r: ratatui::layout::Rect| ratatui::layout::Rect {
+            height: r.height.saturating_sub(composer_height),
+            ..r
+        };
+
         // Conversation (left)
-        conversation.render(layout.conversation, frame.buffer_mut());
+        conversation.render(pane_height(layout.conversation), frame.buffer_mut());
 
         // Right rail (tool panel + todo + fleet view + log tail)
         if let Some(right_rail) = layout.right_rail {
             Self::render_right_rail(
-                frame, right_rail, tool_panel, todo_panel, fleet_view, log_tail, theme,
+                frame,
+                pane_height(right_rail),
+                tool_panel,
+                todo_panel,
+                fleet_view,
+                log_tail,
+                theme,
             );
         }
 
         // Input composer (above status bar)
-        let composer_height = input_composer.required_height();
         let composer_area = ratatui::layout::Rect {
             x: layout.status_bar.x,
             y: layout.status_bar.y.saturating_sub(composer_height),
@@ -1158,17 +1240,18 @@ impl TerminalApp {
         log_tail: &mut LogTailPanel,
         _theme: &Theme,
     ) {
-        let sections = 4;
-        let section_height = area.height / sections;
-
+        // Panes are flush with each other and with the screen edges. A tall rail gives the
+        // tool calls and logs most of the room; a short (folded) one splits it evenly.
+        use ratatui::layout::Constraint::{Length, Min, Percentage};
+        let constraints = if area.height >= 20 {
+            [Percentage(30), Percentage(22), Percentage(14), Min(4)]
+        } else {
+            let each = (area.height / 4).max(5);
+            [Length(each), Length(each), Length(each), Min(3)]
+        };
         let layout = ratatui::layout::Layout::default()
             .direction(ratatui::layout::Direction::Vertical)
-            .constraints([
-                ratatui::layout::Constraint::Length(section_height.max(5)),
-                ratatui::layout::Constraint::Length(section_height.max(5)),
-                ratatui::layout::Constraint::Length(section_height.max(5)),
-                ratatui::layout::Constraint::Min(3),
-            ])
+            .constraints(constraints)
             .split(area);
 
         tool_panel.render(layout[0], frame.buffer_mut());

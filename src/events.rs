@@ -137,6 +137,20 @@ pub struct Status {
     pub elapsed_ms: u64,
     pub retries: u32,
     pub mode: String,
+    /// MCP availability; absent when no MCP server is configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<McpSummary>,
+}
+
+/// MCP server availability shown in the status bar.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpSummary {
+    /// Enabled servers in the resolved config.
+    pub servers: u32,
+    /// Servers whose tools are available (connected or loaded from cache).
+    pub active: u32,
+    /// Tools discovered across all servers.
+    pub tools: u32,
 }
 
 /// Git snapshot progress.

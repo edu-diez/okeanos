@@ -26,7 +26,8 @@ pub enum CommandAction {
     Logs,
     Compact,
     Rotate,
-    Config,
+    Provider,
+    Model,
     Custom(String),
 }
 
@@ -43,7 +44,8 @@ impl CommandAction {
             CommandAction::Logs => "/logs",
             CommandAction::Compact => "/compact",
             CommandAction::Rotate => "/rotate",
-            CommandAction::Config => "/config",
+            CommandAction::Provider => "/provider",
+            CommandAction::Model => "/model",
             CommandAction::Custom(s) => s,
         }
     }
@@ -60,9 +62,20 @@ impl CommandAction {
             CommandAction::Logs => "Show/hide log panel",
             CommandAction::Compact => "Compact context (summarize history)",
             CommandAction::Rotate => "Rotate session log (start new segment)",
-            CommandAction::Config => "Configure provider and model",
+            CommandAction::Provider => "Add or change a provider (setup)",
+            CommandAction::Model => "Switch to another model of your providers",
             CommandAction::Custom(_) => "Custom command",
         }
+    }
+
+    /// Parse a typed `/command` (`/config` is accepted as an alias of `/provider`).
+    pub fn parse(input: &str) -> Option<CommandAction> {
+        let name = input.trim().strip_prefix('/')?.to_lowercase();
+        if name == "config" {
+            return Some(CommandAction::Provider);
+        }
+        let typed = format!("/{name}");
+        Self::all().into_iter().find(|a| a.command() == typed)
     }
 
     /// Get all built-in commands.
@@ -77,7 +90,8 @@ impl CommandAction {
             CommandAction::Logs,
             CommandAction::Compact,
             CommandAction::Rotate,
-            CommandAction::Config,
+            CommandAction::Provider,
+            CommandAction::Model,
         ]
     }
 }
@@ -475,7 +489,7 @@ mod tests {
         let palette = CommandPalette::new(test_theme());
         assert!(!palette.is_visible());
         assert_eq!(palette.query(), "");
-        assert_eq!(palette.filtered.len(), 10); // built-in commands (including /compact, /rotate, /config)
+        assert_eq!(palette.filtered.len(), 11); // built-in commands (including /compact, /rotate, /provider, /model)
     }
 
     #[test]

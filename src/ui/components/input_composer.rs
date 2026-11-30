@@ -2,8 +2,10 @@
 //!
 //! Multi-line editing, Enter to submit, Shift+Enter for newline,
 //! Ctrl+C to cancel in-flight turn, Ctrl+D to exit.
-//! Slash commands inline: /undo, /redo, /help, /todos, /logs, /approve, /deny.
+//! Slash commands inline: a lone `/word` (`/undo`, `/redo`, `/help`, `/provider`, …) runs the
+//! command instead of being sent to the model.
 
+use crate::ui::components::command_palette::CommandAction;
 use crate::ui::theme::{SemanticRole, Theme};
 use ratatui::{
     buffer::Buffer,
@@ -63,6 +65,13 @@ pub struct InputComposer {
     disabled: bool, // During in-flight turn
     status: ComposerStatus,
     on_submit: Option<mpsc::Sender<String>>,
+    on_command: Option<mpsc::Sender<CommandAction>>,
+    /// Submitted prompts and commands, oldest first (this session).
+    history: Vec<String>,
+    /// Entry being shown while browsing with Up/Down; `None` when editing a fresh prompt.
+    history_pos: Option<usize>,
+    /// What was typed before browsing started, restored when Down passes the newest entry.
+    history_draft: String,
     placeholder: String,
     show_key_hints: bool,
 }
@@ -93,6 +102,10 @@ impl InputComposer {
             disabled: false,
             status: ComposerStatus::Ready,
             on_submit: None,
+            on_command: None,
+            history: Vec::new(),
+            history_pos: None,
+            history_draft: String::new(),
             placeholder: "Describe what you want to do…".to_string(),
             show_key_hints: true,
         }
@@ -112,6 +125,11 @@ impl InputComposer {
     /// Set the callback for when a prompt is submitted.
     pub fn on_submit(&mut self, tx: mpsc::Sender<String>) {
         self.on_submit = Some(tx);
+    }
+
+    /// Set the channel that receives `/commands` typed into the composer.
+    pub fn on_command(&mut self, tx: mpsc::Sender<CommandAction>) {
+        self.on_command = Some(tx);
     }
 
     /// Set the placeholder text.
@@ -171,8 +189,67 @@ impl InputComposer {
         self.lines.join("\n")
     }
 
+    /// Record a submitted prompt for Up/Down recall (consecutive duplicates collapse).
+    fn remember(&mut self, input: &str) {
+        if self.history.last().map(String::as_str) != Some(input) {
+            self.history.push(input.to_string());
+        }
+        self.history_pos = None;
+        self.history_draft.clear();
+    }
+
+    /// Replace the input with `text`, cursor at the end.
+    fn set_text(&mut self, text: &str) {
+        self.lines = text.split('\n').map(str::to_string).collect();
+        self.cursor_line = self.lines.len() - 1;
+        self.cursor_col = self.line_len(self.cursor_line);
+        self.selection_anchor = None;
+        self.dragging = false;
+    }
+
+    /// Up on the first line: show the previous prompt. Returns false when there is
+    /// nothing to recall or the cursor isn't on the first line (the caller moves it).
+    fn history_older(&mut self) -> bool {
+        if self.cursor_line != 0 || self.history.is_empty() {
+            return false;
+        }
+        let pos = match self.history_pos {
+            None => {
+                self.history_draft = self.get_input();
+                self.history.len() - 1
+            }
+            Some(0) => return true,
+            Some(p) => p - 1,
+        };
+        self.history_pos = Some(pos);
+        let entry = self.history[pos].clone();
+        self.set_text(&entry);
+        true
+    }
+
+    /// Down on the last line while browsing: the next prompt, then the draft again.
+    fn history_newer(&mut self) -> bool {
+        let Some(pos) = self.history_pos else {
+            return false;
+        };
+        if self.cursor_line + 1 < self.lines.len() {
+            return false;
+        }
+        if pos + 1 < self.history.len() {
+            self.history_pos = Some(pos + 1);
+            let entry = self.history[pos + 1].clone();
+            self.set_text(&entry);
+        } else {
+            self.history_pos = None;
+            let draft = std::mem::take(&mut self.history_draft);
+            self.set_text(&draft);
+        }
+        true
+    }
+
     /// Clear the input.
     pub fn clear(&mut self) {
+        self.history_pos = None;
         self.lines = vec![String::new()];
         self.cursor_line = 0;
         self.cursor_col = 0;
@@ -243,11 +320,15 @@ impl InputComposer {
                 true
             }
             KeyCode::Up => {
-                self.move_cursor_up();
+                if !(key.modifiers.is_empty() && self.history_older()) {
+                    self.move_cursor_up();
+                }
                 true
             }
             KeyCode::Down => {
-                self.move_cursor_down();
+                if !(key.modifiers.is_empty() && self.history_newer()) {
+                    self.move_cursor_down();
+                }
                 true
             }
             KeyCode::Home => {
@@ -270,8 +351,8 @@ impl InputComposer {
                 true
             }
             KeyCode::PageUp | KeyCode::PageDown => {
-                // Could implement history navigation
-                true
+                // Not ours: the app scrolls the conversation.
+                false
             }
             _ => false,
         }
@@ -528,6 +609,27 @@ impl InputComposer {
     fn submit(&mut self) {
         let input = self.get_input().trim().to_string();
         if !input.is_empty() {
+            self.remember(&input);
+        }
+        // A lone `/word` is a command, not a prompt; paths and longer text still go to the model.
+        let looks_like_command = input.len() > 1
+            && input.starts_with('/')
+            && !input[1..].contains(|c: char| c.is_whitespace() || c == '/');
+        if looks_like_command && self.on_command.is_some() {
+            match CommandAction::parse(&input) {
+                Some(action) => {
+                    if let Some(tx) = &self.on_command {
+                        let _ = tx.try_send(action);
+                    }
+                    self.clear();
+                }
+                None => self.set_error(format!(
+                    "Unknown command {input}; press Ctrl+P to list commands"
+                )),
+            }
+            return;
+        }
+        if !input.is_empty() {
             if let Some(tx) = &self.on_submit {
                 let _ = tx.try_send(input.clone());
             }
@@ -592,6 +694,7 @@ impl InputComposer {
 
         let block = Block::default()
             .title(" Input ")
+            .title_style(self.theme.title_style())
             .borders(Borders::ALL)
             .border_style(if self.disabled {
                 self.theme.style(SemanticRole::Warn)
@@ -639,7 +742,7 @@ impl InputComposer {
         let hints = if self.show_key_hints && !self.disabled {
             match self.status {
                 ComposerStatus::Ready => {
-                    " Enter: send · Shift+Enter: newline · Ctrl+C: cancel · Ctrl+D: exit "
+                    " Enter: send · Shift+Enter: newline · Ctrl+P: commands · Ctrl+D: exit "
                 }
                 ComposerStatus::Running => " Running… Ctrl+C to cancel ",
                 ComposerStatus::Cancelled => " Cancelled ",
@@ -790,6 +893,55 @@ mod tests {
     }
 
     #[test]
+    fn up_and_down_recall_prompts_and_restore_the_draft() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut composer = InputComposer::new(test_theme());
+        let (tx, _rx) = mpsc::channel(8);
+        composer.on_submit(tx);
+        for prompt in ["first", "second"] {
+            composer.insert_text(prompt);
+            composer.submit();
+        }
+        composer.insert_text("draft");
+
+        let press =
+            |c: &mut InputComposer, code| c.handle_key(KeyEvent::new(code, KeyModifiers::NONE));
+        press(&mut composer, KeyCode::Up);
+        assert_eq!(composer.get_input(), "second");
+        press(&mut composer, KeyCode::Up);
+        assert_eq!(composer.get_input(), "first");
+        press(&mut composer, KeyCode::Up); // oldest: stays
+        assert_eq!(composer.get_input(), "first");
+        press(&mut composer, KeyCode::Down);
+        assert_eq!(composer.get_input(), "second");
+        press(&mut composer, KeyCode::Down);
+        assert_eq!(composer.get_input(), "draft");
+        // Nothing to browse: Down just moves the cursor.
+        press(&mut composer, KeyCode::Down);
+        assert_eq!(composer.get_input(), "draft");
+    }
+
+    #[test]
+    fn up_moves_within_a_multiline_prompt_before_recalling() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut composer = InputComposer::new(test_theme());
+        let (tx, _rx) = mpsc::channel(8);
+        composer.on_submit(tx);
+        composer.insert_text("old");
+        composer.submit();
+        composer.insert_text("a");
+        composer.insert_newline();
+        composer.insert_text("b");
+
+        composer.handle_key(key(KeyCode::Up));
+        assert_eq!(composer.get_input(), "a\nb");
+        assert_eq!(composer.cursor_line, 0);
+        composer.handle_key(key(KeyCode::Up));
+        assert_eq!(composer.get_input(), "old");
+    }
+
+    #[test]
     fn test_submit_callback() {
         let mut composer = InputComposer::new(test_theme());
         let (tx, mut rx) = mpsc::channel(1);
@@ -799,6 +951,40 @@ mod tests {
         assert_eq!(composer.get_input(), "");
         let received = rx.try_recv().unwrap();
         assert_eq!(received, "test prompt");
+    }
+
+    #[test]
+    fn test_slash_command_runs_instead_of_prompt() {
+        let mut composer = InputComposer::new(test_theme());
+        let (tx, mut rx) = mpsc::channel(4);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+        composer.on_submit(tx);
+        composer.on_command(cmd_tx);
+
+        composer.insert_text("/undo");
+        composer.submit();
+        assert_eq!(cmd_rx.try_recv().unwrap(), CommandAction::Undo);
+        assert_eq!(composer.get_input(), "");
+
+        composer.insert_text("/config");
+        composer.submit();
+        assert_eq!(cmd_rx.try_recv().unwrap(), CommandAction::Provider);
+
+        // Unknown command: kept for editing, nothing sent anywhere.
+        composer.insert_text("/nope");
+        composer.submit();
+        assert_eq!(composer.get_input(), "/nope");
+        assert!(matches!(composer.status, ComposerStatus::Error(_)));
+        assert!(cmd_rx.try_recv().is_err() && rx.try_recv().is_err());
+
+        // Paths and text with arguments are ordinary prompts.
+        composer.clear();
+        composer.insert_text("/etc/hosts");
+        composer.submit();
+        assert_eq!(rx.try_recv().unwrap(), "/etc/hosts");
+        composer.insert_text("/undo the last change");
+        composer.submit();
+        assert_eq!(rx.try_recv().unwrap(), "/undo the last change");
     }
 
     /// Composer rendered at (0,0,40,H) with `text`; the text area starts at (1,1).

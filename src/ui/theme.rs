@@ -284,6 +284,12 @@ impl Theme {
         ratatui::style::Style::default().fg(self.color(role))
     }
 
+    /// Style of pane titles: bright and bold so they stay readable on the dim borders.
+    pub fn title_style(&self) -> ratatui::style::Style {
+        self.style(SemanticRole::CanvasFg)
+            .add_modifier(ratatui::style::Modifier::BOLD)
+    }
+
     /// Get a style for a semantic role with background.
     pub fn style_bg(&self, fg_role: SemanticRole, bg_role: SemanticRole) -> ratatui::style::Style {
         ratatui::style::Style::default()

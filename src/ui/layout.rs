@@ -90,10 +90,7 @@ impl LayoutRects {
         _theme: &Theme,
         mode: LayoutMode,
     ) -> (Rect, Rect, Option<Rect>, Rect) {
-        let status_bar_height = match mode {
-            LayoutMode::Short => 1,
-            _ => 2,
-        };
+        let status_bar_height = 1;
 
         match mode {
             LayoutMode::Comfortable => {
@@ -274,7 +271,7 @@ mod tests {
         let layout = LayoutRects::new(area, &theme);
 
         assert_eq!(layout.header.height, 1);
-        assert_eq!(layout.status_bar.height, 2);
+        assert_eq!(layout.status_bar.height, 1);
         assert_eq!(layout.conversation.width, 72); // 60% of 120
         assert_eq!(layout.right_rail.unwrap().width, 48); // 40% of 120
     }
@@ -286,8 +283,8 @@ mod tests {
         let layout = LayoutRects::new(area, &theme);
 
         assert_eq!(layout.header.height, 1);
-        assert_eq!(layout.status_bar.height, 2);
-        assert_eq!(layout.conversation.height, 21); // 24 - 1 - 2
+        assert_eq!(layout.status_bar.height, 1);
+        assert_eq!(layout.conversation.height, 22); // 24 - 1 - 1
         assert!(!layout.has_right_rail());
     }
 
@@ -324,7 +321,7 @@ mod tests {
         let rail = layout.right_rail_area();
         // Should be bottom 40% of conversation
         assert_eq!(rail.width, 80);
-        assert_eq!(rail.height, 8); // 40% of 21 ≈ 8
-        assert_eq!(rail.y, layout.conversation.y + 13); // 21 - 8 = 13
+        assert_eq!(rail.height, 8); // 40% of 22 ≈ 8
+        assert_eq!(rail.y, layout.conversation.y + 14); // 22 - 8 = 14
     }
 }

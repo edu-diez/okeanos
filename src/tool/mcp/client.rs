@@ -459,6 +459,27 @@ impl McpClient {
     pub async fn is_connected(&self, name: &str) -> bool {
         self.servers.read().await.contains_key(name)
     }
+
+    /// Availability snapshot for the status bar.
+    pub async fn summary(&self) -> crate::events::McpSummary {
+        let discovered = self.discovered.read().await;
+        let enabled: Vec<&str> = self
+            .config
+            .servers
+            .iter()
+            .filter(|s| s.enabled)
+            .map(|s| s.name.as_str())
+            .collect();
+        let active = enabled
+            .iter()
+            .filter(|name| discovered.iter().any(|d| d.server == **name))
+            .count();
+        crate::events::McpSummary {
+            servers: enabled.len() as u32,
+            active: active as u32,
+            tools: discovered.len() as u32,
+        }
+    }
 }
 
 /// Spawn/connect the transport, initialize, and list tools.

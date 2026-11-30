@@ -181,7 +181,9 @@ impl ToolPanel {
     pub fn render(&mut self, area: RRect, buf: &mut Buffer) {
         let block = Block::default()
             .title(" Tool Calls ")
+            .title_style(self.theme.title_style())
             .borders(Borders::ALL)
+            .padding(ratatui::widgets::Padding::horizontal(1))
             .border_style(self.theme.style(SemanticRole::CanvasBorder))
             .style(self.theme.style(SemanticRole::CanvasBg));
 
@@ -197,17 +199,9 @@ impl ToolPanel {
             )
             .highlight_symbol("► ");
 
-        let inner = RRect {
-            x: area.x + 1,
-            y: area.y + 1,
-            width: area.width.saturating_sub(2),
-            height: area.height.saturating_sub(2),
-        };
-
         let mut state = self.list_state.clone();
-        ratatui::widgets::StatefulWidget::render(list, inner, buf, &mut state);
-        self.hits
-            .record(block.inner(inner), state.offset(), heights);
+        ratatui::widgets::StatefulWidget::render(list, area, buf, &mut state);
+        self.hits.record(block.inner(area), state.offset(), heights);
         self.list_state = state;
     }
 
@@ -539,8 +533,8 @@ mod tests {
     fn test_mouse_click_selects_and_expands_item() {
         use crate::ui::components::test_util::click;
         let mut panel = panel_with_calls(2);
-        // Content starts at (2, 2); each collapsed item is one row.
-        assert!(panel.handle_mouse(click(5, 3)));
+        // Content starts at (1, 1); each collapsed item is one row.
+        assert!(panel.handle_mouse(click(5, 2)));
         assert_eq!(panel.selected(), Some(1));
         assert!(panel.tool_calls["call-1"].expanded);
         assert!(!panel.tool_calls["call-0"].expanded);

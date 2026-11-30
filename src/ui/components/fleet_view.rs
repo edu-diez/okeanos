@@ -283,7 +283,9 @@ impl FleetView {
     pub fn render(&mut self, area: RRect, buf: &mut Buffer) {
         let block = Block::default()
             .title(" FleetView ")
+            .title_style(self.theme.title_style())
             .borders(Borders::ALL)
+            .padding(ratatui::widgets::Padding::horizontal(1))
             .border_style(self.theme.style(SemanticRole::CanvasBorder))
             .style(self.theme.style(SemanticRole::CanvasBg));
 

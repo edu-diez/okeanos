@@ -97,7 +97,7 @@ pub(crate) fn build_named_model(config: &Config, name: &str) -> Option<Arc<dyn M
 
 /// Start at the tier a previous session lowered this model to (M39e), unless
 /// the user pinned a tier in config.
-fn apply_learned_tier(config: &Config, model_name: &str, caps: &mut ModelCapabilities) {
+pub(crate) fn apply_learned_tier(config: &Config, model_name: &str, caps: &mut ModelCapabilities) {
     if config.has_explicit_tier(model_name) {
         return;
     }
