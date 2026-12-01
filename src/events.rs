@@ -160,6 +160,90 @@ pub enum ApprovalDecision {
     AllowAlways,
 }
 
+/// One choice offered with a [`Question`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QuestionOption {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
+/// A question the model asks the user (`ask` tool). The loop pauses until the matching
+/// [`Answer`] arrives; mirrors [`ApprovalRequest`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Question {
+    pub id: String,
+    pub question: String,
+    /// Two to eight choices, or empty for a free-text question.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<QuestionOption>,
+    /// Whether the user may type an answer instead of choosing an option.
+    pub allow_free_text: bool,
+}
+
+/// How a question was resolved.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AnswerStatus {
+    #[default]
+    Answered,
+    /// The user dismissed the question (or the turn was interrupted while it was open).
+    Cancelled,
+    /// Nobody can answer (`--approval auto|deny`, a loop without an answer channel).
+    Unavailable,
+}
+
+/// The resolution of a [`Question`]; mirrors [`Approval`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Answer {
+    pub id: String,
+    #[serde(default)]
+    pub status: AnswerStatus,
+    /// The chosen option's label or the typed text; absent unless `answered`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+    /// 0-based index of the chosen option; absent for typed text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub option: Option<usize>,
+}
+
+impl Answer {
+    pub fn choice(id: impl Into<String>, index: usize, label: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            status: AnswerStatus::Answered,
+            answer: Some(label.into()),
+            option: Some(index),
+        }
+    }
+
+    pub fn text(id: impl Into<String>, text: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            status: AnswerStatus::Answered,
+            answer: Some(text.into()),
+            option: None,
+        }
+    }
+
+    pub fn cancelled(id: impl Into<String>) -> Self {
+        Self::without_answer(id, AnswerStatus::Cancelled)
+    }
+
+    pub fn unavailable(id: impl Into<String>) -> Self {
+        Self::without_answer(id, AnswerStatus::Unavailable)
+    }
+
+    fn without_answer(id: impl Into<String>, status: AnswerStatus) -> Self {
+        Self {
+            id: id.into(),
+            status,
+            answer: None,
+            option: None,
+        }
+    }
+}
+
 /// A todo item.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Todo {
@@ -436,32 +520,65 @@ pub struct ConfigSaved {
 }
 
 /// Union of all event types for the event stream.
+///
+/// The JSON `type` is the snake_case variant name (`approval_request`, `tool_call`, …; the
+/// sub-agent events are `subagent_*`). Before 0.33.0 it was the PascalCase variant name, so
+/// each variant also accepts that spelling when reading, which keeps old session logs
+/// resumable; new output always uses snake_case.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(tag = "type")]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
+    #[serde(alias = "Message")]
     Message(Message),
+    #[serde(alias = "Token")]
     Token(Token),
+    #[serde(alias = "ToolCall")]
     ToolCall(ToolCall),
+    #[serde(alias = "ToolResult")]
     ToolResult(ToolResult),
+    #[serde(alias = "ToolOutput")]
     ToolOutput(ToolOutput),
+    #[serde(alias = "Diff")]
     Diff(DiffEvent),
+    #[serde(alias = "ApprovalRequest")]
     ApprovalRequest(ApprovalRequest),
+    #[serde(alias = "Approval")]
     Approval(Approval),
+    #[serde(alias = "Question")]
+    Question(Question),
+    #[serde(alias = "Answer")]
+    Answer(Answer),
+    #[serde(alias = "Todo")]
     Todo(Todo),
+    #[serde(alias = "Status")]
     Status(Status),
+    #[serde(alias = "SnapshotProgress")]
     SnapshotProgress(SnapshotProgress),
+    #[serde(alias = "Log")]
     Log(Log),
+    #[serde(alias = "Error")]
     Error(ErrorEvent),
+    #[serde(alias = "ConfigModal")]
     ConfigModal(ConfigModalEvent),
+    #[serde(alias = "ConfigSaved")]
     ConfigSaved(ConfigSaved),
+    #[serde(alias = "Interrupted")]
     Interrupted(Interrupted),
+    #[serde(alias = "Thinking")]
     Thinking(Thinking),
+    #[serde(alias = "Compaction")]
     Compaction(CompactionEvent),
+    #[serde(alias = "ContextWarning")]
     ContextWarning(ContextWarning),
+    #[serde(alias = "ModelCall")]
     ModelCall(ModelCall),
+    #[serde(alias = "RunMeta")]
     RunMeta(RunMeta),
+    #[serde(rename = "subagent_progress", alias = "SubAgentProgress")]
     SubAgentProgress(SubAgentProgress),
+    #[serde(rename = "subagent_complete", alias = "SubAgentComplete")]
     SubAgentComplete(SubAgentComplete),
+    #[serde(rename = "subagent_error", alias = "SubAgentError")]
     SubAgentError(SubAgentError),
 }
 
@@ -496,6 +613,14 @@ impl Event {
 
     pub fn approval(approval: Approval) -> Self {
         Event::Approval(approval)
+    }
+
+    pub fn question(question: Question) -> Self {
+        Event::Question(question)
+    }
+
+    pub fn answer(answer: Answer) -> Self {
+        Event::Answer(answer)
     }
 
     pub fn todo(todo: Todo) -> Self {
@@ -616,8 +741,101 @@ mod tests {
     }
 
     #[test]
-    fn approval_requests_without_a_diff_field_still_parse() {
+    fn question_and_answer_json_omit_empty_fields_and_default_the_status() {
+        let q = Question {
+            id: "q-1".into(),
+            question: "Which database?".into(),
+            options: vec![
+                QuestionOption {
+                    label: "SQLite".into(),
+                    description: Some("embedded".into()),
+                },
+                QuestionOption {
+                    label: "Postgres".into(),
+                    description: None,
+                },
+            ],
+            allow_free_text: false,
+        };
+        let json = serde_json::to_value(Event::Question(q.clone())).unwrap();
+        assert_eq!(json["type"], "question");
+        assert_eq!(json["options"][0]["description"], "embedded");
+        assert!(json["options"][1].get("description").is_none());
+        assert_eq!(
+            serde_json::from_value::<Event>(json).unwrap(),
+            Event::Question(q)
+        );
+
+        let free = serde_json::to_value(Event::Question(Question {
+            id: "q-2".into(),
+            question: "Name?".into(),
+            options: vec![],
+            allow_free_text: true,
+        }))
+        .unwrap();
+        assert!(free.get("options").is_none());
+
+        // Only `id` and `answer` are needed from a client; the status defaults to answered.
+        let a: Answer = serde_json::from_str(r#"{"id":"q-1","answer":"SQLite"}"#).unwrap();
+        assert_eq!(a.status, AnswerStatus::Answered);
+        let json = serde_json::to_value(Event::Answer(Answer::cancelled("q-1"))).unwrap();
+        assert_eq!(json["status"], "cancelled");
+        assert!(json.get("answer").is_none());
+    }
+
+    #[test]
+    fn event_types_are_snake_case_and_the_old_spelling_still_parses() {
+        let new = |event: Event| serde_json::to_value(event).unwrap()["type"].clone();
+        assert_eq!(new(Event::log(LogLevel::Info, "x".into())), "log");
+        assert_eq!(
+            new(Event::approval_request(ApprovalRequest {
+                id: "a".into(),
+                tool: "run".into(),
+                args: serde_json::json!({}),
+                diff: None,
+            })),
+            "approval_request"
+        );
+        assert_eq!(
+            new(Event::subagent_error(SubAgentError {
+                subagent_id: "s".into(),
+                code: "c".into(),
+                message: "m".into(),
+                ts: 1,
+            })),
+            "subagent_error"
+        );
+        assert_eq!(
+            new(Event::context_warning(ContextWarning {
+                level: ContextWarningLevel::Warning,
+                used_tokens: 1,
+                max_tokens: 2,
+                ts: 3,
+            })),
+            "context_warning"
+        );
+
+        // Session logs written before 0.33.0 used the PascalCase variant names.
+        let old = r#"{"type":"SubAgentError","subagent_id":"s","code":"c","message":"m","ts":1}"#;
+        assert!(matches!(
+            serde_json::from_str::<Event>(old),
+            Ok(Event::SubAgentError(_))
+        ));
         let old = r#"{"type":"ApprovalRequest","id":"a","tool":"run","args":{}}"#;
+        assert!(matches!(
+            serde_json::from_str::<Event>(old),
+            Ok(Event::ApprovalRequest(_))
+        ));
+        let current = r#"{"type":"approval_request","id":"a","tool":"run","args":{}}"#;
+        assert!(matches!(
+            serde_json::from_str::<Event>(current),
+            Ok(Event::ApprovalRequest(_))
+        ));
+    }
+
+    #[test]
+    fn approval_requests_without_a_diff_field_still_parse() {
+        let old = r#"{"type":"approval_request","id":"a","tool":"run","args":{}}"#;
         let Event::ApprovalRequest(req) = serde_json::from_str(old).unwrap() else {
             panic!("approval request expected");
         };

@@ -13,7 +13,7 @@ use crate::context::{
 };
 use crate::cost::{CostBudgetConfig, CostBudgetError, CostTracker, budget::PricingProviderExt};
 use crate::events::{
-    Approval, Event, EventSender, SubAgentComplete, SubAgentError as SubAgentErrorEvent,
+    Answer, Approval, Event, EventSender, SubAgentComplete, SubAgentError as SubAgentErrorEvent,
     SubAgentProgress, ToolResult,
 };
 use crate::harness::react::{ReactConfig, ReactError, ReactLoop};
@@ -107,11 +107,16 @@ async fn spawn_subagent_inner(
     // 3. Resolve the model (explicit profile models go through the resolver)
     let model = resolve_model(&config, &profile)?;
 
-    // 4. Create isolated Conversation with profile-specific system prompt
-    let conversation = create_subagent_conversation(&profile, depth, &model, &config)?;
+    // 4. Filter ToolRegistry: parent tools ∩ allowlist - denylist. Without a way to reach
+    // the user there is no point offering `ask`.
+    let mut tools = create_subagent_tools(&config, &profile)?;
+    if !config.answers_routable {
+        tools.remove(crate::tool::ask::ASK_TOOL);
+    }
+    let can_ask = tools.has(crate::tool::ask::ASK_TOOL);
 
-    // 5. Filter ToolRegistry: parent tools ∩ allowlist - denylist
-    let tools = create_subagent_tools(&config, &profile)?;
+    // 5. Create isolated Conversation with profile-specific system prompt
+    let conversation = create_subagent_conversation(&profile, depth, &model, &config, can_ask)?;
 
     // 6. Create child CostTracker with token_budget limit
     let cost_tracker = create_subagent_cost_tracker(&config, &profile, &model)?;
@@ -152,6 +157,18 @@ async fn spawn_subagent_inner(
     } else {
         subagent_loop
     };
+    // Questions bubble up the same way: the parent's router delivers answers by id prefix.
+    let subagent_loop = if config.answers_routable {
+        let (answer_tx, answer_rx) = mpsc::channel(8);
+        config
+            .answer_routes
+            .lock()
+            .unwrap()
+            .insert(subagent_id.clone(), answer_tx);
+        subagent_loop.with_answer_receiver(answer_rx)
+    } else {
+        subagent_loop
+    };
 
     // 10. Spawn background task running loop_.run(prompt)
     let (abort_tx, abort_rx) = oneshot::channel();
@@ -166,6 +183,7 @@ async fn spawn_subagent_inner(
         workspace,
         slots: config.slots.clone(),
         approval_routes: config.approval_routes.clone(),
+        answer_routes: config.answer_routes.clone(),
     }));
 
     // 11. Return SubAgentHandle
@@ -498,6 +516,20 @@ pub struct SpawnConfig {
     /// sub-agent then gets no approval receiver, so approval-requiring tool
     /// calls fail fast instead of waiting forever.
     pub approvals_routable: bool,
+    /// Sub-agent id → channel its answers to `ask` questions are routed to.
+    pub answer_routes: AnswerRoutes,
+    /// False when the parent has no answer channel: the sub-agent's questions then
+    /// resolve as `unavailable` instead of waiting forever.
+    pub answers_routable: bool,
+}
+
+/// How decisions and answers reach sub-agents: the parent's route tables and whether
+/// the parent can receive them at all.
+pub struct Routes {
+    pub approvals: ApprovalRoutes,
+    pub approvals_routable: bool,
+    pub answers: AnswerRoutes,
+    pub answers_routable: bool,
 }
 
 /// Builds a model for a model name (see `AgentProfile::model`).
@@ -517,6 +549,9 @@ pub fn global_model_resolver() -> Option<ModelResolver> {
 
 /// Shared table the parent's approval router uses to reach sub-agents.
 pub type ApprovalRoutes = Arc<Mutex<std::collections::HashMap<String, mpsc::Sender<Approval>>>>;
+
+/// Shared table the parent's answer router uses to reach sub-agents.
+pub type AnswerRoutes = Arc<Mutex<std::collections::HashMap<String, mpsc::Sender<Answer>>>>;
 
 /// Tool names that only the top-level agent may use.
 fn is_parent_only_tool(name: &str) -> bool {
@@ -544,8 +579,7 @@ pub async fn spawn_subagent<M: Model + 'static>(
     parent: &ReactLoop<M>,
     agent_registry: Arc<AgentRegistry>,
     request: SpawnRequest,
-    approval_routes: ApprovalRoutes,
-    approvals_routable: bool,
+    routes: Routes,
 ) -> Result<SubAgentHandle, SubAgentError> {
     // Build SpawnConfig from parent using accessor methods
     let spawn_config = SpawnConfig {
@@ -565,8 +599,10 @@ pub async fn spawn_subagent<M: Model + 'static>(
         global_max_depth: 10, // Hard limit per architecture
         model_resolver: parent.model_resolver(),
         slots: parent.agent_slots(),
-        approval_routes,
-        approvals_routable,
+        approval_routes: routes.approvals,
+        approvals_routable: routes.approvals_routable,
+        answer_routes: routes.answers,
+        answers_routable: routes.answers_routable,
     };
 
     spawn_subagent_with_config(spawn_config, agent_registry, request).await
@@ -587,8 +623,14 @@ fn build_subagent_system_prompt(
     depth: u32,
     model_id: &str,
     tier: ModelTier,
+    can_ask: bool,
 ) -> String {
     let base_prompt = crate::model::model_trait::system_prompt_template(tier);
+    let asking = if can_ask {
+        "You can reach the user only through the `ask` tool, so use it sparingly. You"
+    } else {
+        "You cannot ask the user questions and you"
+    };
 
     let mut prompt = String::new();
     prompt.push_str(base_prompt);
@@ -602,7 +644,7 @@ fn build_subagent_system_prompt(
         Allowed tools: {}\n\
         Disallowed tools: {}\n\
         Workspace mode: {:?}\n\
-        You cannot ask the user questions and cannot see the caller's conversation. \
+        {} cannot see the caller's conversation. \
         Your final message is the only thing the caller receives: make it a complete, \
         self-contained report.\n\
         =========================\n",
@@ -621,7 +663,8 @@ fn build_subagent_system_prompt(
         } else {
             profile.disallowed_tools.join(", ")
         },
-        profile.workspace_mode
+        profile.workspace_mode,
+        asking
     ));
     if !profile.instructions.is_empty() {
         prompt.push_str(&format!("\n{}\n", profile.instructions));
@@ -637,10 +680,12 @@ fn create_subagent_conversation(
     depth: u32,
     model: &Arc<dyn Model>,
     config: &SpawnConfig,
+    can_ask: bool,
 ) -> Result<Conversation, SubAgentError> {
     let capabilities = model.capabilities().clone();
     let tier = capabilities.tier;
-    let system_prompt = build_subagent_system_prompt(profile, depth, model.model_id(), tier);
+    let system_prompt =
+        build_subagent_system_prompt(profile, depth, model.model_id(), tier, can_ask);
 
     // Never exceed what the sub-agent's own model can hold.
     let max_context = capabilities
@@ -855,6 +900,7 @@ struct RunSubagentTaskArgs {
     workspace: WorkspaceHandle,
     slots: Arc<tokio::sync::Semaphore>,
     approval_routes: ApprovalRoutes,
+    answer_routes: AnswerRoutes,
 }
 
 /// Text of the last assistant message, used as a partial result.
@@ -885,6 +931,7 @@ async fn run_subagent_task(args: RunSubagentTaskArgs) -> Result<SubAgentResult, 
         workspace,
         slots,
         approval_routes,
+        answer_routes,
     } = args;
 
     let outcome = run_subagent_inner(
@@ -899,6 +946,7 @@ async fn run_subagent_task(args: RunSubagentTaskArgs) -> Result<SubAgentResult, 
     .await;
 
     approval_routes.lock().unwrap().remove(&subagent_id);
+    answer_routes.lock().unwrap().remove(&subagent_id);
     let workspace_note = match workspace.finalize().await {
         Ok(note) => note,
         Err(e) => Some(format!("Workspace cleanup failed: {e}")),

@@ -4,7 +4,10 @@ impl<M: Model + 'static> ReactLoop<M> {
     /// Whether a call is a policy-allowed, read-only tool that can run
     /// concurrently with its neighbours.
     pub(super) fn is_parallel_safe(&self, tool_call: &ToolCall) -> bool {
-        if tool_call.name == "todo" || crate::tool::agent::is_orchestration_tool(&tool_call.name) {
+        if tool_call.name == "todo"
+            || tool_call.name == crate::tool::ask::ASK_TOOL
+            || crate::tool::agent::is_orchestration_tool(&tool_call.name)
+        {
             return false;
         }
         let Some(tool) = self.tools.get(&tool_call.name) else {
@@ -144,6 +147,7 @@ impl<M: Model + 'static> ReactLoop<M> {
         }
 
         let approvals_routable = self.ensure_approval_router();
+        let answers_routable = self.ensure_answer_router();
         let request = crate::harness::subagent::SpawnRequest {
             todo_id,
             agent_name,
@@ -156,8 +160,12 @@ impl<M: Model + 'static> ReactLoop<M> {
             self,
             agent_registry,
             request,
-            self.approval_routes.clone(),
-            approvals_routable,
+            crate::harness::subagent::Routes {
+                approvals: self.approval_routes.clone(),
+                approvals_routable,
+                answers: self.answer_routes.clone(),
+                answers_routable,
+            },
         )
         .await
         .map_err(|e| format!("failed to spawn sub-agent: {e}"))?;

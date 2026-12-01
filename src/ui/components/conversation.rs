@@ -10,8 +10,9 @@
 use super::ListHits;
 use super::diff_view;
 use crate::events::{
-    CompactionEvent, CompactionStrategy, ContextWarning, ContextWarningLevel, Event, FileDiff,
-    Message, MessageRole, ModelCall, SubAgentError, ToolCall, ToolCallStatus, ToolResult,
+    Answer, AnswerStatus, CompactionEvent, CompactionStrategy, ContextWarning, ContextWarningLevel,
+    Event, FileDiff, Message, MessageRole, ModelCall, SubAgentError, ToolCall, ToolCallStatus,
+    ToolResult,
 };
 #[cfg(feature = "markdown")]
 use crate::ui::components::markdown::{RenderMode, render_markdown};
@@ -51,6 +52,12 @@ const THINKING_INDENT: &str = "  │ ";
 /// Characters of a retry's reason shown in its notice; the Logs panel keeps the full text.
 const RETRY_REASON_CHARS: usize = 160;
 
+/// Characters of a question or answer shown in its `asked:` row.
+const ASKED_CHARS: usize = 200;
+
+/// Questions held open at once before the oldest bookkeeping is dropped.
+const MAX_OPEN_QUESTIONS: usize = 32;
+
 /// What a notice reports; sets its glyph and color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum NoticeKind {
@@ -62,6 +69,8 @@ enum NoticeKind {
     SubAgentDone,
     SubAgentStopped,
     SubAgentFailed,
+    /// A question the model asked and how it was resolved.
+    Asked,
 }
 
 impl NoticeKind {
@@ -74,6 +83,7 @@ impl NoticeKind {
             Self::Cancelled => "■",
             Self::Compaction => "⇄",
             Self::SubAgentDone => "✓",
+            Self::Asked => "?",
         }
     }
 
@@ -83,6 +93,7 @@ impl NoticeKind {
             Self::ContextWarning | Self::SubAgentStopped => SemanticRole::Warn,
             Self::Retry => SemanticRole::Pending,
             Self::SubAgentDone => SemanticRole::Ok,
+            Self::Asked => SemanticRole::Tool,
             Self::Cancelled | Self::Compaction => SemanticRole::CanvasMuted,
         }
     }
@@ -202,6 +213,8 @@ pub struct ConversationPane {
     headers: Vec<Vec<HeaderLine>>,
     /// Diffs by tool call id that arrived before the call's row.
     pending_diffs: std::collections::HashMap<String, FileDiff>,
+    /// Open questions by id, until their answer turns them into a notice.
+    open_questions: std::collections::HashMap<String, String>,
     auto_scroll: bool,
     typing_indicator: bool,
     typing_frame: usize,
@@ -224,6 +237,7 @@ impl ConversationPane {
             jump_hit: RRect::default(),
             headers: Vec::new(),
             pending_diffs: std::collections::HashMap::new(),
+            open_questions: std::collections::HashMap::new(),
             auto_scroll: true,
             typing_indicator: false,
             typing_frame: 0,
@@ -315,6 +329,8 @@ impl ConversationPane {
             }
             Event::Compaction(_)
             | Event::ContextWarning(_)
+            | Event::Question(_)
+            | Event::Answer(_)
             | Event::SubAgentComplete(_)
             | Event::SubAgentError(_) => self.add_notice(event),
             Event::ToolCall(call) => self.add_or_update_tool_call(call.clone()),
@@ -336,8 +352,23 @@ impl ConversationPane {
     /// Show the notice an event stands for, if it stands for one. Consecutive retries of a
     /// call update one row, and a repeated cancellation shows once.
     fn add_notice(&mut self, event: &Event) {
-        let Some((kind, text)) = notice_for(event) else {
-            return;
+        let (kind, text) = match event {
+            // A question shows nothing until it is resolved; the card is the live view.
+            Event::Question(q) => {
+                if self.open_questions.len() >= MAX_OPEN_QUESTIONS {
+                    self.open_questions.clear();
+                }
+                self.open_questions.insert(q.id.clone(), q.question.clone());
+                return;
+            }
+            Event::Answer(a) => match self.open_questions.remove(&a.id) {
+                Some(question) => (NoticeKind::Asked, asked_text(&question, a)),
+                None => return,
+            },
+            other => match notice_for(other) {
+                Some(notice) => notice,
+                None => return,
+            },
         };
         if let Some(last) = self.messages.back_mut()
             && let Some(notice) = &mut last.notice
@@ -1343,6 +1374,20 @@ fn compaction_text(c: &CompactionEvent) -> String {
     let n = c.messages_removed;
     let unit = if n == 1 { "message" } else { "messages" };
     format!("Compacted {before} → {after} tokens ({n} {unit} summarized, estimated)")
+}
+
+/// `asked: <question> → <answer>`, the collapsed form of a resolved question.
+fn asked_text(question: &str, answer: &Answer) -> String {
+    let outcome = match (answer.status, answer.answer.as_deref()) {
+        (AnswerStatus::Answered, Some(text)) => one_line(text, Some(ASKED_CHARS)),
+        (AnswerStatus::Answered, None) => "(empty answer)".to_string(),
+        (AnswerStatus::Cancelled, _) => "(cancelled)".to_string(),
+        (AnswerStatus::Unavailable, _) => "(no user available)".to_string(),
+    };
+    format!(
+        "asked: {} → {outcome}",
+        one_line(question, Some(ASKED_CHARS))
+    )
 }
 
 fn subagent_error_text(e: &SubAgentError) -> String {
@@ -2455,6 +2500,67 @@ mod tests {
                 at("⇄ Compacted") < at("✗ model_error")
                     && at("✗ model_error") < at("■ Turn cancelled")
             );
+        }
+
+        fn question(id: &str, text: &str) -> Event {
+            Event::Question(crate::events::Question {
+                id: id.to_string(),
+                question: text.to_string(),
+                options: Vec::new(),
+                allow_free_text: true,
+            })
+        }
+
+        #[test]
+        fn a_question_collapses_to_one_row_once_answered_at_both_sizes() {
+            let mut pane = ConversationPane::new(Theme::default_dark());
+            pane.handle_event(&question("q1", "Which database?"));
+            assert!(pane.is_empty(), "nothing until the question is resolved");
+
+            pane.handle_event(&Event::Answer(Answer::choice("q1", 1, "Postgres")));
+            for (w, h) in [(80, 24), (120, 40)] {
+                let shown = text(&mut pane, w, h);
+                assert!(
+                    shown.contains("? asked: Which database? → Postgres"),
+                    "{w}x{h}:\n{shown}"
+                );
+            }
+        }
+
+        #[test]
+        fn dismissed_and_unanswerable_questions_say_so() {
+            let mut pane = ConversationPane::new(Theme::default_dark());
+            pane.handle_event(&question("q1", "Port?"));
+            pane.handle_event(&Event::Answer(Answer::cancelled("q1")));
+            pane.handle_event(&question("q2", "Name?"));
+            pane.handle_event(&Event::Answer(Answer::unavailable("q2")));
+            let shown = text(&mut pane, 80, 24);
+            assert!(shown.contains("asked: Port? → (cancelled)"), "{shown}");
+            assert!(
+                shown.contains("asked: Name? → (no user available)"),
+                "{shown}"
+            );
+
+            // An answer to a question this pane never saw is ignored.
+            pane.handle_event(&Event::Answer(Answer::text("zzz", "late")));
+            assert_eq!(pane.len(), 2);
+        }
+
+        #[test]
+        fn a_resumed_session_rebuilds_questions_and_answers_in_place() {
+            let events = [
+                question("q1", "Which port?"),
+                Event::Answer(Answer::text("q1", "8080")),
+                error("model_error", "provider down"),
+                // Asked but never answered (the session ended): nothing to show.
+                question("q2", "Unanswered?"),
+            ];
+            let mut pane = ConversationPane::new(Theme::default_dark());
+            pane.load_events(&events);
+            assert_eq!(pane.len(), 2);
+            let shown = text(&mut pane, 80, 12);
+            assert!(shown.find("? asked: Which port? → 8080") < shown.find("✗ model_error"));
+            assert!(!shown.contains("Unanswered"));
         }
     }
 }

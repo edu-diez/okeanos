@@ -4,6 +4,7 @@
 //! (TUI, headless, RPC, ...) registers an identical, deterministic set.
 
 use crate::model::ModelTier;
+use crate::tool::ask::AskTool;
 use crate::tool::builtin::{
     DeleteTool, EditFormat, EditTool, GlobTool, GrepTool, JobKillTool, JobOutputTool, ReadTool,
     RunTool, WriteTool,
@@ -15,7 +16,7 @@ use crate::tool::tool_trait::ToolRegistry;
 ///
 /// - Small: `read`, `edit` (single-format schema), `run`, plus the read-only search tools
 ///   `grep` and `glob` (so searching never needs an approval-gated `run`).
-/// - Mid/Frontier: adds `todo`, `write`, `delete`, `job_output`, `job_kill`; `edit`
+/// - Mid/Frontier: adds `todo`, `ask`, `write`, `delete`, `job_output`, `job_kill`; `edit`
 ///   is available everywhere so targeted changes never need a full rewrite.
 pub fn builtin_registry(
     tier: ModelTier,
@@ -35,6 +36,7 @@ pub fn builtin_registry(
     tools.register(GlobTool::new());
     if tier != ModelTier::Small {
         tools.register(TodoTool::new(todo_list.clone()));
+        tools.register(AskTool::new());
         tools.register(WriteTool::new());
         tools.register(DeleteTool::new());
         tools.register(JobOutputTool::new());
@@ -50,7 +52,7 @@ pub fn downgrade_registry(tools: &mut ToolRegistry, tier: ModelTier, edit_format
     if tier != ModelTier::Small {
         return;
     }
-    for name in ["todo", "write", "delete", "job_output", "job_kill"] {
+    for name in ["todo", "ask", "write", "delete", "job_output", "job_kill"] {
         tools.remove(name);
     }
     tools.register(EditTool::with_format(edit_format).simplified());
@@ -104,6 +106,7 @@ mod tests {
                 "grep",
                 "glob",
                 "todo",
+                "ask",
                 "job_output",
                 "job_kill",
             ] {

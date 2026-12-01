@@ -295,6 +295,9 @@ pub(crate) async fn run_interactive_tui(
     let approval_rx = tui_app
         .take_approval_receiver()
         .context("approval receiver not available")?;
+    let answer_rx = tui_app
+        .take_answer_receiver()
+        .context("answer receiver not available")?;
 
     // Get the composer receiver for user prompts
     let composer_rx = tui_app
@@ -316,6 +319,7 @@ pub(crate) async fn run_interactive_tui(
     .with_policy(policy)
     .with_hooks(build_hooks(config, &project_root))
     .with_approval_receiver(approval_rx)
+    .with_answer_receiver(answer_rx)
     .with_project_root(project_root.clone())
     .with_compaction(okeanos::context::CompactionConfig::from_section(
         config.compaction.as_ref(),
@@ -598,6 +602,7 @@ async fn pump_ui(
     let layout = &tui_app.layout;
     let welcome_screen = &tui_app.welcome_screen;
     let approval_modal = &tui_app.approval_modal;
+    let question_card = &tui_app.question_card;
     let command_palette = &tui_app.command_palette;
 
     tui_app.terminal.draw(|frame| {
@@ -611,6 +616,7 @@ async fn pump_ui(
             &mut tui_app.status_bar,
             &mut tui_app.log_tail,
             approval_modal,
+            question_card,
             command_palette,
             &mut tui_app.input_composer,
             welcome_screen,

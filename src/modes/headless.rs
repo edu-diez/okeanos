@@ -228,6 +228,15 @@ pub(crate) async fn run_headless(
         // For now, use the existing pattern but with policy-aware handler.
         create_approval_request_receiver(event_tx.clone()),
         approval_tx,
+        headless_config.clone(),
+        event_emitter.clone(),
+    ));
+
+    // The same for the model's questions: no user means `unavailable`, `prompt` reads stdin.
+    let (answer_tx, answer_rx) = mpsc::channel(16);
+    let question_handler = tokio::spawn(okeanos::headless::handle_headless_questions(
+        create_question_receiver(event_tx.clone()),
+        answer_tx,
         headless_config,
         event_emitter.clone(),
     ));
@@ -255,6 +264,7 @@ pub(crate) async fn run_headless(
         .with_policy(policy)
         .with_hooks(build_hooks(config, &project_root))
         .with_approval_receiver(approval_rx)
+        .with_answer_receiver(answer_rx)
         .with_project_root(project_root.clone())
         .with_compaction(okeanos::context::CompactionConfig::from_section(
             config.compaction.as_ref(),
@@ -320,6 +330,15 @@ pub(crate) async fn run_headless(
                             Event::Error(err) => {
                                 eprintln!("[ERROR] {}: {}", err.code, err.message);
                             }
+                            Event::Question(q) => {
+                                eprintln!("[QUESTION] id={} {}", q.id, q.question);
+                                for (i, option) in q.options.iter().enumerate() {
+                                    eprintln!("  {}. {}", i + 1, option.label);
+                                }
+                            }
+                            Event::Answer(a) => {
+                                eprintln!("[ANSWER] id={} status={:?}", a.id, a.status);
+                            }
                             Event::ApprovalRequest(req) => {
                                 eprintln!("[APPROVAL REQUIRED] tool={} args={}", req.tool, req.args);
                                 if let Some(diff) = &req.diff {
@@ -369,6 +388,7 @@ pub(crate) async fn run_headless(
 
     // Shutdown approval handler
     approval_handler.abort();
+    question_handler.abort();
 
     match result {
         Ok(output) => {
@@ -395,6 +415,26 @@ pub(crate) fn create_approval_request_receiver(
                 && tx.send(req).await.is_err()
             {
                 break; // Receiver closed
+            }
+        }
+    });
+
+    rx
+}
+
+/// Create a channel that receives `Question` events from the event broadcast.
+pub(crate) fn create_question_receiver(
+    event_tx: okeanos::events::EventSender,
+) -> mpsc::Receiver<okeanos::events::Question> {
+    let (tx, rx) = mpsc::channel(16);
+    let mut event_rx = event_tx.subscribe();
+
+    tokio::spawn(async move {
+        while let Ok(event) = event_rx.recv().await {
+            if let Event::Question(question) = event
+                && tx.send(question).await.is_err()
+            {
+                break;
             }
         }
     });

@@ -11,6 +11,7 @@ pub mod log_tail;
 #[cfg(feature = "markdown")]
 pub mod markdown;
 pub mod model_picker;
+pub mod question_card;
 pub mod status_bar;
 pub mod todo_panel;
 pub mod tool_panel;
@@ -26,6 +27,7 @@ pub use log_tail::{LogFilter, LogTailPanel};
 #[cfg(feature = "markdown")]
 pub use markdown::{RenderMode, render_markdown};
 pub use model_picker::{ModelPicker, ModelSource};
+pub use question_card::QuestionCard;
 pub use status_bar::StatusBar;
 pub use todo_panel::TodoPanel;
 pub use tool_panel::ToolPanel;

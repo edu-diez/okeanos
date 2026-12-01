@@ -84,6 +84,17 @@ impl EventEmitter {
         }
     }
 
+    /// Print an event as JSON on stdout (headless mode) without broadcasting or logging it
+    /// again; for events the loop already emitted.
+    pub fn print_json(&self, event: &Event) {
+        if self.json_output
+            && !self.rpc_mode
+            && let Ok(json) = serde_json::to_string(event)
+        {
+            println!("{json}");
+        }
+    }
+
     /// Emit a message event.
     pub async fn emit_message(&self, msg: crate::events::Message) {
         self.emit(Event::Message(msg)).await;
@@ -180,6 +191,182 @@ impl EventEmitter {
             user_initiated,
         }))
         .await;
+    }
+}
+
+/// Answer the model's questions in headless mode according to the approval policy.
+///
+/// `auto` and `deny` have no user to ask, so every question resolves as `unavailable` and
+/// the model proceeds on its best assumption. `prompt` prints the `Question` event as JSON
+/// on stdout and reads the `Answer` as one JSON line on stdin; a missing, malformed or
+/// late (after `approval_timeout_sec`) answer also resolves as `unavailable`.
+pub async fn handle_headless_questions(
+    mut question_rx: mpsc::Receiver<crate::events::Question>,
+    answer_tx: mpsc::Sender<crate::events::Answer>,
+    config: HeadlessConfig,
+    event_emitter: EventEmitter,
+) {
+    use crate::events::{Answer, LogLevel};
+
+    while let Some(question) = question_rx.recv().await {
+        let answer = match config.approval_policy {
+            ApprovalPolicy::Auto | ApprovalPolicy::Deny => {
+                event_emitter
+                    .emit_log(
+                        LogLevel::Warn,
+                        format!(
+                            "No user to answer (--approval-policy {}): {}",
+                            if config.approval_policy == ApprovalPolicy::Auto {
+                                "auto"
+                            } else {
+                                "deny"
+                            },
+                            question.question
+                        ),
+                    )
+                    .await;
+                Answer::unavailable(question.id.clone())
+            }
+            ApprovalPolicy::Prompt => {
+                event_emitter.print_json(&Event::Question(question.clone()));
+                let line = read_stdin_line(config.approval_timeout_sec).await;
+                match line.as_deref().map(str::trim).filter(|l| !l.is_empty()) {
+                    Some(line) => match serde_json::from_str::<Answer>(line) {
+                        Ok(a) if a.id == question.id => a,
+                        _ => {
+                            event_emitter
+                                .emit_log(
+                                    LogLevel::Error,
+                                    "Invalid answer; the question is unavailable".to_string(),
+                                )
+                                .await;
+                            Answer::unavailable(question.id.clone())
+                        }
+                    },
+                    None => {
+                        event_emitter
+                            .emit_log(
+                                LogLevel::Warn,
+                                format!(
+                                    "Answer timeout ({}s); the question is unavailable",
+                                    config.approval_timeout_sec
+                                ),
+                            )
+                            .await;
+                        Answer::unavailable(question.id.clone())
+                    }
+                }
+            }
+        };
+        if answer_tx.send(answer).await.is_err() {
+            break;
+        }
+    }
+}
+
+/// One line from stdin, or `None` on timeout, end of input or a read error.
+async fn read_stdin_line(timeout_sec: u64) -> Option<String> {
+    use std::io::BufRead;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(timeout_sec),
+        tokio::task::spawn_blocking(|| {
+            let mut line = String::new();
+            std::io::BufReader::new(std::io::stdin())
+                .read_line(&mut line)
+                .ok()
+                .filter(|n| *n > 0)
+                .map(|_| line)
+        }),
+    )
+    .await
+    .ok()?
+    .ok()?
+}
+
+/// What an RPC client sends to answer a question (`answer` method).
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct AnswerParams {
+    /// The question to answer; the oldest open one when absent.
+    #[serde(default)]
+    pub id: Option<String>,
+    /// The typed answer (or an option's label).
+    #[serde(default)]
+    pub answer: Option<String>,
+    /// 0-based index of the chosen option.
+    #[serde(default)]
+    pub option: Option<usize>,
+    /// `answered` (default) or `cancelled` to dismiss the question.
+    #[serde(default)]
+    pub status: crate::events::AnswerStatus,
+}
+
+/// Questions of an RPC session waiting for the client's `answer`. Cheap to clone.
+#[derive(Clone, Default)]
+pub struct PendingQuestions {
+    open: Arc<Mutex<Vec<crate::events::Question>>>,
+}
+
+impl PendingQuestions {
+    /// Follow the event stream: with the `prompt` policy a question stays open until the
+    /// client answers it; `auto` and `deny` have no one to ask, so the question resolves as
+    /// `unavailable` right away. Answers from any source close the entry. Subscribes before
+    /// returning, so no question is missed.
+    pub fn follow(
+        event_tx: &EventSender,
+        answer_tx: mpsc::Sender<crate::events::Answer>,
+        policy: ApprovalPolicy,
+    ) -> Self {
+        use crate::events::Answer;
+        let pending = Self::default();
+        let open = pending.open.clone();
+        let mut events = event_tx.subscribe();
+        tokio::spawn(async move {
+            loop {
+                match events.recv().await {
+                    Ok(Event::Question(q)) if policy == ApprovalPolicy::Prompt => {
+                        open.lock().await.push(q);
+                    }
+                    Ok(Event::Question(q)) => {
+                        let _ = answer_tx.send(Answer::unavailable(q.id)).await;
+                    }
+                    Ok(Event::Answer(a)) => open.lock().await.retain(|q| q.id != a.id),
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+        });
+        pending
+    }
+
+    /// Open questions, oldest first.
+    pub async fn list(&self) -> Vec<crate::events::Question> {
+        self.open.lock().await.clone()
+    }
+
+    /// Check a client's answer against its question and build the `Answer` to send.
+    /// The question stays open when the answer is invalid, so the client can retry.
+    pub async fn resolve(&self, params: AnswerParams) -> Result<crate::events::Answer, String> {
+        use crate::events::{Answer, AnswerStatus};
+        let open = self.open.lock().await;
+        let question = match &params.id {
+            Some(id) => open.iter().find(|q| &q.id == id),
+            None => open.first(),
+        }
+        .ok_or_else(|| "no open question".to_string())?;
+
+        let answer = match (params.status, params.option, params.answer) {
+            (AnswerStatus::Cancelled, ..) => Answer::cancelled(question.id.clone()),
+            (AnswerStatus::Unavailable, ..) => Answer::unavailable(question.id.clone()),
+            (_, Some(i), _) => match question.options.get(i) {
+                Some(option) => Answer::choice(question.id.clone(), i, option.label.clone()),
+                None => return Err(format!("option {i} does not exist")),
+            },
+            (_, None, Some(text)) => Answer::text(question.id.clone(), text),
+            (_, None, None) => return Err("give `answer` or `option`".to_string()),
+        };
+        crate::tool::ask::outcome(question, &answer)?;
+        Ok(answer)
     }
 }
 
@@ -295,5 +482,140 @@ pub async fn handle_headless_approvals(
                 let _ = approval_tx.send(approval).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::{Answer, AnswerStatus, Question, QuestionOption, event_channel};
+
+    fn which_db() -> Question {
+        Question {
+            id: "question-1".into(),
+            question: "Which database?".into(),
+            options: ["SQLite", "Postgres"]
+                .map(|label| QuestionOption {
+                    label: label.into(),
+                    description: None,
+                })
+                .to_vec(),
+            allow_free_text: false,
+        }
+    }
+
+    async fn open_questions(pending: &PendingQuestions, n: usize) {
+        for _ in 0..100 {
+            if pending.list().await.len() == n {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("expected {n} open questions");
+    }
+
+    #[tokio::test]
+    async fn auto_and_deny_policies_resolve_questions_as_unavailable() {
+        for policy in [ApprovalPolicy::Auto, ApprovalPolicy::Deny] {
+            let (event_tx, _keep) = event_channel();
+            let (question_tx, question_rx) = mpsc::channel(4);
+            let (answer_tx, mut answer_rx) = mpsc::channel(4);
+            let config = HeadlessConfig {
+                approval_policy: policy,
+                json_output: false,
+                ..Default::default()
+            };
+            tokio::spawn(handle_headless_questions(
+                question_rx,
+                answer_tx,
+                config,
+                EventEmitter::new(event_tx, false, false),
+            ));
+
+            question_tx.send(which_db()).await.unwrap();
+            let answer = answer_rx.recv().await.unwrap();
+            assert_eq!(answer, Answer::unavailable("question-1"), "{policy:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn rpc_questions_stay_open_until_the_client_answers() {
+        let (event_tx, _keep) = event_channel();
+        let (answer_tx, _answers) = mpsc::channel(4);
+        let pending = PendingQuestions::follow(&event_tx, answer_tx, ApprovalPolicy::Prompt);
+        assert_eq!(
+            pending.resolve(AnswerParams::default()).await.unwrap_err(),
+            "no open question"
+        );
+
+        event_tx.send(Event::Question(which_db())).unwrap();
+        open_questions(&pending, 1).await;
+
+        let by_label = AnswerParams {
+            answer: Some("postgres".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            pending.resolve(by_label).await.unwrap(),
+            Answer::text("question-1", "postgres")
+        );
+        let outside = AnswerParams {
+            answer: Some("MySQL".into()),
+            ..Default::default()
+        };
+        assert!(
+            pending
+                .resolve(outside)
+                .await
+                .unwrap_err()
+                .contains("not one of the options")
+        );
+        let bad_index = AnswerParams {
+            option: Some(5),
+            ..Default::default()
+        };
+        assert!(pending.resolve(bad_index).await.is_err());
+        assert_eq!(
+            pending.list().await.len(),
+            1,
+            "invalid answers keep it open"
+        );
+
+        let chosen = AnswerParams {
+            id: Some("question-1".into()),
+            option: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            pending.resolve(chosen).await.unwrap(),
+            Answer::choice("question-1", 1, "Postgres")
+        );
+        let dismissed = AnswerParams {
+            status: AnswerStatus::Cancelled,
+            ..Default::default()
+        };
+        assert_eq!(
+            pending.resolve(dismissed).await.unwrap().status,
+            AnswerStatus::Cancelled
+        );
+
+        // The loop's own `answer` event closes the entry.
+        event_tx
+            .send(Event::Answer(Answer::cancelled("question-1")))
+            .unwrap();
+        open_questions(&pending, 0).await;
+    }
+
+    #[tokio::test]
+    async fn rpc_without_a_user_policy_answers_unavailable_immediately() {
+        let (event_tx, _keep) = event_channel();
+        let (answer_tx, mut answer_rx) = mpsc::channel(4);
+        let pending = PendingQuestions::follow(&event_tx, answer_tx, ApprovalPolicy::Auto);
+        event_tx.send(Event::Question(which_db())).unwrap();
+        assert_eq!(
+            answer_rx.recv().await.unwrap(),
+            Answer::unavailable("question-1")
+        );
+        assert!(pending.list().await.is_empty());
     }
 }

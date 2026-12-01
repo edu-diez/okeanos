@@ -59,6 +59,13 @@ impl<M: Model + 'static> ReactLoop<M> {
         }
 
         // Handle sub-agent delegation via todo tool with "delegate" action.
+        if tool_call.name == crate::tool::ask::ASK_TOOL {
+            // Deny rules and hooks apply; the policy allows the read-only tool itself.
+            self.authorize(&mut tool_call, &spec).await?;
+            return self.handle_ask(tool_call, shutdown_rx).await;
+        }
+
+        // Handle sub-agent delegation via todo tool with "delegate" action.
         if tool_call.name == crate::tool::agent::WAIT_AGENT_TOOL {
             return self.handle_wait_agent(tool_call, shutdown_rx).await;
         }

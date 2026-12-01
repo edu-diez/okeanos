@@ -12,8 +12,8 @@ use crate::events::{Event, EventReceiver, EventSender, event_channel};
 use crate::ui::components::welcome_screen::WelcomeAction;
 use crate::ui::components::{
     ApprovalModal, CommandAction, CommandPalette, ComposerMouse, ConfigModal, ConfigModalResult,
-    ConversationPane, FleetView, InputComposer, LogTailPanel, ModelPicker, ModelSource, StatusBar,
-    TodoPanel, ToolPanel, WelcomeScreen,
+    ConversationPane, FleetView, InputComposer, LogTailPanel, ModelPicker, ModelSource,
+    QuestionCard, StatusBar, TodoPanel, ToolPanel, WelcomeScreen,
 };
 use crate::ui::layout::LayoutRects;
 
@@ -57,6 +57,8 @@ pub struct TerminalApp {
     pub permission_mode: Option<crate::harness::ModeHandle>,
     pub log_tail: LogTailPanel,
     pub approval_modal: ApprovalModal,
+    /// Overlay for the model's `ask` questions.
+    pub question_card: QuestionCard,
     pub command_palette: CommandPalette,
     pub input_composer: InputComposer,
     pub clipboard: clipboard::Clipboard,
@@ -73,6 +75,8 @@ pub struct TerminalApp {
     pub event_tx: EventSender,
     pub approval_tx: mpsc::Sender<crate::events::Approval>,
     pub approval_rx: Option<mpsc::Receiver<crate::events::Approval>>,
+    pub answer_tx: mpsc::Sender<crate::events::Answer>,
+    pub answer_rx: Option<mpsc::Receiver<crate::events::Answer>>,
     pub composer_tx: mpsc::Sender<String>,
     pub composer_rx: Option<mpsc::Receiver<String>>,
     /// Channel for command palette actions
@@ -147,6 +151,7 @@ impl TerminalApp {
         // Create event channel (shared with harness)
         let (event_tx, event_rx) = event_channel();
         let (approval_tx, approval_rx) = mpsc::channel(16);
+        let (answer_tx, answer_rx) = mpsc::channel(16);
         let (composer_tx, composer_rx) = mpsc::channel(16);
         let (palette_tx, palette_rx) = mpsc::channel(16);
         let (undo_redo_tx, undo_redo_rx) = mpsc::channel(16);
@@ -201,6 +206,7 @@ impl TerminalApp {
             permission_mode: None,
             log_tail,
             approval_modal,
+            question_card: QuestionCard::new(theme.clone()),
             command_palette,
             input_composer,
             clipboard: clipboard::Clipboard::new(),
@@ -215,6 +221,8 @@ impl TerminalApp {
             event_tx,
             approval_tx,
             approval_rx: Some(approval_rx),
+            answer_tx,
+            answer_rx: Some(answer_rx),
             composer_tx,
             composer_rx: Some(composer_rx),
             palette_tx,
@@ -251,6 +259,11 @@ impl TerminalApp {
     /// Take the approval receiver for the harness to receive approval requests.
     pub fn take_approval_receiver(&mut self) -> Option<mpsc::Receiver<crate::events::Approval>> {
         self.approval_rx.take()
+    }
+
+    /// Take the receiver the harness waits on for answers to the model's questions.
+    pub fn take_answer_receiver(&mut self) -> Option<mpsc::Receiver<crate::events::Answer>> {
+        self.answer_rx.take()
     }
 
     /// Get the composer receiver for receiving user prompts.
@@ -441,6 +454,7 @@ impl TerminalApp {
     pub async fn on_turn_complete(&mut self) {
         if let Some(decision) = self.take_pending_decision() {
             self.set_turn_in_progress(false);
+            self.question_card.dismiss_all();
 
             match decision {
                 // The final answer is already in the conversation; nothing to add.
@@ -541,6 +555,7 @@ impl TerminalApp {
                     &mut self.status_bar,
                     &mut self.log_tail,
                     &self.approval_modal,
+                    &self.question_card,
                     &self.command_palette,
                     &mut self.input_composer,
                     &self.welcome_screen,
@@ -589,6 +604,8 @@ impl TerminalApp {
             self.config_modal.paste(text);
         } else if self.model_picker.is_visible() {
             self.model_picker.paste(text);
+        } else if self.question_card.is_visible() {
+            self.question_card.paste(text);
         } else if !self.welcome_screen.is_visible()
             && !self.approval_modal.is_visible()
             && !self.command_palette.is_visible()
@@ -616,6 +633,13 @@ impl TerminalApp {
         if self.welcome_screen.is_visible() {
             if self.welcome_screen.handle_mouse(mouse) == Some(WelcomeAction::ConfigureProvider) {
                 self.open_config_modal();
+            }
+            return;
+        }
+
+        if self.question_card.is_visible() && !self.command_palette.is_visible() {
+            if let Some(answer) = self.question_card.handle_mouse(mouse) {
+                let _ = self.answer_tx.send(answer).await;
             }
             return;
         }
@@ -701,6 +725,17 @@ impl TerminalApp {
                         self.open_config_modal();
                     }
                 }
+            }
+            return Ok(true);
+        }
+
+        // An open question captures every key (Esc and Ctrl+C dismiss it, not the turn);
+        // only the command palette, which sits above it, can still be opened.
+        if self.question_card.is_visible() && !self.command_palette.is_visible() {
+            if key.code == KeyCode::Char('p') && key.modifiers == KeyModifiers::CONTROL {
+                self.command_palette.show();
+            } else if let Some(answer) = self.question_card.handle_key(key) {
+                let _ = self.answer_tx.send(answer).await;
             }
             return Ok(true);
         }
@@ -953,6 +988,7 @@ impl TerminalApp {
             self.status_bar.set_theme(theme.clone());
             self.log_tail.set_theme(theme.clone());
             self.approval_modal.set_theme(theme.clone());
+            self.question_card.set_theme(theme.clone());
             self.command_palette.set_theme(theme.clone());
             self.model_picker.set_theme(theme.clone());
             self.input_composer.set_theme(theme.clone());
@@ -987,6 +1023,21 @@ impl TerminalApp {
                 self.approval_modal.show(req.clone());
             }
 
+            // Questions open the card; an answer (or the end of the turn or of the asking
+            // sub-agent) closes it, wherever it came from.
+            match &event {
+                Event::Question(q) => self.question_card.show(q.clone()),
+                Event::Answer(a) => self.question_card.resolve(&a.id),
+                Event::Interrupted(_) | Event::Error(_) => self.question_card.dismiss_all(),
+                Event::SubAgentComplete(c) => self
+                    .question_card
+                    .dismiss_prefix(&format!("{}/", c.subagent_id)),
+                Event::SubAgentError(e) => self
+                    .question_card
+                    .dismiss_prefix(&format!("{}/", e.subagent_id)),
+                _ => {}
+            }
+
             // Handle config saved: update UI state
             if let Event::ConfigSaved(saved) = &event {
                 self.on_config_saved(saved);
@@ -1014,6 +1065,7 @@ impl TerminalApp {
         status_bar: &mut StatusBar,
         log_tail: &mut LogTailPanel,
         approval_modal: &ApprovalModal,
+        question_card: &QuestionCard,
         command_palette: &CommandPalette,
         input_composer: &mut InputComposer,
         welcome_screen: &WelcomeScreen,
@@ -1077,6 +1129,11 @@ impl TerminalApp {
         // Render approval modal overlay
         if approval_modal.is_visible() {
             approval_modal.render(area, frame.buffer_mut());
+        }
+
+        // Render the question card above the modals, below the command palette
+        if question_card.is_visible() {
+            question_card.render(area, frame.buffer_mut());
         }
 
         // Render command palette overlay

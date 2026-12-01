@@ -2,7 +2,7 @@
 
 Where okeanos is, how work is organized, and what is next. For the full release history see [CHANGELOG.md](../CHANGELOG.md); for requirements see [design/product-spec.md](design/product-spec.md).
 
-**Current version:** `0.32.0` (pre-1.0: any minor release may contain breaking changes).
+**Current version:** `0.33.0` (pre-1.0: any minor release may contain breaking changes).
 
 ## How we work
 
@@ -59,26 +59,13 @@ Where okeanos is, how work is organized, and what is next. For the full release 
 | 0.30.0 | M40 | File edits as diffs: `Tool::preview` for `edit`/`write`/`delete`, `diff` on `approval_request` and a `diff` event, diff rows in the conversation and a scrollable diff in the approval modal, `diff_add`/`diff_remove` theme tokens |
 | 0.31.0 | M41 | Thinking blocks in the conversation (`[ui] show_thinking`: collapsed, expanded, hidden), live while the model thinks, rebuilt from `Message.thinking` on `--resume` (which now repaints the pane) |
 | 0.32.0 | M43 | Inline notices in the conversation: errors (every failed run or turn now emits an `error` event), context warnings (new `context_warning` event), retries, cancellation, compaction and sub-agent outcomes, rebuilt on `--resume` |
+| 0.33.0 | M42 | Questions to the user: built-in `ask` tool (read-only, mid/frontier tiers), `question`/`answer` events that pause the loop, a TUI question card (options, `Other…`, free text, dismiss), `asked: … → …` rows rebuilt on `--resume`, headless `unavailable`/stdin answers, RPC and WebSocket `answer`/`list_questions`, sub-agent questions bubbling to the parent |
 
 ## Next
 
-Planned conversation-pane content (M40 shipped in 0.30.0, M41 in 0.31.0, M43 in 0.32.0). The gap today: the pane renders user and assistant messages, thinking, notices, tool calls and results (arguments as JSON, output cut at 30 lines), and nothing else. Questions to the user are missing. The milestone follows the usual rules: update `tui-design.md` (and `product-spec.md` with new `FR-*`, each mapped to a test) in the same change, keep headless/RPC event parity (tui-design §7), and finish with `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings` and `cargo test`. Visual changes need design review (AGENTS.md): settle the open questions below before coding.
+The conversation-pane milestones (M40, M41, M42, M43) have all shipped. The pane now renders user and assistant messages, thinking, diffs, notices, questions, tool calls and results; no milestone is currently planned. New work starts from the ideas below or from a fresh roadmap entry, following the usual rules: update `tui-design.md` (and `product-spec.md` with new `FR-*`, each mapped to a test) in the same change, keep headless/RPC event parity (tui-design §7), and finish with `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings` and `cargo test`. Visual changes need design review (AGENTS.md).
 
-### M42: questions to the user
-
-**Today.** There is no way for the model to ask. The only interactive prompt is the approval modal (allow/deny).
-
-**Scope.**
-- A built-in `ask` tool: `question`, optional `options` (2–8 items with `label` and optional `description`), `allow_free_text` (default true when there are no options). It is read-only (no approval) and registered through `tool::builtin_registry` only, for tiers that can use it (frontier and medium; the small tier keeps its minimal set). Arguments are validated against the schema before execution like every tool.
-- New shared events `Question` and `Answer`, mirroring `ApprovalRequest`/`Approval`: the ReAct loop pauses until an `Answer` arrives. RPC and WebSocket gain the matching request/response. Headless modes: `--approval auto|deny` return a structured "no user available" result so the model proceeds on its best assumption; `prompt` reads the answer from stdin JSON.
-- TUI: a question card as an overlay between the modals and the palette. `↑`/`↓` or number keys `1`–`9` choose, `Enter` confirms, a click selects, and an "Other…" row opens a text field (also used when there are no options). `Esc`/`Ctrl+C` cancels, which returns a `cancelled` tool result. Once answered the card collapses in the conversation to `asked: <question> → <answer>`.
-- Sub-agent questions bubble up to the parent like approvals (M27).
-
-**Acceptance.** Mock-provider test: the model asks, receives the answer and continues. Cancellation, timeout-free pause, headless parity, and `--resume` re-rendering of question and answer from the session log. Golden frames at 80×24 and 120×40.
-
-**Open questions.** Multi-select support. Whether the composer stays usable while a question is open. Needs design review (new overlay).
-
-Suggested order: M42 next (largest: new tool, events and RPC surface). M43 shipped in 0.32.0 (the retries question was settled by collapsing consecutive retries of one call into one updating row; the context warning got its own `context_warning` event, since the loop only logged it).
+Decisions taken in M42: no multi-select (a question has one answer; the model can ask again), the composer is not usable while a question is open (it is disabled during every turn anyway, and the card takes every key), and `Esc`/`Ctrl+C` dismiss the question rather than the turn (a second `Esc` after the card closes cancels the turn).
 
 ## Not planned or deferred
 

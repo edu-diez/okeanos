@@ -218,6 +218,15 @@ pub(crate) async fn run_rpc(
     // Channel for approval decisions to ReactLoop
     let (approval_tx, approval_rx) = mpsc::channel(16);
 
+    // Channel for answers to the model's questions. The `answer` method resolves them;
+    // `--approval-policy auto|deny` has no one to ask and resolves them as unavailable.
+    let (answer_tx, answer_rx) = mpsc::channel(16);
+    let pending_questions = okeanos::headless::PendingQuestions::follow(
+        &event_tx,
+        answer_tx.clone(),
+        headless_config.approval_policy,
+    );
+
     // Channel for RPC approval responses
     let (rpc_approval_tx, mut rpc_approval_rx) = mpsc::channel::<Approval>(16);
 
@@ -303,6 +312,7 @@ pub(crate) async fn run_rpc(
         .with_policy(policy)
         .with_hooks(build_hooks(config, &project_root))
         .with_approval_receiver(approval_rx)
+        .with_answer_receiver(answer_rx)
         .with_project_root(project_root.clone())
         .with_compaction(okeanos::context::CompactionConfig::from_section(
             config.compaction.as_ref(),
@@ -390,6 +400,46 @@ pub(crate) async fn run_rpc(
                         serde_json::json!({"denied": false, "error": "no pending approval"}),
                     )
                 }
+            }
+        },
+    )?;
+
+    // RPC method: answer (resolve an open question of the model's `ask` tool)
+    let pending_questions_for_answer = pending_questions.clone();
+    let answer_tx_for_rpc = answer_tx.clone();
+    rpc_module.register_async_method(
+        "answer",
+        move |params: Params, _ctx: Arc<()>, _ext: jsonrpsee::server::Extensions| {
+            let pending = pending_questions_for_answer.clone();
+            let answer_tx = answer_tx_for_rpc.clone();
+            async move {
+                let params: okeanos::headless::AnswerParams = params
+                    .parse()
+                    .map_err(|_| ErrorObject::owned(-32600, "invalid answer params", None::<()>))?;
+                match pending.resolve(params).await {
+                    Ok(answer) => {
+                        let id = answer.id.clone();
+                        let _ = answer_tx.send(answer).await;
+                        Ok::<serde_json::Value, ErrorObject<'static>>(
+                            serde_json::json!({"answered": true, "id": id}),
+                        )
+                    }
+                    Err(error) => Ok(serde_json::json!({"answered": false, "error": error})),
+                }
+            }
+        },
+    )?;
+
+    // RPC method: list_questions (open questions, oldest first)
+    let pending_questions_for_list = pending_questions.clone();
+    rpc_module.register_async_method(
+        "list_questions",
+        move |_params: Params, _ctx: Arc<()>, _ext: jsonrpsee::server::Extensions| {
+            let pending = pending_questions_for_list.clone();
+            async move {
+                Ok::<serde_json::Value, ErrorObject<'static>>(
+                    serde_json::json!({"questions": pending.list().await}),
+                )
             }
         },
     )?;
