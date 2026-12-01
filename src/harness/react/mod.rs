@@ -142,8 +142,8 @@ impl Default for FallbackConfig {
 pub struct ReactConfig {
     /// Maximum number of iterations.
     pub max_iterations: usize,
-    /// Maximum wall-clock time in seconds.
-    pub max_elapsed_sec: u64,
+    /// Maximum wall-clock time per turn in seconds; `None` (the default) means no limit.
+    pub max_elapsed_sec: Option<u64>,
     /// Generation parameters for the model.
     pub generation_params: GenerationParams,
     /// Retry policy for provider errors (429/503 with exponential backoff).
@@ -156,7 +156,7 @@ impl Default for ReactConfig {
     fn default() -> Self {
         Self {
             max_iterations: 50,
-            max_elapsed_sec: 300, // 5 minutes
+            max_elapsed_sec: None,
             generation_params: GenerationParams::default(),
             retry_policy: RetryPolicy::default(),
             fallback: FallbackConfig::default(),
@@ -1105,10 +1105,10 @@ impl<M: Model + 'static> ReactLoop<M> {
                 max_iter: self.config.max_iterations,
             });
         }
-        if self.start_time.elapsed() >= Duration::from_secs(self.config.max_elapsed_sec) {
-            return Err(ReactError::MaxElapsed {
-                max_elapsed_sec: self.config.max_elapsed_sec,
-            });
+        if let Some(max_elapsed_sec) = self.config.max_elapsed_sec
+            && self.start_time.elapsed() >= Duration::from_secs(max_elapsed_sec)
+        {
+            return Err(ReactError::MaxElapsed { max_elapsed_sec });
         }
 
         self.announce_context_level();
@@ -2828,12 +2828,27 @@ mod tests {
             MockModel::text_response("two"),
         ]);
         let mut loop_ = make_loop(model, ToolRegistry::new());
-        loop_.config.max_elapsed_sec = 1;
+        loop_.config.max_elapsed_sec = Some(1);
 
         run_one(&mut loop_, "first").await.unwrap();
         tokio::time::sleep(Duration::from_millis(1100)).await;
         let decision = run_one(&mut loop_, "second").await.unwrap();
         assert_eq!(decision, LoopDecision::Complete("two".into()));
+    }
+
+    #[tokio::test]
+    async fn no_time_limit_by_default_and_a_set_one_still_stops_the_turn() {
+        assert_eq!(ReactConfig::default().max_elapsed_sec, None);
+
+        let model = MockModel::frontier("m");
+        model.push_responses(vec![MockModel::text_response("done")]);
+        let mut loop_ = make_loop(model, ToolRegistry::new());
+        loop_.config.max_elapsed_sec = Some(0);
+        let err = run_one(&mut loop_, "go").await.unwrap_err();
+        assert!(
+            matches!(err, ReactError::MaxElapsed { max_elapsed_sec: 0 }),
+            "{err:?}"
+        );
     }
 
     /// Writes `content` to `path` (named `write` so the loop tracks the change).

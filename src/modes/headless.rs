@@ -248,11 +248,7 @@ pub(crate) async fn run_headless(
             .as_ref()
             .and_then(|c| c.max_iterations)
             .unwrap_or(50),
-        max_elapsed_sec: config
-            .context
-            .as_ref()
-            .and_then(|c| c.max_elapsed_sec)
-            .unwrap_or(300),
+        max_elapsed_sec: config.context.as_ref().and_then(|c| c.max_elapsed_sec),
         generation_params,
         ..Default::default()
     };

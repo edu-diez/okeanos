@@ -236,11 +236,7 @@ pub(crate) async fn run_interactive_tui(
             .as_ref()
             .and_then(|c| c.max_iterations)
             .unwrap_or(50),
-        max_elapsed_sec: config
-            .context
-            .as_ref()
-            .and_then(|c| c.max_elapsed_sec)
-            .unwrap_or(300),
+        max_elapsed_sec: config.context.as_ref().and_then(|c| c.max_elapsed_sec),
         generation_params,
         ..Default::default()
     };
@@ -610,7 +606,6 @@ async fn pump_ui(
             frame,
             layout,
             &mut tui_app.conversation,
-            &mut tui_app.tool_panel,
             &mut tui_app.todo_panel,
             &mut tui_app.fleet_view,
             &mut tui_app.status_bar,

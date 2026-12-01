@@ -1,4 +1,4 @@
-//! UI Components — conversation, tool panel, approval modal, todo panel, status bar, command palette, log tail, input composer, welcome screen, markdown, fleet view.
+//! UI Components — conversation, approval modal, todo panel, status bar, command palette, log tail, input composer, welcome screen, markdown, fleet view.
 
 pub mod approval_modal;
 pub mod command_palette;
@@ -14,7 +14,7 @@ pub mod model_picker;
 pub mod question_card;
 pub mod status_bar;
 pub mod todo_panel;
-pub mod tool_panel;
+pub(crate) mod tool_summary;
 pub mod welcome_screen;
 
 pub use approval_modal::ApprovalModal;
@@ -30,7 +30,6 @@ pub use model_picker::{ModelPicker, ModelSource};
 pub use question_card::QuestionCard;
 pub use status_bar::StatusBar;
 pub use todo_panel::TodoPanel;
-pub use tool_panel::ToolPanel;
 pub use welcome_screen::WelcomeScreen;
 
 /// Whether the terminal cell (`x`, `y`) lies inside `r`. Used for mouse hit-testing.
@@ -176,8 +175,8 @@ pub(crate) fn wrap_line<'a>(
 #[derive(Debug, Default, Clone)]
 pub(crate) struct ListHits {
     area: ratatui::layout::Rect,
-    /// (item index, first screen row, visible height)
-    rows: Vec<(usize, u16, u16)>,
+    /// (item index, first screen row, visible height, hidden lines above the first row)
+    rows: Vec<(usize, u16, u16, u16)>,
 }
 
 impl ListHits {
@@ -198,8 +197,38 @@ impl ListHits {
                 break;
             }
             let height = (height as u16).max(1);
-            self.rows.push((idx, y, height.min(end - y)));
+            self.rows.push((idx, y, height.min(end - y), 0));
             y = y.saturating_add(height);
+        }
+    }
+
+    /// Like [`record`](Self::record) for a list scrolled by whole rows: `scroll` rows of
+    /// the stacked items are above `area`, so the first visible item may be cut at the top.
+    pub fn record_scrolled(
+        &mut self,
+        area: ratatui::layout::Rect,
+        scroll: usize,
+        heights: impl IntoIterator<Item = usize>,
+    ) {
+        self.area = area;
+        self.rows.clear();
+        let end = scroll + area.height as usize;
+        let mut start = 0;
+        for (idx, height) in heights.into_iter().enumerate() {
+            let height = height.max(1);
+            let (from, to) = (start.max(scroll), (start + height).min(end));
+            if from < to {
+                self.rows.push((
+                    idx,
+                    area.y + (from - scroll) as u16,
+                    (to - from) as u16,
+                    (from - start) as u16,
+                ));
+            }
+            start += height;
+            if start >= end {
+                break;
+            }
         }
     }
 
@@ -226,8 +255,8 @@ impl ListHits {
         }
         self.rows
             .iter()
-            .find(|(_, top, h)| y >= *top && y < top + h)
-            .map(|(idx, top, _)| (*idx, y - top))
+            .find(|(_, top, h, _)| y >= *top && y < top + h)
+            .map(|(idx, top, _, hidden)| (*idx, y - top + hidden))
     }
 }
 
@@ -277,6 +306,19 @@ mod tests {
 
         hits.clear();
         assert!(!hits.contains(5, 10));
+    }
+
+    #[test]
+    fn list_hits_scrolled_by_rows_keeps_the_cut_item_line_numbers() {
+        let mut hits = ListHits::default();
+        // Items of height 1, 4, 2 stacked; 3 rows scrolled off, so the second item
+        // shows only its last line and the third follows.
+        hits.record_scrolled(Rect::new(0, 5, 20, 3), 4, [1, 4, 2]);
+
+        assert_eq!(hits.item_at(0, 5), Some((1, 3)));
+        assert_eq!(hits.item_at(0, 6), Some((2, 0)));
+        assert_eq!(hits.item_at(0, 7), Some((2, 1)));
+        assert_eq!(hits.item_at(0, 8), None);
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 Where okeanos is, how work is organized, and what is next. For the full release history see [CHANGELOG.md](../CHANGELOG.md); for requirements see [design/product-spec.md](design/product-spec.md).
 
-**Current version:** `0.34.0` (pre-1.0: any minor release may contain breaking changes).
+**Current version:** `0.35.0` (pre-1.0: any minor release may contain breaking changes).
 
 ## How we work
 
@@ -61,6 +61,7 @@ Where okeanos is, how work is organized, and what is next. For the full release 
 | 0.32.0 | M43 | Inline notices in the conversation: errors (every failed run or turn now emits an `error` event), context warnings (new `context_warning` event), retries, cancellation, compaction and sub-agent outcomes, rebuilt on `--resume` |
 | 0.33.0 | M42 | Questions to the user: built-in `ask` tool (read-only, mid/frontier tiers), `question`/`answer` events that pause the loop, a TUI question card (options, `Other…`, free text, dismiss), `asked: … → …` rows rebuilt on `--resume`, headless `unavailable`/stdin answers, RPC and WebSocket `answer`/`list_questions`, sub-agent questions bubbling to the parent |
 | 0.34.0 | — | Distribution: `scripts/install.sh` and `scripts/install.ps1` one-line installers that verify checksums, and a static Linux ARM64 release binary |
+| 0.35.0 | — | TUI usability pass 2: row-based scrolling with a scrollbar, tool-call rows that say what they do (call and result on one row, live output, spinner), wrapped prompt box, a "working" indicator, no Tool Calls panel, and no default 300 s turn limit |
 
 ## Next
 

@@ -9,6 +9,7 @@
 
 use super::ListHits;
 use super::diff_view;
+use super::tool_summary;
 use crate::events::{
     Answer, AnswerStatus, CompactionEvent, CompactionStrategy, ContextWarning, ContextWarningLevel,
     Event, FileDiff, Message, MessageRole, ModelCall, SubAgentError, ToolCall, ToolCallStatus,
@@ -22,7 +23,9 @@ use ratatui::{
     layout::Rect as RRect,
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, ListState, Scrollbar, ScrollbarOrientation},
+    widgets::{
+        Block, Borders, Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget, Widget,
+    },
 };
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -200,19 +203,50 @@ enum HeaderKind {
 type HeaderLine = (usize, HeaderKind, usize);
 
 /// A rendered message item and its tool call/result header lines.
-type MessageItem<'a> = (ListItem<'a>, Vec<HeaderLine>);
+type MessageItem<'a> = (Vec<Line<'a>>, Vec<HeaderLine>);
+
+/// Rows moved per wheel notch.
+const WHEEL_ROWS: isize = 3;
+
+/// Lines of a running tool's live output shown under its row.
+const LIVE_TAIL_LINES: usize = 8;
+
+/// Most live output kept per running tool call, in bytes (the newest).
+const LIVE_OUTPUT_BYTES: usize = 16 * 1024;
+
+/// Running tool calls whose live output is kept at once.
+const MAX_LIVE_CALLS: usize = 32;
+
+/// Characters of a tool call's summary shown on its row.
+const SUMMARY_CHARS: usize = 120;
+
+/// Characters of a failed call's first output line shown on its row.
+const FAILURE_CHARS: usize = 100;
 
 /// Conversation pane state.
 #[derive(Debug)]
 pub struct ConversationPane {
     messages: VecDeque<RenderedMessage>,
-    list_state: ListState,
+    /// Message that Enter acts on and that is highlighted.
+    selected: Option<usize>,
+    /// First visible row of the stacked messages, as of the last render.
+    scroll: usize,
+    /// Rows of all messages and rows on screen, as of the last render.
+    total_rows: usize,
+    view_rows: usize,
+    /// Bring the selected message into view at the next render (keyboard navigation).
+    reveal_selected: bool,
     hits: ListHits,
     /// The "Jump to latest" button from the last render (empty when not shown).
     jump_hit: RRect,
+    /// The scrollbar column from the last render (empty when everything fits).
+    scrollbar_hit: RRect,
+    dragging_scrollbar: bool,
     headers: Vec<Vec<HeaderLine>>,
     /// Diffs by tool call id that arrived before the call's row.
     pending_diffs: std::collections::HashMap<String, FileDiff>,
+    /// Output so far of running tool calls, by call id.
+    live_output: std::collections::HashMap<String, String>,
     /// Open questions by id, until their answer turns them into a notice.
     open_questions: std::collections::HashMap<String, String>,
     auto_scroll: bool,
@@ -220,6 +254,8 @@ pub struct ConversationPane {
     typing_frame: usize,
     spinner_frame: usize,
     last_typing_tick: Instant,
+    /// Clock of the running-call spinner.
+    created: Instant,
     theme: Arc<Theme>,
     reduced_motion: bool,
     show_thinking: ShowThinking,
@@ -232,17 +268,25 @@ impl ConversationPane {
         let reduced_motion = theme.reduced_motion.enabled;
         Self {
             messages: VecDeque::with_capacity(MAX_MESSAGES),
-            list_state: ListState::default(),
+            selected: None,
+            scroll: 0,
+            total_rows: 0,
+            view_rows: 0,
+            reveal_selected: false,
             hits: ListHits::default(),
             jump_hit: RRect::default(),
+            scrollbar_hit: RRect::default(),
+            dragging_scrollbar: false,
             headers: Vec::new(),
             pending_diffs: std::collections::HashMap::new(),
+            live_output: std::collections::HashMap::new(),
             open_questions: std::collections::HashMap::new(),
             auto_scroll: true,
             typing_indicator: false,
             typing_frame: 0,
             spinner_frame: 0,
             last_typing_tick: Instant::now(),
+            created: Instant::now(),
             theme,
             reduced_motion,
             show_thinking: ShowThinking::default(),
@@ -325,6 +369,8 @@ impl ConversationPane {
             }
             Event::Interrupted(_) | Event::Error(_) => {
                 self.settle_pending_thinking();
+                self.settle_running_calls();
+                self.live_output.clear();
                 self.add_notice(event);
             }
             Event::Compaction(_)
@@ -334,7 +380,11 @@ impl ConversationPane {
             | Event::SubAgentComplete(_)
             | Event::SubAgentError(_) => self.add_notice(event),
             Event::ToolCall(call) => self.add_or_update_tool_call(call.clone()),
-            Event::ToolResult(result) => self.add_tool_result(result.clone()),
+            Event::ToolOutput(out) => self.append_live_output(&out.id, &out.chunk),
+            Event::ToolResult(result) => {
+                self.live_output.remove(&result.id);
+                self.add_tool_result(result.clone());
+            }
             Event::Diff(event) => self.attach_diff(&event.id, event.diff.clone()),
             Event::Log(log) if log.level == crate::events::LogLevel::Info => {
                 // Could add system messages to conversation
@@ -384,7 +434,7 @@ impl ConversationPane {
                 _ => {}
             }
         }
-        self.messages.push_back(RenderedMessage {
+        self.push_item(RenderedMessage {
             message: Message {
                 role: MessageRole::System,
                 content: text.clone(),
@@ -403,8 +453,15 @@ impl ConversationPane {
             thinking_pending: false,
             notice: Some(Notice { kind, text }),
         });
+    }
+
+    /// Append an item, dropping the oldest past [`MAX_MESSAGES`], and follow it while
+    /// autoscroll is on.
+    fn push_item(&mut self, item: RenderedMessage) {
+        self.messages.push_back(item);
         if self.messages.len() > MAX_MESSAGES {
             self.messages.pop_front();
+            self.selected = self.selected.and_then(|i| i.checked_sub(1));
         }
         if self.auto_scroll {
             self.scroll_to_bottom();
@@ -434,14 +491,7 @@ impl ConversationPane {
             rendered.thinking_open = pending.thinking_open;
         }
 
-        self.messages.push_back(rendered);
-        if self.messages.len() > MAX_MESSAGES {
-            self.messages.pop_front();
-        }
-
-        if self.auto_scroll {
-            self.scroll_to_bottom();
-        }
+        self.push_item(rendered);
     }
 
     /// Stream a thinking delta into the block above the answer that is being generated.
@@ -560,6 +610,26 @@ impl ConversationPane {
         }
     }
 
+    /// A turn that ends in cancellation or an error leaves no call running: the ones still
+    /// waiting for a result stop spinning and show as failed.
+    fn settle_running_calls(&mut self) {
+        for msg in &mut self.messages {
+            let RenderedMessage {
+                tool_calls,
+                tool_results,
+                ..
+            } = msg;
+            for tc in tool_calls
+                .iter_mut()
+                .filter(|tc| tc.status == ToolCallStatus::Pending)
+            {
+                if !tool_results.iter().any(|r| r.result.id == tc.call.id) {
+                    tc.status = ToolCallStatus::Error;
+                }
+            }
+        }
+    }
+
     /// Add a tool result.
     fn add_tool_result(&mut self, result: ToolResult) {
         if let Some(idx) = self.last_message_index()
@@ -579,6 +649,22 @@ impl ConversationPane {
         self.typing_indicator = typing;
         if typing {
             self.last_typing_tick = Instant::now();
+        }
+    }
+
+    /// Keep the newest output of a running tool call to show under its row.
+    fn append_live_output(&mut self, id: &str, chunk: &str) {
+        if !self.live_output.contains_key(id) && self.live_output.len() >= MAX_LIVE_CALLS {
+            self.live_output.clear();
+        }
+        let live = self.live_output.entry(id.to_string()).or_default();
+        live.push_str(chunk);
+        if live.len() > LIVE_OUTPUT_BYTES {
+            let mut cut = live.len() - LIVE_OUTPUT_BYTES;
+            while !live.is_char_boundary(cut) {
+                cut += 1;
+            }
+            live.drain(..cut);
         }
     }
 
@@ -612,56 +698,65 @@ impl ConversationPane {
         }
     }
 
-    /// Scroll up by one message.
+    /// Scroll up by one message: select the previous one and bring it into view.
     pub fn scroll_up(&mut self) {
         self.auto_scroll = false;
         let i = self
-            .list_state
-            .selected()
+            .selected
             .unwrap_or(self.messages.len().saturating_sub(1));
         if i > 0 {
-            self.list_state.select(Some(i - 1));
+            self.selected = Some(i - 1);
         }
+        self.reveal_selected = true;
     }
 
-    /// Scroll down by one message.
+    /// Scroll down by one message: select the next one and bring it into view.
     pub fn scroll_down(&mut self) {
-        let i = self.list_state.selected().unwrap_or(0);
+        let i = self.selected.unwrap_or(0);
         if i + 1 < self.messages.len() {
-            self.list_state.select(Some(i + 1));
+            self.selected = Some(i + 1);
+            self.reveal_selected = true;
         } else {
             self.scroll_to_bottom();
         }
     }
 
-    /// Scroll to bottom (latest message).
+    /// Scroll to bottom (latest message) and follow the stream again.
     pub fn scroll_to_bottom(&mut self) {
         self.auto_scroll = true;
+        self.reveal_selected = false;
         if !self.messages.is_empty() {
-            self.list_state.select(Some(self.messages.len() - 1));
+            self.selected = Some(self.messages.len() - 1);
         }
     }
 
-    /// Scroll page up.
+    /// Rows the view can scroll down, as of the last render.
+    fn max_scroll(&self) -> usize {
+        self.total_rows.saturating_sub(self.view_rows)
+    }
+
+    /// Scroll the view by `delta` rows (negative is up). Reaching the end follows the
+    /// stream again; scrolling up from it stops following.
+    pub fn scroll_lines(&mut self, delta: isize) {
+        let max = self.max_scroll();
+        let from = if self.auto_scroll {
+            max
+        } else {
+            self.scroll.min(max)
+        };
+        self.scroll = from.saturating_add_signed(delta).min(max);
+        self.auto_scroll = self.scroll >= max;
+        self.reveal_selected = false;
+    }
+
+    /// Scroll page up (a page is `page_size` rows, keeping one row of overlap).
     pub fn scroll_page_up(&mut self, page_size: usize) {
-        self.auto_scroll = false;
-        let i = self
-            .list_state
-            .selected()
-            .unwrap_or(self.messages.len().saturating_sub(1));
-        let new_i = i.saturating_sub(page_size);
-        self.list_state.select(Some(new_i));
+        self.scroll_lines(-(page_size.saturating_sub(1).max(1) as isize));
     }
 
     /// Scroll page down.
     pub fn scroll_page_down(&mut self, page_size: usize) {
-        let i = self.list_state.selected().unwrap_or(0);
-        let last = self.messages.len().saturating_sub(1);
-        let new_i = (i + page_size).min(last);
-        self.list_state.select(Some(new_i));
-        if new_i == last {
-            self.scroll_to_bottom();
-        }
+        self.scroll_lines(page_size.saturating_sub(1).max(1) as isize);
     }
 
     /// Toggle expansion of a tool call/result at the given message index.
@@ -693,11 +788,7 @@ impl ConversationPane {
     /// collapse them all again.
     pub fn toggle_selected(&mut self) {
         let mode = self.show_thinking;
-        let Some(msg) = self
-            .list_state
-            .selected()
-            .and_then(|i| self.messages.get_mut(i))
-        else {
+        let Some(msg) = self.selected.and_then(|i| self.messages.get_mut(i)) else {
             return;
         };
         let has_thinking = mode != ShowThinking::Hidden && thinking_text(msg).is_some();
@@ -730,19 +821,55 @@ impl ConversationPane {
     pub fn clear_hits(&mut self) {
         self.hits.clear();
         self.jump_hit = RRect::default();
+        self.scrollbar_hit = RRect::default();
     }
 
-    /// Handle a mouse event. Wheel scrolls by message; a left click selects a message and,
-    /// when it lands on a tool call/result header, expands or collapses it.
+    /// Scroll so the view sits where `row` is on the scrollbar track.
+    fn scroll_to_track(&mut self, row: u16) {
+        let track = self.scrollbar_hit;
+        if track.height == 0 {
+            return;
+        }
+        let max = self.max_scroll();
+        let within = row.saturating_sub(track.y).min(track.height - 1) as usize;
+        self.scroll = (within * max)
+            .checked_div(track.height as usize - 1)
+            .unwrap_or(0);
+        self.auto_scroll = self.scroll >= max;
+        self.reveal_selected = false;
+    }
+
+    /// Handle a mouse event. The wheel scrolls three rows a notch; the scrollbar can be
+    /// clicked or dragged; a left click selects a message and, when it lands on a tool
+    /// call/result header, expands or collapses it.
     /// Returns true if the pointer was over this pane.
     pub fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) -> bool {
         use crossterm::event::{MouseButton, MouseEventKind};
+        match mouse.kind {
+            MouseEventKind::Drag(MouseButton::Left) if self.dragging_scrollbar => {
+                self.scroll_to_track(mouse.row);
+                return true;
+            }
+            MouseEventKind::Up(MouseButton::Left) if self.dragging_scrollbar => {
+                self.dragging_scrollbar = false;
+                return true;
+            }
+            // A lost button release must not leave the pane holding the mouse.
+            _ => self.dragging_scrollbar = false,
+        }
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
+            && super::rect_contains(self.scrollbar_hit, mouse.column, mouse.row)
+        {
+            self.dragging_scrollbar = true;
+            self.scroll_to_track(mouse.row);
+            return true;
+        }
         if !self.hits.contains(mouse.column, mouse.row) {
             return false;
         }
         match mouse.kind {
-            MouseEventKind::ScrollUp => self.scroll_up(),
-            MouseEventKind::ScrollDown => self.scroll_down(),
+            MouseEventKind::ScrollUp => self.scroll_lines(-WHEEL_ROWS),
+            MouseEventKind::ScrollDown => self.scroll_lines(WHEEL_ROWS),
             MouseEventKind::Down(MouseButton::Left)
                 if super::rect_contains(self.jump_hit, mouse.column, mouse.row) =>
             {
@@ -751,7 +878,8 @@ impl ConversationPane {
             MouseEventKind::Down(MouseButton::Left) => {
                 if let Some((idx, line)) = self.hits.item_at(mouse.column, mouse.row) {
                     self.auto_scroll = false;
-                    self.list_state.select(Some(idx));
+                    self.selected = Some(idx);
+                    self.reveal_selected = false;
                     let header = self.headers.get(idx).and_then(|hs| {
                         hs.iter()
                             .find(|(l, _, _)| *l == line as usize)
@@ -776,14 +904,23 @@ impl ConversationPane {
     pub fn render(&mut self, area: RRect, buf: &mut Buffer) {
         // Borders (2) + horizontal padding (2) + the selection marker's column (2).
         let wrap_width = (area.width as usize).saturating_sub(6).max(1);
-        let (items, headers): (Vec<ListItem>, Vec<Vec<HeaderLine>>) = self
+        let (items, headers): (Vec<Vec<Line>>, Vec<Vec<HeaderLine>>) = self
             .messages
             .iter()
             .enumerate()
             .map(|(idx, msg)| self.render_message(idx, msg, wrap_width))
             .unzip();
-        let heights: Vec<usize> = items.iter().map(ListItem::height).collect();
+        let heights: Vec<usize> = items.iter().map(|lines| lines.len().max(1)).collect();
+        let starts: Vec<usize> = heights
+            .iter()
+            .scan(0, |sum, h| {
+                let start = *sum;
+                *sum += h;
+                Some(start)
+            })
+            .collect();
 
+        // The block is drawn at `area` itself, so every pane's frame is flush with its region.
         let block = Block::default()
             .title(" Conversation ")
             .title_style(self.theme.title_style())
@@ -791,60 +928,116 @@ impl ConversationPane {
             .padding(ratatui::widgets::Padding::horizontal(1))
             .border_style(self.theme.style(SemanticRole::CanvasBorder))
             .style(self.theme.style(SemanticRole::CanvasBg));
-
-        let list = List::new(items)
-            .block(block.clone())
-            .highlight_style(
-                Style::default()
-                    .bg(self.theme.color(SemanticRole::CanvasBorder))
-                    .add_modifier(Modifier::BOLD),
-            )
-            .highlight_symbol("► ")
-            .highlight_spacing(ratatui::widgets::HighlightSpacing::Always);
-
-        // The block is drawn at `area` itself, so every pane's frame is flush with its region.
-        let list_area = area;
         let content = block.inner(area);
+        block.render(area, buf);
 
-        // We need to render the list and track scroll position
-        // For now, render the list widget directly
-        let mut state = self.list_state.clone();
-        ratatui::widgets::StatefulWidget::render(list, list_area, buf, &mut state);
-        self.hits
-            .record(content, state.offset(), heights.iter().copied());
-        self.headers = headers;
-        self.list_state = state;
-        self.render_jump_to_latest(content, &heights, buf);
-
-        // Render scrollbar if needed
-        if self.messages.len() as u16 > content.height {
-            let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                .begin_symbol(Some("▲"))
-                .end_symbol(Some("▼"))
-                .track_symbol(Some("│"))
-                .thumb_symbol("█");
-            let mut scrollbar_state = ratatui::widgets::ScrollbarState::new(self.messages.len())
-                .position(self.list_state.selected().unwrap_or(0));
-            ratatui::widgets::StatefulWidget::render(scrollbar, area, buf, &mut scrollbar_state);
+        // Where the view sits, in rows of all messages stacked: following the stream, or
+        // where the user left it, moved only to bring the selection into view.
+        let view = content.height as usize;
+        let total: usize = heights.iter().sum();
+        let max = total.saturating_sub(view);
+        let mut selected = self.selected.map(|s| s.min(items.len().saturating_sub(1)));
+        let mut scroll = if self.auto_scroll {
+            max
+        } else {
+            self.scroll.min(max)
+        };
+        if let Some(sel) = selected.filter(|_| !items.is_empty()) {
+            let (top, bottom) = (starts[sel], starts[sel] + heights[sel]);
+            if self.reveal_selected {
+                if top < scroll {
+                    scroll = top;
+                } else if bottom > scroll + view {
+                    scroll = bottom.saturating_sub(view).min(top);
+                }
+            } else if !self.auto_scroll {
+                // Scrolling moved the view off the selection: select what is in view.
+                if bottom <= scroll {
+                    selected = (0..items.len()).find(|&i| starts[i] + heights[i] > scroll);
+                } else if top >= scroll + view {
+                    selected = (0..items.len()).rev().find(|&i| starts[i] < scroll + view);
+                }
+            }
         }
-    }
 
-    /// While scrolled away from the newest message, float a clickable "Jump to latest"
-    /// button over the bottom-right corner of content.
-    fn render_jump_to_latest(&mut self, content: RRect, heights: &[usize], buf: &mut Buffer) {
-        self.jump_hit = RRect::default();
-        let offset = self.list_state.offset();
-        let mut used = 0;
-        let mut last_visible = offset;
-        for (i, h) in heights.iter().enumerate().skip(offset) {
-            if used + h > content.height as usize {
+        // Draw the visible rows.
+        let canvas = self.theme.style(SemanticRole::CanvasBg);
+        let highlight = Style::default()
+            .bg(self.theme.color(SemanticRole::CanvasBorder))
+            .add_modifier(Modifier::BOLD);
+        let text_x = content.x + 2;
+        let text_width = content.width.saturating_sub(2);
+        for (i, lines) in items.iter().enumerate() {
+            let (top, height) = (starts[i], heights[i]);
+            if top + height <= scroll {
+                continue;
+            }
+            if top >= scroll + view {
                 break;
             }
-            used += h;
-            last_visible = i;
+            for line_no in 0..height {
+                let row = top + line_no;
+                if row < scroll || row >= scroll + view {
+                    continue;
+                }
+                let y = content.y + (row - scroll) as u16;
+                let row_area = RRect::new(content.x, y, content.width, 1);
+                buf.set_style(row_area, canvas);
+                if selected == Some(i) && line_no == 0 {
+                    buf.set_string(content.x, y, "► ", canvas);
+                }
+                if let Some(line) = lines.get(line_no) {
+                    line.clone()
+                        .render(RRect::new(text_x, y, text_width, 1), buf);
+                }
+                if selected == Some(i) {
+                    buf.set_style(row_area, highlight);
+                }
+            }
         }
-        let latest_visible = last_visible + 1 >= heights.len();
-        if self.auto_scroll || latest_visible || content.height < 2 {
+        drop(items);
+        self.hits
+            .record_scrolled(content, scroll, heights.iter().copied());
+
+        self.headers = headers;
+        self.selected = selected;
+        self.scroll = scroll;
+        self.auto_scroll |= scroll >= max;
+        self.total_rows = total;
+        self.view_rows = view;
+        self.reveal_selected = false;
+        self.render_scrollbar(area, buf);
+        self.render_jump_to_latest(content, buf);
+    }
+
+    /// A scrollbar on the right border while the content is taller than the pane.
+    fn render_scrollbar(&mut self, area: RRect, buf: &mut Buffer) {
+        self.scrollbar_hit = RRect::default();
+        let max = self.max_scroll();
+        if max == 0 || area.height <= 2 {
+            return;
+        }
+        let track = RRect::new(area.x, area.y + 1, area.width, area.height - 2);
+        let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None)
+            .track_symbol(Some("│"))
+            .thumb_symbol("█")
+            .track_style(self.theme.style(SemanticRole::CanvasBorder))
+            .thumb_style(self.theme.style(SemanticRole::CanvasMuted));
+        // With `max + 1` positions and a viewport of `view_rows`, the thumb reaches both ends.
+        let mut state = ScrollbarState::new(max + 1)
+            .position(self.scroll)
+            .viewport_content_length(self.view_rows);
+        bar.render(track, buf, &mut state);
+        self.scrollbar_hit = RRect::new(area.right() - 1, track.y, 1, track.height);
+    }
+
+    /// While scrolled away from the newest output, float a clickable "Jump to latest"
+    /// button over the bottom-right corner of content.
+    fn render_jump_to_latest(&mut self, content: RRect, buf: &mut Buffer) {
+        self.jump_hit = RRect::default();
+        if self.auto_scroll || self.scroll >= self.max_scroll() || content.height < 2 {
             return;
         }
         let label = " ↓ Jump to latest · Ctrl+End ";
@@ -860,15 +1053,11 @@ impl ConversationPane {
         self.jump_hit = RRect::new(x, y, w, 1);
     }
 
-    /// Render a single message as a ListItem, plus the item-relative lines of its
-    /// tool call/result headers as `(line, is_call, index)` for mouse hit-testing.
+    /// Render a single message as its rows, plus the message-relative lines of its
+    /// tool call/result headers as `(line, kind, index)` for mouse hit-testing.
     fn render_message(&self, idx: usize, msg: &RenderedMessage, width: usize) -> MessageItem<'_> {
         if let Some(notice) = &msg.notice {
-            return (
-                ListItem::new(self.notice_rows(notice, width))
-                    .style(self.theme.style(SemanticRole::CanvasBg)),
-                Vec::new(),
-            );
+            return (self.notice_rows(notice, width), Vec::new());
         }
         let mut lines = Vec::new();
         let mut headers = Vec::new();
@@ -931,15 +1120,12 @@ impl ConversationPane {
             }
         }
 
-        // Tool calls
+        // Tool calls, each with its result on the same row
         let mut lines = wrap_block(lines, width, true);
         for (tc_idx, tc) in msg.tool_calls.iter().enumerate() {
+            let result = msg.tool_results.iter().find(|r| r.result.id == tc.call.id);
             headers.push((lines.len(), HeaderKind::Call, tc_idx));
-            lines.extend(wrap_block(
-                self.render_tool_call(idx, tc_idx, tc),
-                width,
-                false,
-            ));
+            lines.extend(wrap_block(self.render_tool_call(tc, result), width, false));
             if let (true, Some(diff)) = (tc.expanded, &tc.diff) {
                 let limit = (!tc.show_all).then_some(DIFF_ROWS);
                 let rows = diff_view::render_rows(&self.theme, diff, width, DIFF_INDENT, limit);
@@ -953,10 +1139,16 @@ impl ConversationPane {
                     ));
                 }
             }
+            if result.is_none() && tc.status == ToolCallStatus::Pending {
+                lines.extend(wrap_block(self.live_rows(&tc.call.id), width, false));
+            }
         }
 
-        // Tool results
+        // Results whose call has no row in this message
         for (tr_idx, tr) in msg.tool_results.iter().enumerate() {
+            if msg.tool_calls.iter().any(|tc| tc.call.id == tr.result.id) {
+                continue;
+            }
             headers.push((lines.len(), HeaderKind::Result, tr_idx));
             lines.extend(wrap_block(
                 self.render_tool_result(idx, tr_idx, tr),
@@ -974,10 +1166,7 @@ impl ConversationPane {
             )]));
         }
 
-        (
-            ListItem::new(lines).style(self.theme.style(SemanticRole::CanvasBg)),
-            headers,
-        )
+        (lines, headers)
     }
 
     /// Rows of an assistant message's text, without the role chip.
@@ -1132,29 +1321,32 @@ impl ConversationPane {
         rows
     }
 
-    /// Render a tool call.
+    /// Render a tool call as one row: what it acts on, then how it ended. A finished call
+    /// shows its result's outcome and time; a failed one the first line of its error. Expanded,
+    /// it lists the arguments (or the diff, drawn by the caller) and the output.
     fn render_tool_call(
         &self,
-        _msg_idx: usize,
-        _tc_idx: usize,
         tc: &RenderedToolCall,
+        result: Option<&RenderedToolResult>,
     ) -> Vec<Line<'_>> {
         let mut lines = Vec::new();
         let indent = "  │ ";
         let expanded = tc.expanded;
+        let muted = self.theme.style(SemanticRole::CanvasMuted);
 
-        // Status badge
-        let (status_glyph, status_role) = match tc.status {
-            ToolCallStatus::Pending => ("⟳", SemanticRole::Pending),
-            ToolCallStatus::Ok => ("✓", SemanticRole::Ok),
-            ToolCallStatus::Error => ("✗", SemanticRole::Error),
+        // Status badge: the result decides once there is one; a running call spins.
+        let (status_glyph, status_role) = match (result, &tc.status) {
+            (Some(r), _) if r.result.ok => ("✓", SemanticRole::Ok),
+            (Some(_), _) | (None, ToolCallStatus::Error) => ("✗", SemanticRole::Error),
+            (None, ToolCallStatus::Ok) => ("✓", SemanticRole::Ok),
+            (None, ToolCallStatus::Pending) => (self.spinner_glyph(), SemanticRole::Pending),
         };
 
         let expand_glyph = if expanded { "▼" } else { "▶" };
 
         let mut header = vec![
             Span::raw(indent),
-            Span::styled(expand_glyph, self.theme.style(SemanticRole::CanvasMuted)),
+            Span::styled(expand_glyph, muted),
             Span::raw(" "),
             Span::styled(status_glyph, self.theme.style(status_role)),
             Span::raw(" "),
@@ -1163,40 +1355,96 @@ impl ConversationPane {
         if let Some(diff) = &tc.diff {
             header.push(Span::raw(" "));
             header.extend(diff_view::summary_spans(&self.theme, diff));
+        } else {
+            let summary = tool_summary::summarize(&tc.call.name, &tc.call.args);
+            if !summary.is_empty() {
+                header.push(Span::raw(" "));
+                header.push(Span::styled(
+                    one_line(&summary, Some(SUMMARY_CHARS)),
+                    self.theme.style(SemanticRole::System),
+                ));
+            }
         }
-        header.push(Span::raw(" "));
-        header.push(Span::styled(
-            format!("({})", tc.call.id),
-            self.theme.style(SemanticRole::CanvasMuted),
-        ));
+        if let Some(r) = result.map(|r| &r.result) {
+            if !r.ok {
+                let reason = one_line(r.output.lines().next().unwrap_or(""), Some(FAILURE_CHARS));
+                if !reason.is_empty() {
+                    header.push(Span::styled(
+                        format!(" — {reason}"),
+                        self.theme.style(SemanticRole::Error),
+                    ));
+                }
+            }
+            let truncated = if r.truncated { " · truncated" } else { "" };
+            header.push(Span::styled(
+                format!(" · {}{truncated}", duration_text(r.duration_ms)),
+                muted,
+            ));
+        }
         lines.push(Line::from(header));
 
+        if !expanded {
+            return lines;
+        }
+        let detail = |text: &str, style: Style| {
+            Line::from(vec![
+                Span::raw(indent),
+                Span::raw("  "),
+                Span::styled(diff_view::clean(text), style),
+            ])
+        };
+        let more = || detail("... (truncated)", muted);
+
         // A diff (rendered by the caller) replaces the raw arguments.
-        if expanded && tc.diff.is_none() {
+        if tc.diff.is_none() {
             let args_str = serde_json::to_string_pretty(&tc.call.args).unwrap_or_default();
-            for line in args_str.lines().take(20) {
-                lines.push(Line::from(vec![
-                    Span::raw(indent),
-                    Span::raw("  "),
-                    Span::styled(
-                        line.to_string(),
-                        self.theme.style(SemanticRole::CanvasMuted),
-                    ),
-                ]));
-            }
+            lines.extend(args_str.lines().take(20).map(|l| detail(l, muted)));
             if args_str.lines().count() > 20 {
-                lines.push(Line::from(vec![
-                    Span::raw(indent),
-                    Span::raw("  "),
-                    Span::styled(
-                        "... (truncated)",
-                        self.theme.style(SemanticRole::CanvasMuted),
-                    ),
-                ]));
+                lines.push(more());
+            }
+        }
+        if let Some(r) = result.map(|r| &r.result)
+            && (tc.diff.is_none() || !r.ok)
+            && !r.output.is_empty()
+        {
+            lines.push(detail("output:", muted));
+            let output_style = self.theme.style(SemanticRole::System);
+            lines.extend(r.output.lines().take(30).map(|l| detail(l, output_style)));
+            if r.output.lines().count() > 30 {
+                lines.push(more());
             }
         }
 
         lines
+    }
+
+    /// The newest lines a running tool has printed, muted under its row.
+    fn live_rows(&self, id: &str) -> Vec<Line<'static>> {
+        let Some(live) = self.live_output.get(id) else {
+            return Vec::new();
+        };
+        let all: Vec<&str> = live.lines().collect();
+        all[all.len().saturating_sub(LIVE_TAIL_LINES)..]
+            .iter()
+            .map(|line| {
+                Line::from(vec![
+                    Span::raw("  │   "),
+                    Span::styled(
+                        diff_view::clean(line),
+                        self.theme.style(SemanticRole::CanvasMuted),
+                    ),
+                ])
+            })
+            .collect()
+    }
+
+    /// The glyph of a running call: a braille spinner, or `⟳` with reduced motion.
+    fn spinner_glyph(&self) -> &'static str {
+        if self.reduced_motion {
+            return "⟳";
+        }
+        let frame = self.created.elapsed().as_millis() / 100;
+        TYPING_FRAMES[frame as usize % TYPING_FRAMES.len()]
     }
 
     /// Render a tool result.
@@ -1288,15 +1536,22 @@ impl ConversationPane {
 
     /// Get selected message index.
     pub fn selected(&self) -> Option<usize> {
-        self.list_state.selected()
+        self.selected
     }
 
     /// Scroll to the first message (top).
     pub fn scroll_to_top(&mut self) {
         self.auto_scroll = false;
+        self.reveal_selected = false;
+        self.scroll = 0;
         if !self.messages.is_empty() {
-            self.list_state.select(Some(0));
+            self.selected = Some(0);
         }
+    }
+
+    /// Whether a scrollbar drag is in progress, so the pane gets the mouse even outside it.
+    pub fn captures_mouse(&self) -> bool {
+        self.dragging_scrollbar
     }
 }
 
@@ -1397,6 +1652,15 @@ fn subagent_error_text(e: &SubAgentError) -> String {
         e.code,
         one_line(&e.message, None)
     )
+}
+
+/// `24ms`, `1.2s`, `2m 05s`.
+fn duration_text(ms: u64) -> String {
+    match ms {
+        0..1_000 => format!("{ms}ms"),
+        1_000..60_000 => format!("{:.1}s", ms as f64 / 1_000.0),
+        _ => format!("{}m {:02}s", ms / 60_000, ms / 1_000 % 60),
+    }
 }
 
 /// `820`, `8.2k`, `82k`.
@@ -1721,12 +1985,10 @@ mod tests {
         assert!(pane.messages[0].tool_calls[0].expanded);
     }
 
-    #[test]
-    fn test_mouse_wheel_down_to_end_resumes_autoscroll() {
-        use crate::ui::components::test_util::mouse;
-        use crossterm::event::MouseEventKind;
+    /// A pane of `n` one-row user messages.
+    fn pane_of_messages(n: usize) -> ConversationPane {
         let mut pane = ConversationPane::new(test_theme());
-        for i in 0..5 {
+        for i in 0..n {
             pane.handle_event(&crate::events::Event::Message(Message {
                 role: MessageRole::User,
                 content: format!("Msg {}", i),
@@ -1737,16 +1999,296 @@ mod tests {
                 extras: Default::default(),
             }));
         }
-        let area = RRect::new(0, 0, 80, 20);
+        pane
+    }
+
+    #[test]
+    fn test_mouse_wheel_scrolls_rows_and_returns_to_autoscroll_at_the_end() {
+        use crate::ui::components::test_util::mouse;
+        use crossterm::event::MouseEventKind;
+        let mut pane = pane_of_messages(40);
+        let area = RRect::new(0, 0, 80, 12); // 10 rows of content
         pane.render(area, &mut Buffer::empty(area));
+        assert_eq!(pane.scroll, 30);
 
         pane.handle_mouse(mouse(MouseEventKind::ScrollUp, 10, 5));
         assert!(!pane.auto_scroll);
+        assert_eq!(pane.scroll, 27, "three rows a notch");
+        pane.render(area, &mut Buffer::empty(area));
+        assert_eq!(pane.scroll, 27, "the view stays where the user left it");
+
+        pane.handle_mouse(mouse(MouseEventKind::ScrollUp, 10, 5));
+        assert_eq!(pane.scroll, 24);
         pane.handle_mouse(mouse(MouseEventKind::ScrollDown, 10, 5));
         assert!(!pane.auto_scroll);
-        // Scrolling past the newest message resumes autoscroll.
+        // Scrolling down to the end follows the stream again.
         pane.handle_mouse(mouse(MouseEventKind::ScrollDown, 10, 5));
         assert!(pane.auto_scroll);
+    }
+
+    #[test]
+    fn wheel_scrolls_by_rows_inside_a_message_taller_than_the_view() {
+        use crate::ui::components::test_util::mouse;
+        use crossterm::event::MouseEventKind;
+        let mut pane = ConversationPane::new(test_theme());
+        pane.handle_event(&Event::Message(Message {
+            role: MessageRole::Assistant,
+            content: "Working".to_string(),
+            tool_calls: None,
+            tool_call_id: None,
+            ts: 1,
+            thinking: None,
+            extras: Default::default(),
+        }));
+        for i in 0..30 {
+            pane.handle_event(&Event::ToolCall(ToolCall {
+                id: format!("c{i}"),
+                name: "read".to_string(),
+                args: serde_json::json!({"path": format!("f{i}.rs")}),
+                status: ToolCallStatus::Ok,
+            }));
+        }
+        let area = RRect::new(0, 0, 80, 12);
+        let top_row = |pane: &mut ConversationPane| {
+            let mut buf = Buffer::empty(area);
+            pane.render(area, &mut buf);
+            (0..area.width)
+                .map(|x| buf[(x, 1)].symbol().to_string())
+                .collect::<String>()
+        };
+        assert_eq!(pane.messages.len(), 1);
+        pane.scroll_to_top();
+        assert!(top_row(&mut pane).contains("Working"));
+
+        pane.handle_mouse(mouse(MouseEventKind::ScrollDown, 10, 5));
+        assert_eq!(pane.scroll, 3);
+        let row = top_row(&mut pane);
+        assert!(row.contains("f2.rs"), "rows 0-2 scrolled off: {row}");
+        assert_eq!(pane.selected(), Some(0));
+    }
+
+    #[test]
+    fn a_scrollbar_shows_when_content_overflows_and_drags_the_view() {
+        use crate::ui::components::test_util::{click, mouse};
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let mut pane = pane_of_messages(40);
+        let area = RRect::new(0, 0, 40, 12);
+        let mut buf = Buffer::empty(area);
+        pane.render(area, &mut buf);
+        let column: String = (1..11).map(|y| buf[(39, y)].symbol().to_string()).collect();
+        assert!(
+            column.contains('█'),
+            "thumb on the right border: {column:?}"
+        );
+        assert_eq!(
+            column.chars().last(),
+            Some('█'),
+            "at the end: thumb at the bottom"
+        );
+
+        // Grab the track at the top: the view jumps to the start, and dragging down follows.
+        assert!(pane.handle_mouse(click(39, 1)));
+        assert!(pane.captures_mouse());
+        assert_eq!(pane.scroll, 0);
+        pane.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 39, 10));
+        assert_eq!(pane.scroll, 30);
+        assert!(pane.auto_scroll);
+        pane.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 39, 10));
+        assert!(!pane.captures_mouse());
+
+        // Everything fits: no scrollbar.
+        let mut short = pane_of_messages(3);
+        let mut buf = Buffer::empty(area);
+        short.render(area, &mut buf);
+        assert_eq!(short.scrollbar_hit, RRect::default());
+    }
+
+    #[test]
+    fn page_keys_scroll_by_rows_not_messages() {
+        let mut pane = pane_of_messages(40);
+        let area = RRect::new(0, 0, 80, 12);
+        pane.render(area, &mut Buffer::empty(area));
+        pane.scroll_page_up(10);
+        assert_eq!(pane.scroll, 21, "a page minus one row of overlap");
+        pane.scroll_page_down(10);
+        assert_eq!(pane.scroll, 30);
+        assert!(pane.auto_scroll);
+    }
+
+    #[test]
+    fn scrolling_off_the_selected_message_selects_one_in_view() {
+        let mut pane = pane_of_messages(40);
+        let area = RRect::new(0, 0, 80, 12);
+        pane.render(area, &mut Buffer::empty(area));
+        pane.scroll_lines(-20);
+        pane.render(area, &mut Buffer::empty(area));
+        let selected = pane.selected().unwrap();
+        assert!((10..20).contains(&selected), "selected {selected}");
+    }
+
+    fn running_call(pane: &mut ConversationPane, id: &str, name: &str, args: serde_json::Value) {
+        pane.handle_event(&Event::ToolCall(ToolCall {
+            id: id.to_string(),
+            name: name.to_string(),
+            args,
+            status: ToolCallStatus::Pending,
+        }));
+    }
+
+    fn finished(id: &str, name: &str, ok: bool, output: &str, ms: u64) -> Event {
+        Event::ToolResult(ToolResult {
+            id: id.to_string(),
+            name: name.to_string(),
+            args: serde_json::Value::Null,
+            output: output.to_string(),
+            ok,
+            duration_ms: ms,
+            truncated: false,
+            exit_code: None,
+            timed_out: false,
+            cancelled: false,
+            images: Vec::new(),
+        })
+    }
+
+    fn assistant_pane() -> ConversationPane {
+        let mut pane = ConversationPane::new(test_theme());
+        pane.set_reduced_motion(true);
+        pane.handle_event(&Event::Message(Message {
+            role: MessageRole::Assistant,
+            content: "On it".to_string(),
+            tool_calls: None,
+            tool_call_id: None,
+            ts: 1,
+            thinking: None,
+            extras: Default::default(),
+        }));
+        pane
+    }
+
+    fn screen_text(pane: &mut ConversationPane, h: u16) -> String {
+        let area = RRect::new(0, 0, 100, h);
+        let mut buf = Buffer::empty(area);
+        pane.render(area, &mut buf);
+        (0..h)
+            .map(|y| {
+                (0..area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn a_call_row_says_what_it_acts_on_and_how_it_ended_on_one_row() {
+        let mut pane = assistant_pane();
+        running_call(
+            &mut pane,
+            "toolu_01Abc",
+            "grep",
+            serde_json::json!({"pattern": "TODO", "path": "src"}),
+        );
+        let running = screen_text(&mut pane, 10);
+        assert!(running.contains("▶ ⟳ grep \"TODO\" in src"), "{running}");
+
+        pane.handle_event(&finished(
+            "toolu_01Abc",
+            "grep",
+            true,
+            "src/a.rs:1: TODO",
+            37,
+        ));
+        running_call(
+            &mut pane,
+            "toolu_02Def",
+            "run",
+            serde_json::json!({"command": "cargo", "args": ["test"]}),
+        );
+        pane.handle_event(&finished(
+            "toolu_02Def",
+            "run",
+            false,
+            "error: no such command\nmore",
+            2_500,
+        ));
+        let text = screen_text(&mut pane, 10);
+        assert!(text.contains("▶ ✓ grep \"TODO\" in src · 37ms"), "{text}");
+        assert!(
+            text.contains("▶ ✗ run cargo test — error: no such command · 2.5s"),
+            "{text}"
+        );
+        assert!(!text.contains("toolu_"), "call ids are not shown:\n{text}");
+        assert_eq!(
+            text.matches("grep").count(),
+            1,
+            "the result joins the call's row instead of adding one:\n{text}"
+        );
+    }
+
+    #[test]
+    fn expanding_a_call_shows_its_arguments_and_output() {
+        let mut pane = assistant_pane();
+        running_call(
+            &mut pane,
+            "c1",
+            "read",
+            serde_json::json!({"path": "a.txt"}),
+        );
+        pane.handle_event(&finished("c1", "read", true, "line one\nline two", 5));
+        pane.toggle_expand(0, true, 0);
+        let text = screen_text(&mut pane, 14);
+        for expected in ["\"path\": \"a.txt\"", "output:", "line one", "line two"] {
+            assert!(text.contains(expected), "{expected:?} missing:\n{text}");
+        }
+    }
+
+    #[test]
+    fn a_running_tool_shows_its_latest_output_until_it_finishes() {
+        let mut pane = assistant_pane();
+        running_call(
+            &mut pane,
+            "c1",
+            "run",
+            serde_json::json!({"command": "cargo"}),
+        );
+        let chunk = (1..=12)
+            .map(|i| format!("compiling {i}\n"))
+            .collect::<String>();
+        pane.handle_event(&Event::ToolOutput(crate::events::ToolOutput {
+            id: "c1".to_string(),
+            name: "run".to_string(),
+            seq: 0,
+            chunk,
+            ts: 0,
+        }));
+        let text = screen_text(&mut pane, 16);
+        assert!(text.contains("compiling 12"), "{text}");
+        assert!(text.contains("compiling 5"), "last 8 lines: {text}");
+        assert!(
+            !text.contains("compiling 4\n"),
+            "older lines are dropped: {text}"
+        );
+
+        pane.handle_event(&finished("c1", "run", true, "done", 900));
+        let text = screen_text(&mut pane, 16);
+        assert!(!text.contains("compiling"), "{text}");
+    }
+
+    #[test]
+    fn a_cancelled_turn_stops_the_running_call_from_spinning() {
+        let mut pane = assistant_pane();
+        running_call(
+            &mut pane,
+            "c1",
+            "run",
+            serde_json::json!({"command": "sleep"}),
+        );
+        pane.handle_event(&Event::interrupted(true));
+        let text = screen_text(&mut pane, 10);
+        assert!(text.contains("▶ ✗ run sleep"), "{text}");
     }
 
     #[test]
@@ -1839,8 +2381,10 @@ mod tests {
             for (w, h) in [(80, 24), (120, 40)] {
                 for diff_first in [true, false] {
                     let mut pane = pane_with(diff_of("a\nb\n", "a\nc\nd\n"), diff_first);
+                    pane.set_reduced_motion(true);
                     let text = screen_text(&mut pane, w, h);
-                    assert!(text.contains("▶ ⟳ edit src/lib.rs +2 −1 (e1)"), "{text}");
+                    assert!(text.contains("▶ ⟳ edit src/lib.rs +2 −1"), "{text}");
+                    assert!(!text.contains("(e1)"), "no call id on the row");
                     assert!(!text.contains("@@"), "collapsed rows hide the hunks");
                 }
             }

@@ -58,7 +58,7 @@ A single static Rust binary that turns a language model into an autonomous codin
 | FR-17 | Session resume: `--resume <session-id>` continues a prior session; sessions stored as JSONL per project under the okeanos home dir; header line records cwd + format version for migration. |
 | FR-18 | Tool output truncation: max bytes per tool result; head/tail truncation with overflow indicator; truncated output counts against the context cap. |
 | FR-19 | Working directory & project scope: CWD by default; `--root` flag overrides; git root auto-detected; `okeanos.toml` project config; snapshots scoped to root. |
-| FR-20 | Loop termination: max iterations, max wall-clock time, hard context cap, and user interrupt (SIGINT) all stop the ReAct loop with a clear, non-panicking error. |
+| FR-20 | Loop termination: max iterations, an optional max wall-clock time per turn (`[context] max_elapsed_sec`; no limit unless set, so long tasks can finish), hard context cap, and user interrupt (SIGINT) all stop the ReAct loop with a clear, non-panicking error. |
 | FR-21 | Rate limiting: bounded retries (2–3) with exponential backoff on provider 429/503; provider errors distinguished from permanent tool errors; retry events logged. |
 | FR-22 | Graceful shutdown: SIGINT/SIGTERM flush the JSONL session log, teardown the TUI alternate screen, wait for in-flight work to drain, then escalate SIGTERM→SIGKILL after a timeout. |
 | FR-23 | Model capability negotiation: each `Model` instance carries `ModelCapabilities` (tool_calling, structured_output, thinking, max_context, max_output, temperature_supported). Capabilities come from provider discovery where possible, with explicit TOML override for local/self-hosted models. Fail closed on missing required capability. |

@@ -4,6 +4,16 @@ All notable changes to okeanos are documented here. The format follows [Keep a C
 
 Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](docs/roadmap.md).
 
+## [0.35.0]
+### Added
+- The conversation scrolls by row: the wheel moves three rows a notch and `PgUp`/`PgDn` a page, even inside a message with many tool calls (it used to jump a whole message at a time, so a long run of tool calls scrolled in blocks of random size). A scrollbar sits on the right border while there is more to see; click the track to jump, or drag the thumb.
+- Tool-call rows say what the call does instead of showing its id: `▶ ✓ grep "TODO" in src · 37ms`, `▶ ✗ run cargo test — error: no such command · 2.5s`. A call and its result share one row (there is no separate `(37ms)` row any more), and expanding it shows the arguments and the output. A running call shows an animated spinner and the newest lines of its output; cancelling or a failed turn stops the spinner of calls still waiting.
+- The composer shows that the agent is working: `⠹ Working… 1m 23s · Esc to cancel` with an animated spinner (a static `…` with reduced motion) for as long as the turn runs.
+### Changed
+- The prompt box wraps long text at its edge and grows with it (up to 10 rows, then scrolls), instead of running off the box. `↑`/`↓`, `Home`/`End` and clicks follow the wrapped rows.
+- A turn no longer stops after 300 seconds. `[context] max_elapsed_sec` is now optional and unset by default (no time limit); set it to cap a turn. `okeanos init` no longer writes `max_elapsed_sec = 300` (a config that has it keeps the limit). `max_iterations` still defaults to 50.
+- The Tool Calls panel is gone from the right rail: it repeated the conversation. The rail is now todos, FleetView and logs.
+
 ## [0.34.0]
 ### Added
 - One-line installers that download the latest release binary, verify it against `SHA256SUMS.txt` and put it in your user directory: `scripts/install.sh` (Linux, macOS) and `scripts/install.ps1` (Windows, also adds the directory to your user `PATH`). Both accept `OKEANOS_VERSION` and `OKEANOS_INSTALL_DIR`.

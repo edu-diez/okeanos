@@ -13,7 +13,7 @@ use crate::ui::components::welcome_screen::WelcomeAction;
 use crate::ui::components::{
     ApprovalModal, CommandAction, CommandPalette, ComposerMouse, ConfigModal, ConfigModalResult,
     ConversationPane, FleetView, InputComposer, LogTailPanel, ModelPicker, ModelSource,
-    QuestionCard, StatusBar, TodoPanel, ToolPanel, WelcomeScreen,
+    QuestionCard, StatusBar, TodoPanel, WelcomeScreen,
 };
 use crate::ui::layout::LayoutRects;
 
@@ -49,7 +49,6 @@ pub struct TerminalApp {
     pub theme_manager: ThemeManager,
     pub layout: LayoutRects,
     pub conversation: ConversationPane,
-    pub tool_panel: ToolPanel,
     pub todo_panel: TodoPanel,
     pub fleet_view: FleetView,
     pub status_bar: StatusBar,
@@ -170,7 +169,6 @@ impl TerminalApp {
         {
             conversation.set_render_mode(render_mode);
         }
-        let tool_panel = ToolPanel::new(theme.clone());
         let todo_panel = TodoPanel::new(theme.clone());
         let fleet_view = FleetView::new(theme.clone());
         let status_bar = StatusBar::new(theme.clone());
@@ -199,7 +197,6 @@ impl TerminalApp {
             theme_manager,
             layout,
             conversation,
-            tool_panel,
             todo_panel,
             fleet_view,
             status_bar,
@@ -483,7 +480,6 @@ impl TerminalApp {
         let now = Instant::now();
         if now.duration_since(self.last_tick) >= Duration::from_millis(50) {
             self.conversation.tick();
-            self.tool_panel.tick();
             self.input_composer.tick();
             self.last_tick = now;
         }
@@ -549,7 +545,6 @@ impl TerminalApp {
                     frame,
                     &self.layout,
                     &mut self.conversation,
-                    &mut self.tool_panel,
                     &mut self.todo_panel,
                     &mut self.fleet_view,
                     &mut self.status_bar,
@@ -660,6 +655,14 @@ impl TerminalApp {
             return;
         }
 
+        // A scrollbar drag keeps the mouse until the button is released, wherever it goes.
+        if self.conversation.captures_mouse()
+            && matches!(mouse.kind, MouseEventKind::Drag(_) | MouseEventKind::Up(_))
+        {
+            self.conversation.handle_mouse(mouse);
+            return;
+        }
+
         // The composer sits over the bottom of the conversation, so it goes first.
         match self.input_composer.handle_mouse(mouse) {
             ComposerMouse::Ignored => {}
@@ -684,8 +687,7 @@ impl TerminalApp {
         }
 
         // Right-rail panels next: in stacked layouts they are drawn over the conversation.
-        if self.tool_panel.handle_mouse(mouse)
-            || self.todo_panel.handle_mouse(mouse)
+        if self.todo_panel.handle_mouse(mouse)
             || self.fleet_view.handle_mouse(mouse)
             || self.log_tail.handle_mouse(mouse)
             || self.conversation.handle_mouse(mouse)
@@ -695,8 +697,8 @@ impl TerminalApp {
 
         // Wheel elsewhere (header, composer, status bar) still scrolls the conversation.
         match mouse.kind {
-            MouseEventKind::ScrollUp => self.conversation.scroll_up(),
-            MouseEventKind::ScrollDown => self.conversation.scroll_down(),
+            MouseEventKind::ScrollUp => self.conversation.scroll_lines(-3),
+            MouseEventKind::ScrollDown => self.conversation.scroll_lines(3),
             _ => {}
         }
     }
@@ -983,7 +985,6 @@ impl TerminalApp {
         if let Ok(_new_variant) = self.theme_manager.toggle() {
             let theme = self.theme_manager.current();
             self.conversation.set_theme(theme.clone());
-            self.tool_panel.set_theme(theme.clone());
             self.todo_panel.set_theme(theme.clone());
             self.status_bar.set_theme(theme.clone());
             self.log_tail.set_theme(theme.clone());
@@ -1005,7 +1006,6 @@ impl TerminalApp {
         while let Ok(event) = self.event_rx.try_recv() {
             // Update components
             self.conversation.handle_event(&event);
-            self.tool_panel.handle_event(&event);
             self.todo_panel.handle_event(&event);
             self.fleet_view.handle_event(&event);
             self.log_tail.handle_event(&event);
@@ -1059,7 +1059,6 @@ impl TerminalApp {
         frame: &mut ratatui::Frame,
         layout: &LayoutRects,
         conversation: &mut ConversationPane,
-        tool_panel: &mut ToolPanel,
         todo_panel: &mut TodoPanel,
         fleet_view: &mut FleetView,
         status_bar: &mut StatusBar,
@@ -1077,10 +1076,12 @@ impl TerminalApp {
 
         // Panels re-register their mouse regions when drawn; drop last frame's.
         conversation.clear_hits();
-        tool_panel.clear_hits();
         todo_panel.clear_hits();
         fleet_view.clear_hits();
         log_tail.clear_hits();
+
+        // The composer wraps its text to the screen width and grows with it.
+        input_composer.set_max_width(layout.status_bar.width);
 
         // Always render main layout regions (input composer always visible)
         if layout.has_right_rail() {
@@ -1089,7 +1090,6 @@ impl TerminalApp {
                 frame,
                 layout,
                 conversation,
-                tool_panel,
                 todo_panel,
                 fleet_view,
                 log_tail,
@@ -1103,7 +1103,6 @@ impl TerminalApp {
                 frame,
                 layout,
                 conversation,
-                tool_panel,
                 todo_panel,
                 fleet_view,
                 log_tail,
@@ -1148,7 +1147,6 @@ impl TerminalApp {
         frame: &mut ratatui::Frame,
         layout: &LayoutRects,
         conversation: &mut ConversationPane,
-        tool_panel: &mut ToolPanel,
         todo_panel: &mut TodoPanel,
         fleet_view: &mut FleetView,
         log_tail: &mut LogTailPanel,
@@ -1169,12 +1167,11 @@ impl TerminalApp {
         // Conversation (left)
         conversation.render(pane_height(layout.conversation), frame.buffer_mut());
 
-        // Right rail (tool panel + todo + fleet view + log tail)
+        // Right rail (todo + fleet view + log tail)
         if let Some(right_rail) = layout.right_rail {
             Self::render_right_rail(
                 frame,
                 pane_height(right_rail),
-                tool_panel,
                 todo_panel,
                 fleet_view,
                 log_tail,
@@ -1201,7 +1198,6 @@ impl TerminalApp {
         frame: &mut ratatui::Frame,
         layout: &LayoutRects,
         conversation: &mut ConversationPane,
-        tool_panel: &mut ToolPanel,
         todo_panel: &mut TodoPanel,
         fleet_view: &mut FleetView,
         log_tail: &mut LogTailPanel,
@@ -1246,7 +1242,6 @@ impl TerminalApp {
                 Self::render_right_rail(
                     frame,
                     rail_area_adjusted,
-                    tool_panel,
                     todo_panel,
                     fleet_view,
                     log_tail,
@@ -1289,30 +1284,28 @@ impl TerminalApp {
     fn render_right_rail(
         frame: &mut ratatui::Frame,
         area: ratatui::layout::Rect,
-        tool_panel: &mut ToolPanel,
         todo_panel: &mut TodoPanel,
         fleet_view: &mut FleetView,
         log_tail: &mut LogTailPanel,
         _theme: &Theme,
     ) {
         // Panes are flush with each other and with the screen edges. A tall rail gives the
-        // tool calls and logs most of the room; a short (folded) one splits it evenly.
+        // logs the most room; a short (folded) one splits it evenly.
         use ratatui::layout::Constraint::{Length, Min, Percentage};
         let constraints = if area.height >= 20 {
-            [Percentage(30), Percentage(22), Percentage(14), Min(4)]
+            [Percentage(30), Percentage(20), Min(4)]
         } else {
-            let each = (area.height / 4).max(5);
-            [Length(each), Length(each), Length(each), Min(3)]
+            let each = (area.height / 3).max(5);
+            [Length(each), Length(each), Min(3)]
         };
         let layout = ratatui::layout::Layout::default()
             .direction(ratatui::layout::Direction::Vertical)
             .constraints(constraints)
             .split(area);
 
-        tool_panel.render(layout[0], frame.buffer_mut());
-        todo_panel.render(layout[1], frame.buffer_mut());
-        fleet_view.render(layout[2], frame.buffer_mut());
-        log_tail.render(layout[3], frame.buffer_mut());
+        todo_panel.render(layout[0], frame.buffer_mut());
+        fleet_view.render(layout[1], frame.buffer_mut());
+        log_tail.render(layout[2], frame.buffer_mut());
     }
 
     /// Suspend the TUI (for running external commands).

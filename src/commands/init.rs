@@ -108,8 +108,8 @@ base_url = "https://openrouter.ai/api/v1"
 # cap = 0
 # Maximum iterations per session
 max_iterations = 50
-# Maximum wall-clock time (seconds)
-max_elapsed_sec = 300
+# Maximum wall-clock time per turn (seconds). Unset means no limit, so long tasks can finish.
+# max_elapsed_sec = 3600
 
 # Permissions configuration
 [permissions]

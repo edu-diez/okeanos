@@ -27,7 +27,7 @@ How okeanos is structured: subsystems, data flow, boundaries and dependency rule
 | **Session log** (`src/session/`) | Append-only JSONL log of messages, tool calls, results, approvals, snapshot events; session header with id/cwd/version; resume by session ID; project-scoped storage. | `SessionLog`, `SessionHeader`, `ResumeStore` |
 | **Git snapshots** (`src/snapshot/`) | gix-based git snapshots before destructive actions and on `/undo`/`/redo` boundaries; snapshot store. | `SnapshotStore`, `UndoRedo` |
 | **Sub-agent delegation** (`src/harness/subagent.rs`, `src/tool/agent.rs`) | Dedicated `agent` / `wait_agent` / `exit_plan` tools (schemas in `src/tool/agent.rs`, handled by `ReactLoop`); `todo.delegate` kept as a background-spawn alias. Built-in `explore`/`plan`/`general` profiles (overridable via user/project profiles). Per-sub-agent ReAct loop with isolated context, tool subset, real model resolution, turn/token limits, depth limit; concurrency cap (4); approval routing by `<subagent_id>/` id prefix; worktree cleanup (changed `branch` worktrees are committed to `okeanos/<id>` first); foreground results returned as the tool result, background results delivered as `<subagent-result>` user messages and awaited before a turn completes; child spend charged to the parent's `CostTracker`. | `SubAgent`, `AgentProfile`, `AgentRegistry`, `SubAgentHandle`, `SubAgentProgress`, `SubAgentComplete`, `WorkspaceHandle` |
-| **TUI** (`src/ui/`) | Terminal rendering per tui-design.md; ratatui + crossterm; themes from `assets/themes/`. | `TerminalApp`, `Theme`, components (conversation, tool panel, modal, status bar, FleetView, …) |
+| **TUI** (`src/ui/`) | Terminal rendering per tui-design.md; ratatui + crossterm; themes from `assets/themes/`. | `TerminalApp`, `Theme`, components (conversation, modal, status bar, FleetView, …) |
 | **Headless/RPC** (`src/headless.rs`) | JSON event emitter shared with TUI; stdio or JSON-RPC transport; identical event stream to TUI (tui-design.md §7). | `HeadlessDriver`, `JsonRpcServer` (feature-gated) |
 | **Logging** | `tracing` spans/events; JSON subscriber via tracing-subscriber; `RUST_LOG` filtering. | — |
 
@@ -58,7 +58,7 @@ How okeanos is structured: subsystems, data flow, boundaries and dependency rule
 - `Question` / `Answer` (id, question, options, allow_free_text / status, answer, option) — the `ask` tool's pause/resume pair, mirroring approvals
 - `Todo` (id, title, done)
 - `Status` (model, tokens_in/out, cost, elapsed, retries, mode)
-- `Config` (model, provider, context_cap, max_iterations, max_elapsed_sec, allow_list)
+- `Config` (model, provider, context_cap, max_iterations, max_elapsed_sec (per turn, no limit unless set), allow_list)
 - `ModelCapabilities` (tool_calling, structured_output, thinking, max_context, max_output, temperature_supported, tier)
 - `Tier` (small / frontier) — selects prompt template, tool subset, generation params
 - `EditFormatHint` (diff / whole_file / str_replace) — per-model edit format selection
@@ -301,7 +301,7 @@ okeanos/
 │   │   ├── mod.rs
 │   │   ├── theme.rs       # design tokens from assets/themes/
 │   │   ├── layout.rs      # responsive grid per tui-design.md §4
-│   │   └── components/    # conversation, tool_panel, modal, status_bar, fleet_view (M27), …
+│   │   └── components/    # conversation, modal, status_bar, fleet_view (M27), …
 │   └── events.rs          # shared event structs (Message, ToolCall, Approval, SubAgentProgress, …)
 ├── Cargo.toml
 ├── rust-toolchain.toml

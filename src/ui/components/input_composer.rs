@@ -42,6 +42,66 @@ fn byte_at(line: &str, col: usize) -> usize {
     line.char_indices().nth(col).map_or(line.len(), |(i, _)| i)
 }
 
+/// Braille frames of the "working" indicator, advanced every [`SPINNER_MS`].
+const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const SPINNER_MS: u128 = 100;
+
+/// Most text rows the composer shows before it scrolls.
+const MAX_ROWS: usize = 10;
+
+/// Split `line` into visual rows of at most `width` cells, as contiguous char ranges
+/// `(start, end)`. Rows break after a space where possible, else inside a long word.
+/// An empty line is one empty row.
+fn wrap_ranges(line: &str, width: usize) -> Vec<(usize, usize)> {
+    let width = width.max(1);
+    let chars: Vec<char> = line.chars().collect();
+    let widths: Vec<usize> = chars.iter().map(|c| c.width().unwrap_or(0)).collect();
+    let mut rows = Vec::new();
+    let mut start = 0;
+    while start < chars.len() {
+        let (mut end, mut used, mut last_break) = (start, 0, None);
+        while end < chars.len() && used + widths[end] <= width {
+            used += widths[end];
+            end += 1;
+            if chars[end - 1] == ' ' {
+                last_break = Some(end);
+            }
+        }
+        if end == start {
+            end = start + 1; // a char wider than the whole row
+        } else if end < chars.len()
+            && let Some(b) = last_break
+        {
+            end = b;
+        }
+        rows.push((start, end));
+        start = end;
+    }
+    if rows.is_empty() {
+        rows.push((0, 0));
+    }
+    rows
+}
+
+/// One visual row of the text: chars `start..end` of logical line `line`.
+#[derive(Debug, Clone, Copy)]
+struct VisualRow {
+    line: usize,
+    start: usize,
+    end: usize,
+    /// Last row of its line: the cursor may sit at `end`, after the last char.
+    last: bool,
+}
+
+/// Elapsed time as `42s` or `3m 07s`.
+fn format_elapsed(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    }
+}
+
 /// Input composer state.
 #[derive(Debug)]
 pub struct InputComposer {
@@ -63,6 +123,12 @@ pub struct InputComposer {
     reduced_motion: bool,
     visible: bool,
     disabled: bool, // During in-flight turn
+    /// When the in-flight turn started, for the "working" indicator.
+    busy_since: Option<std::time::Instant>,
+    /// Cells per row that text wraps at (the text width minus one for the cursor).
+    wrap_width: usize,
+    /// First visual row shown, so the cursor stays visible past [`MAX_ROWS`].
+    scroll: usize,
     status: ComposerStatus,
     on_submit: Option<mpsc::Sender<String>>,
     on_command: Option<mpsc::Sender<CommandAction>>,
@@ -100,6 +166,9 @@ impl InputComposer {
             reduced_motion,
             visible: true,
             disabled: false,
+            busy_since: None,
+            wrap_width: 77,
+            scroll: 0,
             status: ComposerStatus::Ready,
             on_submit: None,
             on_command: None,
@@ -147,9 +216,10 @@ impl InputComposer {
         self.visible
     }
 
-    /// Set max width for layout calculations.
-    pub fn set_max_width(&mut self, _width: u16) {
-        // Could be used for placeholder truncation or other layout adjustments
+    /// Set the full width of the composer; text wraps inside its borders, leaving a cell
+    /// for the cursor at the end of a row.
+    pub fn set_max_width(&mut self, width: u16) {
+        self.wrap_width = (width as usize).saturating_sub(3).max(1);
     }
 
     /// Update animation tick (for cursor blink).
@@ -165,12 +235,14 @@ impl InputComposer {
 
     /// Disable/enable the composer (during in-flight turn).
     pub fn set_disabled(&mut self, disabled: bool) {
-        self.disabled = disabled;
         if disabled {
+            self.busy_since.get_or_insert_with(std::time::Instant::now);
             self.status = ComposerStatus::Running;
         } else {
+            self.busy_since = None;
             self.status = ComposerStatus::Ready;
         }
+        self.disabled = disabled;
     }
 
     /// Check if disabled.
@@ -182,6 +254,7 @@ impl InputComposer {
     pub fn set_error(&mut self, error: String) {
         self.status = ComposerStatus::Error(error);
         self.disabled = false;
+        self.busy_since = None;
     }
 
     /// Get the current input as a single string.
@@ -207,10 +280,11 @@ impl InputComposer {
         self.dragging = false;
     }
 
-    /// Up on the first line: show the previous prompt. Returns false when there is
-    /// nothing to recall or the cursor isn't on the first line (the caller moves it).
+    /// Up on the first row: show the previous prompt. Returns false when there is
+    /// nothing to recall or the cursor isn't on the first row (the caller moves it).
     fn history_older(&mut self) -> bool {
-        if self.cursor_line != 0 || self.history.is_empty() {
+        let rows = self.visual_rows();
+        if self.cursor_row(&rows) != 0 || self.history.is_empty() {
             return false;
         }
         let pos = match self.history_pos {
@@ -227,12 +301,13 @@ impl InputComposer {
         true
     }
 
-    /// Down on the last line while browsing: the next prompt, then the draft again.
+    /// Down on the last row while browsing: the next prompt, then the draft again.
     fn history_newer(&mut self) -> bool {
         let Some(pos) = self.history_pos else {
             return false;
         };
-        if self.cursor_line + 1 < self.lines.len() {
+        let rows = self.visual_rows();
+        if self.cursor_row(&rows) + 1 < rows.len() {
             return false;
         }
         if pos + 1 < self.history.len() {
@@ -333,12 +408,15 @@ impl InputComposer {
             }
             KeyCode::Home => {
                 self.selection_anchor = None;
-                self.cursor_col = 0;
+                let rows = self.visual_rows();
+                self.cursor_col = rows[self.cursor_row(&rows)].start;
                 true
             }
             KeyCode::End => {
                 self.selection_anchor = None;
-                self.cursor_col = self.line_len(self.cursor_line);
+                let rows = self.visual_rows();
+                let row = rows[self.cursor_row(&rows)];
+                self.cursor_col = self.col_at(&row, usize::MAX);
                 true
             }
             KeyCode::Tab => {
@@ -360,6 +438,66 @@ impl InputComposer {
 
     fn line_len(&self, idx: usize) -> usize {
         self.lines.get(idx).map_or(0, |l| l.chars().count())
+    }
+
+    /// The text as it is laid out at the current width, top to bottom.
+    fn visual_rows(&self) -> Vec<VisualRow> {
+        self.lines
+            .iter()
+            .enumerate()
+            .flat_map(|(line, text)| {
+                let ranges = wrap_ranges(text, self.wrap_width);
+                let count = ranges.len();
+                ranges
+                    .into_iter()
+                    .enumerate()
+                    .map(move |(i, (start, end))| VisualRow {
+                        line,
+                        start,
+                        end,
+                        last: i + 1 == count,
+                    })
+            })
+            .collect()
+    }
+
+    /// Index in `rows` of the row holding the cursor. A cursor at the break between two
+    /// rows of one line belongs to the second.
+    fn cursor_row(&self, rows: &[VisualRow]) -> usize {
+        rows.iter()
+            .position(|r| r.line == self.cursor_line && (self.cursor_col < r.end || r.last))
+            .unwrap_or(rows.len().saturating_sub(1))
+    }
+
+    /// Cells between the start of `row` and char column `col` of its line.
+    fn cell_offset(&self, row: &VisualRow, col: usize) -> usize {
+        self.lines[row.line]
+            .chars()
+            .skip(row.start)
+            .take(col.saturating_sub(row.start))
+            .map(|c| c.width().unwrap_or(0))
+            .sum()
+    }
+
+    /// Char column in `row` under cell offset `x`; past the row's end, its last position.
+    fn col_at(&self, row: &VisualRow, x: usize) -> usize {
+        let mut used = 0;
+        for (i, ch) in self.lines[row.line]
+            .chars()
+            .enumerate()
+            .skip(row.start)
+            .take(row.end - row.start)
+        {
+            used += ch.width().unwrap_or(0);
+            if x < used {
+                return i;
+            }
+        }
+        if row.last {
+            row.end
+        } else {
+            row.end.saturating_sub(1).max(row.start)
+        }
     }
 
     fn insert_text(&mut self, text: &str) {
@@ -533,37 +671,37 @@ impl InputComposer {
 
     fn move_cursor_up(&mut self) {
         self.selection_anchor = None;
-        if self.cursor_line > 0 {
-            self.cursor_line -= 1;
-            self.cursor_col = self.cursor_col.min(self.line_len(self.cursor_line));
+        let rows = self.visual_rows();
+        let at = self.cursor_row(&rows);
+        if at > 0 {
+            let x = self.cell_offset(&rows[at], self.cursor_col);
+            let target = rows[at - 1];
+            self.cursor_line = target.line;
+            self.cursor_col = self.col_at(&target, x);
         }
     }
 
     fn move_cursor_down(&mut self) {
         self.selection_anchor = None;
-        if self.cursor_line + 1 < self.lines.len() {
-            self.cursor_line += 1;
-            self.cursor_col = self.cursor_col.min(self.line_len(self.cursor_line));
+        let rows = self.visual_rows();
+        let at = self.cursor_row(&rows);
+        if at + 1 < rows.len() {
+            let x = self.cell_offset(&rows[at], self.cursor_col);
+            let target = rows[at + 1];
+            self.cursor_line = target.line;
+            self.cursor_col = self.col_at(&target, x);
         }
     }
 
-    /// Map a screen cell to a text position. Rows below the text clamp to the last line
-    /// and columns past a line's end to its end, so a drag can leave the composer.
+    /// Map a screen cell to a text position. Rows below the text clamp to the last row
+    /// and columns past a row's end to its end, so a drag can leave the composer.
     fn position_at(&self, column: u16, row: u16) -> Pos {
         let area = self.text_area;
         let row = row.clamp(area.y, area.y + area.height.saturating_sub(1));
-        let visible = (area.height as usize).clamp(1, self.lines.len());
-        let line = ((row - area.y) as usize).min(visible - 1);
-
-        let target = column.saturating_sub(area.x) as usize;
-        let mut x = 0;
-        for (col, ch) in self.lines[line].chars().enumerate() {
-            x += ch.width().unwrap_or(0);
-            if target < x {
-                return (line, col);
-            }
-        }
-        (line, self.line_len(line))
+        let rows = self.visual_rows();
+        let target = rows[(self.scroll + (row - area.y) as usize).min(rows.len() - 1)];
+        let x = column.saturating_sub(area.x) as usize;
+        (target.line, self.col_at(&target, x))
     }
 
     /// Handle a mouse event. Left click places the cursor, left drag selects, and right
@@ -637,16 +775,18 @@ impl InputComposer {
         }
     }
 
-    /// Get the height needed for the composer: 1-10 text lines, a key-hint row and borders.
+    /// Get the height needed for the composer: 1-10 text rows (wrapped), a key-hint row
+    /// and borders.
     pub fn required_height(&self) -> u16 {
-        let content_height = self.lines.len().clamp(1, 10) as u16;
-        content_height + 1 + 2
+        self.visual_rows().len().clamp(1, MAX_ROWS) as u16 + 1 + 2
     }
 
-    /// Build the styled spans of one text line. The cursor is drawn over the character it
-    /// is on (or a blank cell at the end of the line) so it never shifts the text, which
-    /// keeps screen columns and text columns aligned for the mouse.
-    fn line_spans(&self, idx: usize, line: &str) -> Vec<Span<'static>> {
+    /// Build the styled spans of one visual row (chars `row.start..row.end` of its line).
+    /// The cursor is drawn over the character it is on (or a blank cell at the end of the
+    /// line) so it never shifts the text, which keeps screen columns and text columns
+    /// aligned for the mouse.
+    fn line_spans(&self, row: &VisualRow, line: &str) -> Vec<Span<'static>> {
+        let idx = row.line;
         let base = self.theme.style(SemanticRole::CanvasFg);
         let selected = base.bg(self.theme.color(SemanticRole::CanvasBorder));
         let cursor_modifier = if self.reduced_motion {
@@ -656,13 +796,21 @@ impl InputComposer {
         };
         let selection = self.selection_range();
         let show_cursor = !self.disabled && idx == self.cursor_line;
+        let cursor_col = self.cursor_col;
 
         let mut spans = Vec::new();
         let mut run = String::new();
         let mut run_style = base;
-        // One cell per char plus a trailing one standing for the newline / end of line.
-        for (col, ch) in line.chars().map(Some).chain([None]).enumerate() {
-            let is_cursor = show_cursor && col == self.cursor_col;
+        // One cell per char, plus on a line's last row a trailing one standing for the
+        // newline / end of line.
+        let chars = line
+            .chars()
+            .skip(row.start)
+            .take(row.end - row.start)
+            .map(Some)
+            .chain(row.last.then_some(None));
+        for (col, ch) in (row.start..).zip(chars) {
+            let is_cursor = show_cursor && col == cursor_col;
             let in_selection =
                 selection.is_some_and(|(start, end)| (start..end).contains(&(idx, col)));
             if ch.is_none() && !is_cursor && !in_selection {
@@ -682,6 +830,23 @@ impl InputComposer {
             spans.push(Span::styled(run, run_style));
         }
         spans
+    }
+
+    /// The "working" hint: an animated braille spinner and the time the turn has run.
+    fn working_hint(&self) -> String {
+        let secs = self.busy_since.map_or(0, |t| t.elapsed().as_secs());
+        let spinner = if self.reduced_motion {
+            "…"
+        } else {
+            let frame = self
+                .busy_since
+                .map_or(0, |t| t.elapsed().as_millis() / SPINNER_MS);
+            SPINNER[frame as usize % SPINNER.len()]
+        };
+        format!(
+            " {spinner} Working… {} · Esc to cancel ",
+            format_elapsed(secs)
+        )
     }
 
     /// Render the input composer.
@@ -716,14 +881,26 @@ impl InputComposer {
             .split(inner);
         self.area = area;
         self.text_area = layout[0];
+        self.wrap_width = (layout[0].width as usize).saturating_sub(1).max(1);
+
+        // Scroll just enough to keep the cursor row on screen.
+        let rows = self.visual_rows();
+        let height = (layout[0].height as usize).max(1);
+        let cursor_at = self.cursor_row(&rows);
+        self.scroll = self
+            .scroll
+            .min(rows.len().saturating_sub(height))
+            .min(cursor_at);
+        if cursor_at >= self.scroll + height {
+            self.scroll = cursor_at + 1 - height;
+        }
 
         // Build the input text with cursor and selection
-        let mut display_lines: Vec<Line> = self
-            .lines
+        let mut display_lines: Vec<Line> = rows
             .iter()
-            .enumerate()
-            .take(layout[0].height as usize)
-            .map(|(idx, line)| Line::from(self.line_spans(idx, line)))
+            .skip(self.scroll)
+            .take(height)
+            .map(|row| Line::from(self.line_spans(row, &self.lines[row.line])))
             .collect();
 
         // Show placeholder after the cursor if empty
@@ -739,7 +916,11 @@ impl InputComposer {
         }
 
         // Build key hints
-        let hints = if self.show_key_hints && !self.disabled {
+        let hints = if !self.show_key_hints {
+            String::new()
+        } else if self.disabled {
+            self.working_hint()
+        } else {
             match self.status {
                 ComposerStatus::Ready => {
                     " Enter: send · Shift+Enter: newline · Ctrl+P: commands · Ctrl+D: exit "
@@ -748,8 +929,7 @@ impl InputComposer {
                 ComposerStatus::Cancelled => " Cancelled ",
                 ComposerStatus::Error(_) => " Error ",
             }
-        } else {
-            ""
+            .to_string()
         };
 
         if inner.height > 1 {
@@ -990,11 +1170,135 @@ mod tests {
     /// Composer rendered at (0,0,40,H) with `text`; the text area starts at (1,1).
     fn rendered(text: &str) -> (InputComposer, Buffer) {
         let mut composer = InputComposer::new(test_theme());
+        composer.set_max_width(40);
         composer.paste(text);
         let area = RRect::new(0, 0, 40, composer.required_height());
         let mut buf = Buffer::empty(area);
         composer.render(area, &mut buf);
         (composer, buf)
+    }
+
+    #[test]
+    fn wrap_ranges_break_after_spaces_and_split_long_words() {
+        let text = |line: &str, w| {
+            wrap_ranges(line, w)
+                .into_iter()
+                .map(|(s, e)| line.chars().skip(s).take(e - s).collect::<String>())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(text("aaa bbb ccc", 7), ["aaa ", "bbb ccc"]);
+        assert_eq!(text("abcdefghij", 4), ["abcd", "efgh", "ij"]);
+        assert_eq!(text("ab 世界世界", 5), ["ab ", "世界", "世界"]);
+        assert_eq!(wrap_ranges("", 5), [(0, 0)]);
+        assert_eq!(text("short", 40), ["short"]);
+    }
+
+    #[test]
+    fn long_text_wraps_instead_of_running_off_the_box() {
+        let mut composer = InputComposer::new(test_theme());
+        composer.set_max_width(22); // 20 text cells, 19 before the cursor cell
+        composer.paste("one two three four five six seven eight nine ten");
+        let height = composer.required_height();
+        assert!(height > 4, "grows with the wrapped rows: {height}");
+        let area = RRect::new(0, 0, 22, height);
+        let mut buf = Buffer::empty(area);
+        composer.render(area, &mut buf);
+        let screen: Vec<String> = (1..height - 2).map(|y| row_text(&buf, y)).collect();
+        assert!(screen.iter().all(|r| r.chars().count() == 22));
+        let joined: String = screen
+            .iter()
+            .map(|r| r.trim_matches(|c| c == '│' || c == ' ').to_string())
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(joined.contains("nine ten"), "{screen:#?}");
+        assert!(screen[0].contains("one two three four"), "{screen:#?}");
+        assert!(
+            !screen[0].contains("five"),
+            "wrapped at the edge: {screen:#?}"
+        );
+    }
+
+    #[test]
+    fn up_and_down_move_between_wrapped_rows_and_history_waits_for_the_first_row() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut composer = InputComposer::new(test_theme());
+        composer.set_max_width(10); // wraps at 7 cells: four rows
+        let (tx, _rx) = mpsc::channel(8);
+        composer.on_submit(tx);
+        composer.insert_text("old");
+        composer.submit();
+        composer.insert_text("aaaa bbbb cccc dddd");
+        let rows = composer.visual_rows();
+        assert!(rows.len() >= 3, "{rows:?}");
+
+        let row_of = |c: &InputComposer| c.cursor_row(&c.visual_rows());
+        assert_eq!(row_of(&composer), rows.len() - 1);
+        composer.handle_key(key(KeyCode::Up));
+        assert_eq!(composer.get_input(), "aaaa bbbb cccc dddd");
+        assert_eq!(row_of(&composer), rows.len() - 2);
+        composer.handle_key(key(KeyCode::Down));
+        assert_eq!(row_of(&composer), rows.len() - 1);
+
+        for _ in 0..rows.len() - 1 {
+            composer.handle_key(key(KeyCode::Up));
+        }
+        assert_eq!(row_of(&composer), 0);
+        composer.handle_key(key(KeyCode::Up)); // first row: now it recalls
+        assert_eq!(composer.get_input(), "old");
+    }
+
+    #[test]
+    fn clicking_a_wrapped_row_places_the_cursor_in_that_row() {
+        use crate::ui::components::test_util::click;
+        let mut composer = InputComposer::new(test_theme());
+        composer.set_max_width(13);
+        composer.paste("aaaa bbbb cccc dddd"); // wraps at 10 cells: "aaaa bbbb " / "cccc dddd"
+        let area = RRect::new(0, 0, 13, composer.required_height());
+        composer.render(area, &mut Buffer::empty(area));
+        composer.handle_mouse(click(1 + 2, 2)); // third char of the second row
+        assert_eq!((composer.cursor_line, composer.cursor_col), (0, 12));
+    }
+
+    #[test]
+    fn a_cursor_past_ten_rows_scrolls_the_text() {
+        let mut composer = InputComposer::new(test_theme());
+        composer.set_max_width(12);
+        composer.paste(&(0..30).map(|i| format!("w{i} ")).collect::<String>());
+        let height = composer.required_height();
+        assert_eq!(height, MAX_ROWS as u16 + 3);
+        let area = RRect::new(0, 0, 12, height);
+        let mut buf = Buffer::empty(area);
+        composer.render(area, &mut buf);
+        let text: String = (1..height - 2).map(|y| row_text(&buf, y)).collect();
+        assert!(text.contains("w29"), "the cursor's rows are shown: {text}");
+        assert!(!text.contains("w0 "), "the start scrolled off: {text}");
+    }
+
+    #[test]
+    fn a_running_turn_shows_an_animated_working_hint() {
+        let mut composer = InputComposer::new(test_theme());
+        composer.set_max_width(80);
+        composer.set_disabled(true);
+        let render = |c: &mut InputComposer| {
+            let area = RRect::new(0, 0, 80, c.required_height());
+            let mut buf = Buffer::empty(area);
+            c.render(area, &mut buf);
+            row_text(&buf, area.height - 2)
+        };
+        let hint = render(&mut composer);
+        assert!(hint.contains("Working… 0s · Esc to cancel"), "{hint}");
+        assert!(SPINNER.iter().any(|f| hint.contains(f)), "{hint}");
+
+        composer.busy_since = Some(std::time::Instant::now() - std::time::Duration::from_secs(125));
+        assert!(render(&mut composer).contains("Working… 2m 05s"));
+
+        composer.reduced_motion = true;
+        let hint = render(&mut composer);
+        assert!(hint.contains("… Working…") && !SPINNER.iter().any(|f| hint.contains(f)));
+
+        composer.set_disabled(false);
+        assert!(render(&mut composer).contains("Enter: send"));
     }
 
     fn row_text(buf: &Buffer, y: u16) -> String {
