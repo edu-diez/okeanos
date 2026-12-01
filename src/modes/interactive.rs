@@ -50,7 +50,7 @@ pub(crate) async fn run_interactive_tui(
             .context("failed to create session manager")?;
 
     // Handle resume or start new session
-    let (session_id, restored_messages, restored_todos, resume_warnings) =
+    let (session_id, restored_messages, restored_todos, restored_events, resume_warnings) =
         if let Some(resume_id) = &cli.resume {
             // Resume existing session
             eprintln!("Resuming session: {}", resume_id);
@@ -71,14 +71,20 @@ pub(crate) async fn run_interactive_tui(
                 .start_session(&cwd, &project_root)
                 .context("failed to start new session for resume")?;
 
-            (new_session_id, messages, todos, restored.2)
+            (new_session_id, messages, todos, restored.1, restored.2)
         } else {
             // Start new session
             let session_id = session_manager
                 .start_session(&cwd, &project_root)
                 .context("failed to start session")?;
 
-            (session_id, Vec::new(), TodoList::new(), Vec::new())
+            (
+                session_id,
+                Vec::new(),
+                TodoList::new(),
+                Vec::new(),
+                Vec::new(),
+            )
         };
 
     eprintln!("Session ID: {}", session_id);
@@ -183,7 +189,6 @@ pub(crate) async fn run_interactive_tui(
     let mut conversation =
         Conversation::with_system_prompt(system_prompt, context_cap, model_capabilities);
 
-    let history_for_pane = restored_messages.clone();
     restore_messages(&mut conversation, restored_messages);
 
     // Create tool registry with tier-appropriate tools (using restored todo list)
@@ -275,7 +280,7 @@ pub(crate) async fn run_interactive_tui(
         })
         .unwrap_or_default();
     tui_app.conversation.set_show_thinking(show_thinking);
-    tui_app.conversation.load_history(&history_for_pane);
+    tui_app.conversation.load_events(&restored_events);
     tui_app.set_permission_mode(permission_mode);
     tui_app.set_current_model(&model_name);
     let config_root = cli.root.clone();

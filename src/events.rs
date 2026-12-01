@@ -314,6 +314,31 @@ pub struct ModelCall {
     /// Whether the harness retried after this failure.
     #[serde(default)]
     pub retried: bool,
+    /// Provider-error retries allowed per call, set when `retried` after a provider error
+    /// (not after a context-overflow compaction).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_limit: Option<usize>,
+    pub ts: u64,
+}
+
+/// How full the context is, once it nears the cap.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextWarningLevel {
+    /// At or above the warning threshold (85% by default).
+    Warning,
+    /// At or above the critical threshold (95%), or the hard cap.
+    Critical,
+}
+
+/// The conversation crossed a context threshold (emitted once per level, not every iteration).
+///
+/// Token counts are estimates.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ContextWarning {
+    pub level: ContextWarningLevel,
+    pub used_tokens: usize,
+    pub max_tokens: usize,
     pub ts: u64,
 }
 
@@ -432,6 +457,7 @@ pub enum Event {
     Interrupted(Interrupted),
     Thinking(Thinking),
     Compaction(CompactionEvent),
+    ContextWarning(ContextWarning),
     ModelCall(ModelCall),
     RunMeta(RunMeta),
     SubAgentProgress(SubAgentProgress),
@@ -524,6 +550,10 @@ impl Event {
 
     pub fn compaction(event: CompactionEvent) -> Self {
         Event::Compaction(event)
+    }
+
+    pub fn context_warning(event: ContextWarning) -> Self {
+        Event::ContextWarning(event)
     }
 
     pub fn subagent_progress(event: SubAgentProgress) -> Self {

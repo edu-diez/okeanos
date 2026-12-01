@@ -4,6 +4,14 @@ All notable changes to okeanos are documented here. The format follows [Keep a C
 
 Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](docs/roadmap.md).
 
+## [0.32.0]
+### Added
+- Inline notices in the TUI conversation: single muted rows with a glyph (never color-only) for what used to reach only the Logs panel. `✗ <code> — <message>` for errors (nothing cut; the context-cap error says to run `/compact`, start a new session or raise `[context] cap`), `⚠ Context nearly full: 87% (about 7.0k of 8.0k tokens, estimated)` when the context crosses 85% (and again at 95%), `⟳ Retry 2/3: <reason>` for provider retries (consecutive retries of one call update a single row), `■ Turn cancelled`, `⇄ Compacted 82k → 14k tokens (N messages summarized, estimated)`, and `✓`/`⚠`/`✗` rows for finished, stopped-early and failed sub-agents pointing to FleetView. Notices wrap like messages; the Logs panel keeps the verbose detail.
+- `--resume` rebuilds the notices from the session log, in place among the repainted messages.
+- New `context_warning` event (`level` warning/critical, `used_tokens`, `max_tokens`, `ts`; estimates), emitted once per level by top-level loops and re-armed after compaction. `model_call` events gain an optional `retry_limit` (set on provider-error retries).
+### Changed
+- A run or turn that ends in an error now emits an `error` event in every mode (TUI, headless, RPC) with a stable `code` (`model_error`, `context_cap_exceeded`, `max_iterations`, `stopped`, …), instead of only logging "Loop stopped". Sub-agent failures keep their `subagent_error` event, and interruptions their `interrupted` event.
+
 ## [0.31.0]
 ### Added
 - Thinking blocks in the TUI conversation: a model's reasoning shows as a muted italic block above its answer, collapsed to `▶ thinking · N words` by default (click it or press `Enter` on the message to open it). While the model thinks the block is live (`▶ thinking… · N words`) and streams when open. Long blocks keep their newest 40 rows so the answer is never pushed out. `[ui] show_thinking = "collapsed" | "expanded" | "hidden"` picks the default (invalid values fail `okeanos config validate`); `hidden` renders nothing. Context handling, cost accounting and the headless/RPC events are unchanged.

@@ -154,7 +154,7 @@ Headless/RPC (JSON over stdout/stdio/HTTP)            │
 - The TUI is a **renderer + input driver** in interactive mode; a **passive renderer** in headless mode (not used).
 - Approval requests pause the harness turn; the loop resumes on an `Approval` event (from TUI modal or RPC).
 - File previews (M40): after the gate (hooks, policy) allows or asks for `edit`/`write`/`delete`, `ReactLoop::authorize` calls `Tool::preview`, which runs the tool's own preflight without writing. The resulting `FileDiff` rides on the `ApprovalRequest` (when asked) and is broadcast as an ephemeral `diff` event once the call may run; renderers show it and never recompute it. A preflight failure is a `FileDiff` with `error`, not a missing diff.
-- Context cap errors propagate as a terminal `error` event; the turn stops cleanly.
+- Context cap errors propagate as a terminal `error` event; the turn stops cleanly. Every run or turn that fails emits one (`ReactError::code` gives its code, `report_message` its text); sub-agent loops (delegation depth ≥ 1) don't, since they report through `subagent_error`. The loop also emits `context_warning` once per level when usage first reaches the warning (85%) and critical (95%) thresholds, re-armed after compaction.
 
 ### Sub-agent delegation data flow
 

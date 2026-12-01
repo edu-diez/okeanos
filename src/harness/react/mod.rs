@@ -4,9 +4,9 @@ use crate::context::compaction::{CompactionConfig, CompactionManager};
 use crate::context::{Conversation, ConversationError};
 use crate::cost::{CostBudgetError, CostTracker};
 use crate::events::{
-    Approval, ApprovalDecision, ApprovalRequest, CompactionEvent, CompactionTrigger, Event,
-    EventSender, FileDiff, LogLevel, Message, MessageRole, SubAgentComplete, SubAgentError,
-    ToolCall, ToolCallStatus, ToolResult,
+    Approval, ApprovalDecision, ApprovalRequest, CompactionEvent, CompactionTrigger,
+    ContextWarning, ContextWarningLevel, Event, EventSender, FileDiff, LogLevel, Message,
+    MessageRole, SubAgentComplete, SubAgentError, ToolCall, ToolCallStatus, ToolResult,
 };
 use crate::harness::retry::{RetryDecision, RetryPolicy};
 use crate::model::text_tool::{TextToolError, TextToolParser};
@@ -66,6 +66,41 @@ pub enum ReactError {
     Stopped { reason: String },
     #[error("unexpected error: {0}")]
     Other(#[from] anyhow::Error),
+}
+
+impl ReactError {
+    /// Stable machine-readable code for the `error` event.
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Model(_) => "model_error",
+            Self::Conversation(ConversationError::ContextCap(_)) | Self::ContextCap(_) => {
+                "context_cap_exceeded"
+            }
+            Self::Conversation(_) => "conversation_error",
+            Self::Tool(_) => "tool_error",
+            Self::CostBudget(_) => "cost_budget",
+            Self::SelectiveContext(_) => "selective_context_error",
+            Self::MaxIterations { .. } => "max_iterations",
+            Self::MaxElapsed { .. } => "max_elapsed",
+            Self::Interrupted => "interrupted",
+            Self::ApprovalRequired { .. } => "approval_required",
+            Self::Stopped { .. } => "stopped",
+            Self::Other(_) => "internal_error",
+        }
+    }
+
+    /// Message for the `error` event: the error text, with a next step for context-cap errors.
+    pub fn report_message(&self) -> String {
+        let cap = match self {
+            Self::Conversation(ConversationError::ContextCap(e)) | Self::ContextCap(e) => e,
+            _ => return self.to_string(),
+        };
+        format!(
+            "estimated {} tokens > cap {} tokens (estimates). Run /compact, start a new session \
+             or raise [context] cap.",
+            cap.estimated, cap.cap
+        )
+    }
 }
 
 /// Result of a single ReAct iteration.
@@ -195,6 +230,8 @@ pub struct ReactLoop<M: Model> {
     meta_emitted: bool,
     /// Timing of the last successful model call, consumed by `iterate`.
     last_call: Option<CallTiming>,
+    /// Highest context warning already announced; reset once usage drops (e.g. compaction).
+    context_warned: Option<ContextWarningLevel>,
 }
 
 /// Timing of one successful model attempt.
@@ -327,6 +364,7 @@ impl<M: Model + 'static> ReactLoop<M> {
             tokens_out_total: 0,
             meta_emitted: false,
             last_call: None,
+            context_warned: None,
         }
     }
 
@@ -809,11 +847,23 @@ impl<M: Model + 'static> ReactLoop<M> {
     pub async fn run(&mut self, initial_prompt: String) -> Result<String, ReactError> {
         let span = tracing::info_span!("run", model = %self.model.model_id());
         let result = self.run_inner(initial_prompt).instrument(span).await;
-        if result.is_err() {
+        if let Err(e) = &result {
+            self.report_failure(e);
             // Dropping the handles aborts any sub-agent still running.
             self.subagent_handles.clear();
         }
         result
+    }
+
+    /// Announce why a run or turn ended in an error. Sub-agents report through their own
+    /// `subagent_error` event, and an interruption has its own event.
+    fn report_failure(&self, error: &ReactError) {
+        if self.delegation_depth == 0 && !matches!(error, ReactError::Interrupted) {
+            self.emit_event(Event::error(
+                error.code().to_string(),
+                error.report_message(),
+            ));
+        }
     }
 
     async fn run_inner(&mut self, initial_prompt: String) -> Result<String, ReactError> {
@@ -948,6 +998,9 @@ impl<M: Model + 'static> ReactLoop<M> {
             .run_turn_inner(prompt, images, shutdown_rx)
             .instrument(span)
             .await;
+        if let Err(e) = &result {
+            self.report_failure(e);
+        }
         if !matches!(result, Ok(LoopDecision::Complete(_))) {
             // Dropping the handles aborts any sub-agent still running.
             self.subagent_handles.clear();
@@ -1035,6 +1088,7 @@ impl<M: Model + 'static> ReactLoop<M> {
             });
         }
 
+        self.announce_context_level();
         if self.conversation.warning_level() != crate::context::WarningLevel::Ok {
             self.emit_log(
                 crate::events::LogLevel::Warn,
@@ -1052,6 +1106,31 @@ impl<M: Model + 'static> ReactLoop<M> {
 
         self.auto_compact().await;
         Ok(())
+    }
+
+    /// Announce a context warning when usage first reaches a level. Sub-agents stay quiet:
+    /// their context is not the one the user is looking at.
+    fn announce_context_level(&mut self) {
+        let level = match self.conversation.warning_level() {
+            crate::context::WarningLevel::Ok => None,
+            crate::context::WarningLevel::Warning => Some(ContextWarningLevel::Warning),
+            crate::context::WarningLevel::Critical | crate::context::WarningLevel::Exceeded => {
+                Some(ContextWarningLevel::Critical)
+            }
+        };
+        if let Some(level) = level
+            && Some(level) > self.context_warned
+            && self.delegation_depth == 0
+        {
+            self.emit_event(Event::context_warning(ContextWarning {
+                level,
+                used_tokens: self.conversation.estimated_tokens(),
+                max_tokens: self.conversation.cap().max_tokens,
+                ts: current_timestamp(),
+            }));
+        }
+        // A lower level (after compaction) re-arms the warning.
+        self.context_warned = level;
     }
 
     /// Create a shutdown channel for a turn and return the sender to the caller.
@@ -1112,6 +1191,7 @@ impl<M: Model + 'static> ReactLoop<M> {
                 stop_reason: Some(call.stop_reason.to_string()),
                 error: None,
                 retried: false,
+                retry_limit: None,
                 ts: current_timestamp(),
             }));
         }
@@ -1638,6 +1718,8 @@ impl<M: Model + 'static> ReactLoop<M> {
             stop_reason: None,
             error: Some(error.to_string()),
             retried,
+            retry_limit: (retried && !matches!(error, ModelError::ContextLengthExceeded(_)))
+                .then_some(self.config.retry_policy.max_retries),
             ts: current_timestamp(),
         }));
     }
@@ -2370,6 +2452,120 @@ mod tests {
             ReactError::Model(ModelError::ContextLengthExceeded(_))
         ));
         assert_eq!(loop_.retries, 0);
+    }
+
+    #[tokio::test]
+    async fn retries_are_announced_with_their_limit() {
+        let model = MockModel::frontier("m");
+        model.push_responses(vec![
+            MockModel::rate_limit_error(0),
+            MockModel::rate_limit_error(0),
+            MockModel::text_response("ok"),
+        ]);
+        let mut loop_ = make_loop(model, ToolRegistry::new());
+        let mut events = loop_.event_tx().subscribe();
+
+        run_one(&mut loop_, "go").await.unwrap();
+
+        let mut retries = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let Event::ModelCall(call) = event
+                && call.retried
+            {
+                retries.push((call.attempt, call.retry_limit));
+            }
+        }
+        assert_eq!(retries, vec![(0, Some(3)), (1, Some(3))]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_turn_emits_an_error_event_once() {
+        let model = MockModel::frontier("m");
+        model.push_response(MockModel::context_length_error("too big"));
+        let mut loop_ = make_loop(model, ToolRegistry::new());
+        let mut events = loop_.event_tx().subscribe();
+
+        run_one(&mut loop_, "go").await.unwrap_err();
+
+        let mut errors = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let Event::Error(e) = event {
+                errors.push(e.code);
+            }
+        }
+        assert_eq!(errors, vec!["model_error".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn sub_agent_failures_and_interruptions_do_not_emit_error_events() {
+        let model = MockModel::frontier("m");
+        model.push_response(MockModel::context_length_error("too big"));
+        let mut loop_ = make_loop(model, ToolRegistry::new()).with_delegation_depth(1);
+        let mut events = loop_.event_tx().subscribe();
+        run_one(&mut loop_, "go").await.unwrap_err();
+        loop_.report_failure(&ReactError::Interrupted);
+        loop_.delegation_depth = 0;
+        loop_.report_failure(&ReactError::Interrupted);
+        assert!(
+            !std::iter::from_fn(|| events.try_recv().ok()).any(|e| matches!(e, Event::Error(_)))
+        );
+    }
+
+    #[test]
+    fn context_cap_errors_say_what_to_do_next() {
+        let cap = crate::context::cap::ContextCapError {
+            estimated: 9_000,
+            cap: 8_000,
+            input: 8_500,
+            output: 500,
+            cost: 0.0,
+        };
+        let err = ReactError::ContextCap(cap);
+        assert_eq!(err.code(), "context_cap_exceeded");
+        let message = err.report_message();
+        assert!(
+            message.contains("9000 tokens > cap 8000 tokens"),
+            "{message}"
+        );
+        assert!(message.contains("/compact") && message.contains("[context] cap"));
+        assert_eq!(
+            ReactError::Stopped { reason: "x".into() }.report_message(),
+            "loop stopped: x"
+        );
+    }
+
+    #[tokio::test]
+    async fn context_warnings_are_announced_once_per_level_and_not_by_sub_agents() {
+        let model = MockModel::frontier("m");
+        let capabilities = model.capabilities().clone();
+        let mut loop_ = make_loop(model, ToolRegistry::new());
+        loop_.conversation =
+            Conversation::new("system".into(), ContextCap::new(1000), capabilities);
+        let mut events = loop_.event_tx().subscribe();
+        while loop_.conversation.warning_level() == crate::context::WarningLevel::Ok {
+            loop_
+                .conversation
+                .add_user_message("word ".repeat(8))
+                .unwrap();
+        }
+
+        loop_.announce_context_level();
+        loop_.announce_context_level();
+        let warnings: Vec<_> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|e| match e {
+                Event::ContextWarning(w) => Some(w),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].level, ContextWarningLevel::Warning);
+        assert_eq!(warnings[0].max_tokens, 1000);
+        assert!(warnings[0].used_tokens >= 850);
+
+        loop_.context_warned = None;
+        loop_.delegation_depth = 1;
+        loop_.announce_context_level();
+        assert!(events.try_recv().is_err());
     }
 
     #[tokio::test]

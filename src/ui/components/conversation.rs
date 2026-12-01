@@ -9,7 +9,10 @@
 
 use super::ListHits;
 use super::diff_view;
-use crate::events::{Event, FileDiff, Message, MessageRole, ToolCall, ToolCallStatus, ToolResult};
+use crate::events::{
+    CompactionEvent, CompactionStrategy, ContextWarning, ContextWarningLevel, Event, FileDiff,
+    Message, MessageRole, ModelCall, SubAgentError, ToolCall, ToolCallStatus, ToolResult,
+};
 #[cfg(feature = "markdown")]
 use crate::ui::components::markdown::{RenderMode, render_markdown};
 use crate::ui::theme::{SemanticRole, Theme};
@@ -45,7 +48,54 @@ const THINKING_ROWS: usize = 40;
 /// Thinking rows start under the chip, like tool call rows do.
 const THINKING_INDENT: &str = "  │ ";
 
-/// How thinking blocks appear above the assistant text (`[ui] show_thinking`).
+/// Characters of a retry's reason shown in its notice; the Logs panel keeps the full text.
+const RETRY_REASON_CHARS: usize = 160;
+
+/// What a notice reports; sets its glyph and color.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoticeKind {
+    Error,
+    ContextWarning,
+    Retry,
+    Cancelled,
+    Compaction,
+    SubAgentDone,
+    SubAgentStopped,
+    SubAgentFailed,
+}
+
+impl NoticeKind {
+    /// The glyph carries the meaning; color only reinforces it.
+    fn glyph(self) -> &'static str {
+        match self {
+            Self::Error | Self::SubAgentFailed => "✗",
+            Self::ContextWarning | Self::SubAgentStopped => "⚠",
+            Self::Retry => "⟳",
+            Self::Cancelled => "■",
+            Self::Compaction => "⇄",
+            Self::SubAgentDone => "✓",
+        }
+    }
+
+    fn role(self) -> SemanticRole {
+        match self {
+            Self::Error | Self::SubAgentFailed => SemanticRole::Error,
+            Self::ContextWarning | Self::SubAgentStopped => SemanticRole::Warn,
+            Self::Retry => SemanticRole::Pending,
+            Self::SubAgentDone => SemanticRole::Ok,
+            Self::Cancelled | Self::Compaction => SemanticRole::CanvasMuted,
+        }
+    }
+}
+
+/// A muted one-row note between messages; its text wraps like a message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    kind: NoticeKind,
+    text: String,
+}
+
+/// How a thinking block appears above the assistant text (`[ui] show_thinking`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ShowThinking {
     /// One `▶ thinking · N words` row; click or `Enter` expands it.
@@ -88,6 +138,8 @@ pub struct RenderedMessage {
     pub thinking_open: Option<bool>,
     /// Built from `thinking` events; the final `message` event replaces it.
     pub thinking_pending: bool,
+    /// Set when this item is a notice rather than a message; `message.content` repeats its text.
+    pub notice: Option<Notice>,
 }
 
 /// A tool call being rendered.
@@ -194,22 +246,39 @@ impl ConversationPane {
     /// the thinking each assistant message carries).
     pub fn load_history(&mut self, messages: &[Message]) {
         for msg in messages {
-            let shown = match msg.role {
-                MessageRole::User => true,
-                MessageRole::Assistant => {
-                    !msg.content.is_empty()
-                        || msg
-                            .thinking
-                            .as_deref()
-                            .is_some_and(|t| !t.trim().is_empty())
-                }
-                MessageRole::System | MessageRole::Tool => false,
-            };
-            if shown {
-                self.add_message(msg.clone());
+            self.load_message(msg);
+        }
+        self.scroll_to_bottom();
+    }
+
+    /// Rebuild the pane from a resumed session's logged events: messages as in
+    /// [`load_history`](Self::load_history), plus the notices (errors, retries, compaction…)
+    /// at the points where they happened. Other events are ignored.
+    pub fn load_events(&mut self, events: &[Event]) {
+        for event in events {
+            match event {
+                Event::Message(msg) => self.load_message(msg),
+                other => self.add_notice(other),
             }
         }
         self.scroll_to_bottom();
+    }
+
+    fn load_message(&mut self, msg: &Message) {
+        let shown = match msg.role {
+            MessageRole::User => true,
+            MessageRole::Assistant => {
+                !msg.content.is_empty()
+                    || msg
+                        .thinking
+                        .as_deref()
+                        .is_some_and(|t| !t.trim().is_empty())
+            }
+            MessageRole::System | MessageRole::Tool => false,
+        };
+        if shown {
+            self.add_message(msg.clone());
+        }
     }
 
     /// Set the markdown render mode (feature-gated).
@@ -236,8 +305,18 @@ impl ConversationPane {
             Event::Token(token) => self.append_token(&token.delta),
             Event::Thinking(thinking) => self.append_thinking(&thinking.content, thinking.ts),
             // A retried attempt starts over, so its partial thinking is dropped.
-            Event::ModelCall(call) if call.retried => self.drop_pending_thinking(),
-            Event::Interrupted(_) | Event::Error(_) => self.settle_pending_thinking(),
+            Event::ModelCall(call) if call.retried => {
+                self.drop_pending_thinking();
+                self.add_notice(event);
+            }
+            Event::Interrupted(_) | Event::Error(_) => {
+                self.settle_pending_thinking();
+                self.add_notice(event);
+            }
+            Event::Compaction(_)
+            | Event::ContextWarning(_)
+            | Event::SubAgentComplete(_)
+            | Event::SubAgentError(_) => self.add_notice(event),
             Event::ToolCall(call) => self.add_or_update_tool_call(call.clone()),
             Event::ToolResult(result) => self.add_tool_result(result.clone()),
             Event::Diff(event) => self.attach_diff(&event.id, event.diff.clone()),
@@ -245,6 +324,59 @@ impl ConversationPane {
                 // Could add system messages to conversation
             }
             _ => {}
+        }
+    }
+
+    /// Index of the newest item that is a message rather than a notice. Streaming text, tool
+    /// calls and results belong to it even when a notice arrived after it.
+    fn last_message_index(&self) -> Option<usize> {
+        self.messages.iter().rposition(|m| m.notice.is_none())
+    }
+
+    /// Show the notice an event stands for, if it stands for one. Consecutive retries of a
+    /// call update one row, and a repeated cancellation shows once.
+    fn add_notice(&mut self, event: &Event) {
+        let Some((kind, text)) = notice_for(event) else {
+            return;
+        };
+        if let Some(last) = self.messages.back_mut()
+            && let Some(notice) = &mut last.notice
+            && notice.kind == kind
+        {
+            match kind {
+                NoticeKind::Retry => {
+                    last.message.content.clone_from(&text);
+                    notice.text = text;
+                    return;
+                }
+                NoticeKind::Cancelled => return,
+                _ => {}
+            }
+        }
+        self.messages.push_back(RenderedMessage {
+            message: Message {
+                role: MessageRole::System,
+                content: text.clone(),
+                tool_calls: None,
+                tool_call_id: None,
+                ts: 0,
+                thinking: None,
+                extras: Default::default(),
+            },
+            tool_calls: Vec::new(),
+            tool_results: Vec::new(),
+            is_streaming: false,
+            stream_cursor_pos: 0,
+            last_update: Instant::now(),
+            thinking_open: None,
+            thinking_pending: false,
+            notice: Some(Notice { kind, text }),
+        });
+        if self.messages.len() > MAX_MESSAGES {
+            self.messages.pop_front();
+        }
+        if self.auto_scroll {
+            self.scroll_to_bottom();
         }
     }
 
@@ -260,11 +392,13 @@ impl ConversationPane {
             last_update: Instant::now(),
             thinking_open: None,
             thinking_pending: false,
+            notice: None,
         };
 
         if rendered.message.role == MessageRole::Assistant
-            && self.messages.back().is_some_and(|m| m.thinking_pending)
-            && let Some(pending) = self.messages.pop_back()
+            && let Some(idx) = self.last_message_index()
+            && self.messages[idx].thinking_pending
+            && let Some(pending) = self.messages.remove(idx)
         {
             rendered.thinking_open = pending.thinking_open;
         }
@@ -284,7 +418,8 @@ impl ConversationPane {
         if self.show_thinking == ShowThinking::Hidden || delta.is_empty() {
             return;
         }
-        match self.messages.back_mut() {
+        let last_message = self.last_message_index();
+        match last_message.and_then(|i| self.messages.get_mut(i)) {
             Some(last) if last.thinking_pending => {
                 last.message
                     .thinking
@@ -310,6 +445,7 @@ impl ConversationPane {
                     last_update: Instant::now(),
                     thinking_open: None,
                     thinking_pending: true,
+                    notice: None,
                 });
                 if self.messages.len() > MAX_MESSAGES {
                     self.messages.pop_front();
@@ -323,21 +459,24 @@ impl ConversationPane {
 
     /// Remove the block of an attempt that is being retried.
     fn drop_pending_thinking(&mut self) {
-        if self.messages.back().is_some_and(|m| m.thinking_pending) {
-            self.messages.pop_back();
+        if let Some(idx) = self.last_message_index()
+            && self.messages[idx].thinking_pending
+        {
+            self.messages.remove(idx);
         }
     }
 
     /// The turn ended without a final message: keep what streamed, but it is no longer live.
     fn settle_pending_thinking(&mut self) {
-        if let Some(last) = self.messages.back_mut() {
-            last.thinking_pending = false;
+        if let Some(idx) = self.last_message_index() {
+            self.messages[idx].thinking_pending = false;
         }
     }
 
     /// Append a streaming token delta to the last assistant message.
     fn append_token(&mut self, delta: &str) {
-        if let Some(last) = self.messages.back_mut()
+        if let Some(idx) = self.last_message_index()
+            && let Some(last) = self.messages.get_mut(idx)
             && last.message.role == MessageRole::Assistant
         {
             last.message.content.push_str(delta);
@@ -349,7 +488,8 @@ impl ConversationPane {
 
     /// Add or update a tool call.
     fn add_or_update_tool_call(&mut self, call: ToolCall) {
-        if let Some(last) = self.messages.back_mut()
+        if let Some(idx) = self.last_message_index()
+            && let Some(last) = self.messages.get_mut(idx)
             && last.message.role == MessageRole::Assistant
         {
             // Find existing tool call or add new
@@ -391,7 +531,8 @@ impl ConversationPane {
 
     /// Add a tool result.
     fn add_tool_result(&mut self, result: ToolResult) {
-        if let Some(last) = self.messages.back_mut()
+        if let Some(idx) = self.last_message_index()
+            && let Some(last) = self.messages.get_mut(idx)
             && last.message.role == MessageRole::Assistant
         {
             last.tool_results.push(RenderedToolResult {
@@ -691,6 +832,13 @@ impl ConversationPane {
     /// Render a single message as a ListItem, plus the item-relative lines of its
     /// tool call/result headers as `(line, is_call, index)` for mouse hit-testing.
     fn render_message(&self, idx: usize, msg: &RenderedMessage, width: usize) -> MessageItem<'_> {
+        if let Some(notice) = &msg.notice {
+            return (
+                ListItem::new(self.notice_rows(notice, width))
+                    .style(self.theme.style(SemanticRole::CanvasBg)),
+                Vec::new(),
+            );
+        }
         let mut lines = Vec::new();
         let mut headers = Vec::new();
 
@@ -881,6 +1029,24 @@ impl ConversationPane {
                 self.theme.style(SemanticRole::CanvasFg),
             ))]
         }
+    }
+
+    /// A notice: its glyph, then the text wrapped under it. Errors keep the error color so
+    /// they stand out; every other notice is muted.
+    fn notice_rows(&self, notice: &Notice, width: usize) -> Vec<Line<'static>> {
+        let text_role = if matches!(notice.kind, NoticeKind::Error | NoticeKind::SubAgentFailed) {
+            SemanticRole::Error
+        } else {
+            SemanticRole::CanvasMuted
+        };
+        let glyph = Span::styled(notice.kind.glyph(), self.theme.style(notice.kind.role()));
+        let hang = glyph.width() + 1;
+        let line = Line::from(vec![
+            glyph,
+            Span::raw(" "),
+            Span::styled(notice.text.clone(), self.theme.style(text_role)),
+        ]);
+        super::wrap_line(line, width, 2, hang)
     }
 
     /// The thinking block of an assistant message: a header row, plus the text while open.
@@ -1114,6 +1280,101 @@ fn thinking_text(msg: &RenderedMessage) -> Option<&str> {
 /// Whether a message's thinking block is open: the user's choice, else the configured default.
 fn thinking_is_open(msg: &RenderedMessage, mode: ShowThinking) -> bool {
     msg.thinking_open.unwrap_or(mode == ShowThinking::Expanded)
+}
+
+/// What an event shows as a notice, if anything. Token counts are the harness's estimates.
+fn notice_for(event: &Event) -> Option<(NoticeKind, String)> {
+    Some(match event {
+        Event::Error(e) => (
+            NoticeKind::Error,
+            format!("{} — {}", e.code, one_line(&e.message, None)),
+        ),
+        Event::Interrupted(_) => (NoticeKind::Cancelled, "Turn cancelled".to_string()),
+        Event::ModelCall(call) if call.retried => (NoticeKind::Retry, retry_text(call)),
+        Event::ContextWarning(w) => (NoticeKind::ContextWarning, context_text(w)),
+        Event::Compaction(c) => (NoticeKind::Compaction, compaction_text(c)),
+        Event::SubAgentComplete(c) => (
+            if c.result.ok {
+                NoticeKind::SubAgentDone
+            } else {
+                NoticeKind::SubAgentStopped
+            },
+            format!("{} · see FleetView", one_line(&c.summary, None)),
+        ),
+        Event::SubAgentError(e) => (NoticeKind::SubAgentFailed, subagent_error_text(e)),
+        _ => return None,
+    })
+}
+
+fn retry_text(call: &ModelCall) -> String {
+    let reason = call
+        .error
+        .as_deref()
+        .map(|e| one_line(e, Some(RETRY_REASON_CHARS)))
+        .filter(|r| !r.is_empty());
+    let head = match call.retry_limit {
+        Some(max) => format!("Retry {}/{max}", call.attempt + 1),
+        None => "Retrying".to_string(),
+    };
+    match reason {
+        Some(reason) => format!("{head}: {reason}"),
+        None => head,
+    }
+}
+
+fn context_text(w: &ContextWarning) -> String {
+    let pct = (w.used_tokens * 100).checked_div(w.max_tokens).unwrap_or(0);
+    let lead = match w.level {
+        ContextWarningLevel::Warning => "Context nearly full",
+        ContextWarningLevel::Critical => "Context almost out",
+    };
+    format!(
+        "{lead}: {pct}% (about {} of {} tokens, estimated) · /compact frees space",
+        tokens_short(w.used_tokens),
+        tokens_short(w.max_tokens)
+    )
+}
+
+fn compaction_text(c: &CompactionEvent) -> String {
+    let (before, after) = (tokens_short(c.tokens_before), tokens_short(c.tokens_after));
+    if c.strategy == CompactionStrategy::Prune {
+        return format!("Pruned old tool output {before} → {after} tokens (estimated)");
+    }
+    let n = c.messages_removed;
+    let unit = if n == 1 { "message" } else { "messages" };
+    format!("Compacted {before} → {after} tokens ({n} {unit} summarized, estimated)")
+}
+
+fn subagent_error_text(e: &SubAgentError) -> String {
+    format!(
+        "Sub-agent '{}' failed ({}): {} · see FleetView",
+        e.subagent_id,
+        e.code,
+        one_line(&e.message, None)
+    )
+}
+
+/// `820`, `8.2k`, `82k`.
+fn tokens_short(n: usize) -> String {
+    match n {
+        0..1_000 => n.to_string(),
+        1_000..10_000 => format!("{:.1}k", n as f64 / 1_000.0),
+        _ => format!("{}k", (n + 500) / 1_000),
+    }
+}
+
+/// Notice text on one logical row: control characters become `·` and whitespace runs one
+/// space. A `limit` cuts at that many characters with an explicit `…`.
+fn one_line(text: &str, limit: Option<usize>) -> String {
+    let cleaned = diff_view::clean(&text.replace(['\n', '\r'], " "));
+    let joined = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    match limit {
+        Some(max) if joined.chars().count() > max => {
+            let cut: String = joined.chars().take(max).collect();
+            format!("{}…", cut.trim_end())
+        }
+        _ => joined,
+    }
 }
 
 /// Wrap a message's lines to `width` cells. With `chip`, the first line starts with a role
@@ -1820,9 +2081,11 @@ mod tests {
                 stop_reason: None,
                 error: Some("stream interrupted".to_string()),
                 retried: true,
+                retry_limit: Some(3),
                 ts: 1,
             }));
-            assert!(pane.is_empty());
+            // Only the retry notice is left; the partial block is gone.
+            assert!(pane.messages.iter().all(|m| m.notice.is_some()));
         }
 
         #[test]
@@ -1879,6 +2142,319 @@ mod tests {
             hidden.set_show_thinking(ShowThinking::Hidden);
             hidden.load_history(&history);
             assert!(!text(&mut hidden, 80, 24).contains("thinking"));
+        }
+    }
+
+    mod notices {
+        use super::*;
+        use crate::events::{
+            CompactionTrigger, ErrorEvent, Interrupted, ModelCall, SubAgentComplete, SubAgentError,
+        };
+
+        fn screen(pane: &mut ConversationPane, w: u16, h: u16) -> Vec<String> {
+            let area = RRect::new(0, 0, w, h);
+            let mut buf = Buffer::empty(area);
+            pane.render(area, &mut buf);
+            (0..h)
+                .map(|y| {
+                    (0..w)
+                        .map(|x| buf[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                        .trim_end()
+                        .to_string()
+                })
+                .collect()
+        }
+
+        fn text(pane: &mut ConversationPane, w: u16, h: u16) -> String {
+            screen(pane, w, h).join("\n")
+        }
+
+        fn error(code: &str, message: &str) -> Event {
+            Event::Error(ErrorEvent {
+                code: code.to_string(),
+                message: message.to_string(),
+            })
+        }
+
+        fn failed_call(attempt: usize, retry_limit: Option<usize>, reason: &str) -> Event {
+            Event::ModelCall(ModelCall {
+                iteration: 0,
+                attempt,
+                model: "m".to_string(),
+                ttft_ms: None,
+                total_ms: 5,
+                usage: None,
+                usage_estimated: false,
+                cost_usd: None,
+                stop_reason: None,
+                error: Some(reason.to_string()),
+                retried: true,
+                retry_limit,
+                ts: 1,
+            })
+        }
+
+        fn compaction(strategy: CompactionStrategy, before: usize, after: usize) -> Event {
+            Event::Compaction(CompactionEvent {
+                trigger: CompactionTrigger::Auto,
+                strategy,
+                tokens_before: before,
+                tokens_after: after,
+                messages_removed: 12,
+                turns_summarized: 3,
+                native_provider: None,
+                summary: String::new(),
+                ts: 1,
+            })
+        }
+
+        fn tool_result(id: &str) -> ToolResult {
+            ToolResult {
+                id: id.to_string(),
+                name: "read".to_string(),
+                args: serde_json::json!({}),
+                output: "ok".to_string(),
+                ok: true,
+                duration_ms: 1,
+                truncated: false,
+                exit_code: None,
+                timed_out: false,
+                cancelled: false,
+                images: Vec::new(),
+            }
+        }
+
+        fn only_notice(event: Event) -> (NoticeKind, String) {
+            let mut pane = ConversationPane::new(Theme::default_dark());
+            pane.handle_event(&event);
+            assert_eq!(pane.len(), 1);
+            let notice = pane.messages[0].notice.clone().expect("a notice");
+            (notice.kind, notice.text)
+        }
+
+        #[test]
+        fn an_error_shows_its_code_and_message_without_cutting_it() {
+            let long = "estimated 9000 tokens > cap 8000 tokens ".repeat(4);
+            let mut pane = ConversationPane::new(Theme::default_dark());
+            pane.handle_event(&error("context_cap_exceeded", &long));
+            let rows = screen(&mut pane, 50, 12);
+            let shown = rows.join("\n");
+            assert!(
+                shown.contains("✗ context_cap_exceeded — estimated 9000"),
+                "{shown}"
+            );
+            // Wrapped rows hang under the glyph, and the whole message is there.
+            assert_eq!(shown.matches("tokens").count(), 8, "{shown}");
+            assert!(rows.iter().all(|r| r.chars().count() <= 50));
+        }
+
+        #[test]
+        fn a_context_warning_reports_the_percentage_as_an_estimate() {
+            let (kind, text) = only_notice(Event::ContextWarning(ContextWarning {
+                level: ContextWarningLevel::Warning,
+                used_tokens: 7_000,
+                max_tokens: 8_000,
+                ts: 1,
+            }));
+            assert_eq!(kind, NoticeKind::ContextWarning);
+            assert_eq!(
+                text,
+                "Context nearly full: 87% (about 7.0k of 8.0k tokens, estimated) · /compact frees space"
+            );
+            let (_, critical) = only_notice(Event::ContextWarning(ContextWarning {
+                level: ContextWarningLevel::Critical,
+                used_tokens: 7_700,
+                max_tokens: 8_000,
+                ts: 1,
+            }));
+            assert!(
+                critical.starts_with("Context almost out: 96%"),
+                "{critical}"
+            );
+        }
+
+        #[test]
+        fn consecutive_retries_update_one_row() {
+            let mut pane = ConversationPane::new(Theme::default_dark());
+            pane.handle_event(&failed_call(0, Some(3), "429 rate limited"));
+            assert_eq!(
+                pane.messages[0].notice.as_ref().unwrap().text,
+                "Retry 1/3: 429 rate limited"
+            );
+            pane.handle_event(&failed_call(1, Some(3), "429 rate limited"));
+            pane.handle_event(&failed_call(2, Some(3), "503 overloaded"));
+            assert_eq!(pane.len(), 1);
+            let shown = text(&mut pane, 80, 6);
+            assert!(shown.contains("⟳ Retry 3/3: 503 overloaded"), "{shown}");
+
+            // A later, separate call gets its own row.
+            pane.handle_event(&Event::Message(Message {
+                role: MessageRole::Assistant,
+                content: "done".to_string(),
+                tool_calls: None,
+                tool_call_id: None,
+                ts: 2,
+                thinking: None,
+                extras: Default::default(),
+            }));
+            pane.handle_event(&failed_call(0, Some(3), "timeout"));
+            assert_eq!(pane.len(), 3);
+        }
+
+        #[test]
+        fn a_context_overflow_retry_has_no_count_and_long_reasons_are_cut_visibly() {
+            let (kind, text) = only_notice(failed_call(0, None, "context length exceeded"));
+            assert_eq!(
+                (kind, text.as_str()),
+                (NoticeKind::Retry, "Retrying: context length exceeded")
+            );
+            let (_, long) = only_notice(failed_call(0, Some(3), &"x ".repeat(300)));
+            assert!(long.ends_with('…'), "{long}");
+            assert!(long.chars().count() < 200);
+        }
+
+        #[test]
+        fn an_interruption_shows_once_even_when_reported_twice() {
+            let mut pane = ConversationPane::new(Theme::default_dark());
+            for user_initiated in [false, true] {
+                pane.handle_event(&Event::Interrupted(Interrupted { user_initiated }));
+            }
+            assert_eq!(pane.len(), 1);
+            assert!(text(&mut pane, 60, 5).contains("■ Turn cancelled"));
+        }
+
+        #[test]
+        fn compaction_shows_before_and_after_tokens_as_an_estimate() {
+            let (kind, text) = only_notice(compaction(CompactionStrategy::Agentic, 82_300, 14_000));
+            assert_eq!(kind, NoticeKind::Compaction);
+            assert_eq!(
+                text,
+                "Compacted 82k → 14k tokens (12 messages summarized, estimated)"
+            );
+            let (_, pruned) = only_notice(compaction(CompactionStrategy::Prune, 900, 8_200));
+            assert_eq!(
+                pruned,
+                "Pruned old tool output 900 → 8.2k tokens (estimated)"
+            );
+            let mut pane = ConversationPane::new(Theme::default_dark());
+            pane.handle_event(&compaction(CompactionStrategy::Basic, 82_000, 14_000));
+            assert!(text_of(&mut pane).contains("⇄ Compacted 82k → 14k"));
+        }
+
+        fn text_of(pane: &mut ConversationPane) -> String {
+            text(pane, 100, 5)
+        }
+
+        #[test]
+        fn sub_agent_outcomes_point_to_the_fleet_view() {
+            let complete = |ok: bool| {
+                Event::SubAgentComplete(SubAgentComplete {
+                    subagent_id: "sa-1".to_string(),
+                    todo_id: "t".to_string(),
+                    summary: "Sub-agent 'sa-1' completed".to_string(),
+                    tokens_used: 10,
+                    result: ToolResult {
+                        ok,
+                        ..tool_result("r")
+                    },
+                    ts: 1,
+                })
+            };
+            let (kind, text) = only_notice(complete(true));
+            assert_eq!(kind, NoticeKind::SubAgentDone);
+            assert_eq!(text, "Sub-agent 'sa-1' completed · see FleetView");
+            assert_eq!(only_notice(complete(false)).0, NoticeKind::SubAgentStopped);
+
+            let (kind, text) = only_notice(Event::SubAgentError(SubAgentError {
+                subagent_id: "sa-2".to_string(),
+                code: "execution_failed".to_string(),
+                message: "model error".to_string(),
+                ts: 1,
+            }));
+            assert_eq!(kind, NoticeKind::SubAgentFailed);
+            assert_eq!(
+                text,
+                "Sub-agent 'sa-2' failed (execution_failed): model error · see FleetView"
+            );
+        }
+
+        #[test]
+        fn a_notice_between_a_tool_call_and_its_result_does_not_orphan_the_result() {
+            let mut pane = ConversationPane::new(Theme::default_dark());
+            pane.handle_event(&Event::Message(Message {
+                role: MessageRole::Assistant,
+                content: "reading".to_string(),
+                tool_calls: None,
+                tool_call_id: None,
+                ts: 1,
+                thinking: None,
+                extras: Default::default(),
+            }));
+            pane.handle_event(&Event::ToolCall(ToolCall {
+                id: "c1".to_string(),
+                name: "read".to_string(),
+                args: serde_json::json!({}),
+                status: ToolCallStatus::Pending,
+            }));
+            pane.handle_event(&Event::SubAgentError(SubAgentError {
+                subagent_id: "sa".to_string(),
+                code: "aborted".to_string(),
+                message: "stopped".to_string(),
+                ts: 1,
+            }));
+            pane.handle_event(&Event::ToolResult(tool_result("c1")));
+            assert_eq!(pane.len(), 2);
+            assert_eq!(pane.messages[0].tool_results.len(), 1);
+        }
+
+        #[test]
+        fn control_characters_and_line_breaks_are_flattened() {
+            let (_, text) = only_notice(error("tool_error", "bad\u{1b}[31m\ninput\t\there"));
+            assert_eq!(text, "tool_error — bad·[31m input here");
+        }
+
+        #[test]
+        fn a_resumed_session_rebuilds_notices_in_place() {
+            let user = Message {
+                role: MessageRole::User,
+                content: "go".to_string(),
+                tool_calls: None,
+                tool_call_id: None,
+                ts: 1,
+                thinking: None,
+                extras: Default::default(),
+            };
+            let events = [
+                Event::Message(user),
+                failed_call(0, Some(3), "429"),
+                Event::Token(crate::events::Token {
+                    delta: "ignored".to_string(),
+                    ts: 1,
+                }),
+                compaction(CompactionStrategy::Agentic, 9_000, 2_000),
+                error("model_error", "provider down"),
+                Event::Interrupted(Interrupted {
+                    user_initiated: false,
+                }),
+                Event::Interrupted(Interrupted {
+                    user_initiated: true,
+                }),
+            ];
+            let mut pane = ConversationPane::new(Theme::default_dark());
+            pane.load_events(&events);
+            assert_eq!(pane.len(), 5);
+            let shown = text(&mut pane, 80, 12);
+            let at = |needle: &str| {
+                shown
+                    .find(needle)
+                    .unwrap_or_else(|| panic!("{needle}: {shown}"))
+            };
+            assert!(at("user") < at("⟳ Retry 1/3") && at("⟳ Retry 1/3") < at("⇄ Compacted"));
+            assert!(
+                at("⇄ Compacted") < at("✗ model_error")
+                    && at("✗ model_error") < at("■ Turn cancelled")
+            );
         }
     }
 }

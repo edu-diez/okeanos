@@ -2,7 +2,7 @@
 
 Where okeanos is, how work is organized, and what is next. For the full release history see [CHANGELOG.md](../CHANGELOG.md); for requirements see [design/product-spec.md](design/product-spec.md).
 
-**Current version:** `0.31.0` (pre-1.0: any minor release may contain breaking changes).
+**Current version:** `0.32.0` (pre-1.0: any minor release may contain breaking changes).
 
 ## How we work
 
@@ -58,10 +58,11 @@ Where okeanos is, how work is organized, and what is next. For the full release 
 | 0.29.0 | — | TUI usability pass: slash commands in the prompt, `/model` picker and `/provider`, prompt history, "Jump to latest", wrapped conversation and logs, one-row status bar with MCP chip, consistent pane layout |
 | 0.30.0 | M40 | File edits as diffs: `Tool::preview` for `edit`/`write`/`delete`, `diff` on `approval_request` and a `diff` event, diff rows in the conversation and a scrollable diff in the approval modal, `diff_add`/`diff_remove` theme tokens |
 | 0.31.0 | M41 | Thinking blocks in the conversation (`[ui] show_thinking`: collapsed, expanded, hidden), live while the model thinks, rebuilt from `Message.thinking` on `--resume` (which now repaints the pane) |
+| 0.32.0 | M43 | Inline notices in the conversation: errors (every failed run or turn now emits an `error` event), context warnings (new `context_warning` event), retries, cancellation, compaction and sub-agent outcomes, rebuilt on `--resume` |
 
 ## Next
 
-Planned conversation-pane content, in suggested order (M40 shipped in 0.30.0, M41 in 0.31.0). The gap today: the pane renders user and assistant messages, thinking, tool calls and results (arguments as JSON, output cut at 30 lines), and nothing else. Questions to the user and error/interruption/compaction notices are missing. Each milestone follows the usual rules: update `tui-design.md` (and `product-spec.md` with new `FR-*`, each mapped to a test) in the same change, keep headless/RPC event parity (tui-design §7), and finish with `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings` and `cargo test`. Visual changes need design review (AGENTS.md): settle the open questions below before coding.
+Planned conversation-pane content (M40 shipped in 0.30.0, M41 in 0.31.0, M43 in 0.32.0). The gap today: the pane renders user and assistant messages, thinking, notices, tool calls and results (arguments as JSON, output cut at 30 lines), and nothing else. Questions to the user are missing. The milestone follows the usual rules: update `tui-design.md` (and `product-spec.md` with new `FR-*`, each mapped to a test) in the same change, keep headless/RPC event parity (tui-design §7), and finish with `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings` and `cargo test`. Visual changes need design review (AGENTS.md): settle the open questions below before coding.
 
 ### M42: questions to the user
 
@@ -77,24 +78,7 @@ Planned conversation-pane content, in suggested order (M40 shipped in 0.30.0, M4
 
 **Open questions.** Multi-select support. Whether the composer stays usable while a question is open. Needs design review (new overlay).
 
-### M43: inline notices
-
-**Today.** `Event::Error`, `Interrupted`, `Compaction` and the retry flag on `ModelCall` have no handler in the conversation pane; only info logs reach the Logs panel. Verify which of them also surface elsewhere before starting.
-
-**Scope.** A muted, single-row notice kind in the conversation, with a glyph and text (never color-only):
-- `✗` error with its code and an actionable message (including the context-cap error; nothing truncated silently).
-- `⚠` context warning at ~10–15% remaining context.
-- `⟳` retry `n/m` with the reason.
-- `■` "Turn cancelled" for interruptions.
-- `⇄` compaction: "Compacted 82k → 14k tokens (N messages summarized)" (labelled as an estimate).
-- Sub-agent completion or failure, with a pointer to FleetView.
-The Logs panel keeps the verbose detail.
-
-**Acceptance.** One test per event. Notices wrap like messages. Resuming a session re-renders them from the logged events. No new events needed.
-
-**Open questions.** Whether consecutive retries collapse into one updating row.
-
-Suggested order: M43 (small and independent; M40 already introduced the shared diff rendering and theme tokens), then M42 (largest: new tool, events and RPC surface). Each can ship as its own minor version or share one.
+Suggested order: M42 next (largest: new tool, events and RPC surface). M43 shipped in 0.32.0 (the retries question was settled by collapsing consecutive retries of one call into one updating row; the context warning got its own `context_warning` event, since the loop only logged it).
 
 ## Not planned or deferred
 

@@ -270,6 +270,7 @@ mod tests {
                 stop_reason: None,
                 error: error.then(|| "boom".to_string()),
                 retried: error,
+                retry_limit: None,
                 ts: 1000,
             }),
         }
