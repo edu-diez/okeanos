@@ -56,6 +56,21 @@ pub struct SemanticColors {
     pub system: String,
     pub user: String,
     pub assistant: String,
+    /// Added lines in diffs (always paired with a `+` prefix).
+    #[serde(default = "default_diff_add")]
+    pub diff_add: String,
+    /// Removed lines in diffs (always paired with a `-` prefix).
+    #[serde(default = "default_diff_remove")]
+    pub diff_remove: String,
+}
+
+// Theme files written before diffs existed lack these tokens; the dark values keep them loadable.
+fn default_diff_add() -> String {
+    "#86efac".to_string()
+}
+
+fn default_diff_remove() -> String {
+    "#fca5a5".to_string()
 }
 
 /// Typography scales.
@@ -257,6 +272,8 @@ impl Theme {
             SemanticRole::System => &self.semantic.system,
             SemanticRole::User => &self.semantic.user,
             SemanticRole::Assistant => &self.semantic.assistant,
+            SemanticRole::DiffAdd => &self.semantic.diff_add,
+            SemanticRole::DiffRemove => &self.semantic.diff_remove,
             SemanticRole::CanvasBg => &self.canvas.bg,
             SemanticRole::CanvasFg => &self.canvas.fg,
             SemanticRole::CanvasMuted => &self.canvas.muted,
@@ -309,6 +326,10 @@ pub enum SemanticRole {
     System,
     User,
     Assistant,
+    /// Added lines in diffs.
+    DiffAdd,
+    /// Removed lines in diffs.
+    DiffRemove,
     CanvasBg,
     CanvasFg,
     CanvasMuted,
@@ -388,5 +409,37 @@ mod tests {
         assert_eq!(theme.semantic.ok, "#4ade80");
         assert_eq!(theme.semantic.error, "#f87171");
         assert_eq!(theme.semantic.tool, "#818cf8");
+    }
+
+    /// WCAG relative luminance contrast of two `#rrggbb` colors.
+    fn contrast(a: &str, b: &str) -> f64 {
+        fn luminance(hex: &str) -> f64 {
+            let v = u32::from_str_radix(hex.trim_start_matches('#'), 16).unwrap();
+            let channel = |shift: u32| {
+                let c = f64::from((v >> shift) & 0xFF) / 255.0;
+                if c <= 0.03928 {
+                    c / 12.92
+                } else {
+                    ((c + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+        }
+        let (la, lb) = (luminance(a), luminance(b));
+        (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+    }
+
+    #[test]
+    fn diff_tokens_meet_wcag_aa_on_both_canvases() {
+        for theme in [Theme::default_dark(), Theme::default_light()] {
+            for color in [&theme.semantic.diff_add, &theme.semantic.diff_remove] {
+                let ratio = contrast(color, &theme.canvas.bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{color} on {} is {ratio:.2}:1",
+                    theme.canvas.bg
+                );
+            }
+        }
     }
 }

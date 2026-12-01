@@ -3,11 +3,13 @@
 //! Category: Write (requires approval).
 //! Output is truncated to MAX_OUTPUT_BYTES.
 
+use crate::events::ChangeKind;
 use crate::tool::builtin::{MAX_OUTPUT_BYTES, fsio, truncate_output};
+use crate::tool::diff::{FileChange, Snapshot};
 use crate::tool::tool_trait::{Tool, ToolError, ToolExecutionResult, ToolSpec};
 use async_trait::async_trait;
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Built-in tool for writing file contents.
 #[derive(Debug, Default)]
@@ -44,23 +46,18 @@ impl Tool for WriteTool {
     }
 
     async fn execute(&self, args: Value) -> Result<ToolExecutionResult, ToolError> {
-        let path = args
-            .get("path")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| ToolError::InvalidArgs("missing required argument 'path'".into()))?;
-        let content = args
-            .get("content")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| ToolError::InvalidArgs("missing required argument 'content'".into()))?;
+        let plan = tokio::task::spawn_blocking(move || plan_write(&args))
+            .await
+            .map_err(|e| ToolError::ExecutionFailed(format!("write task failed: {e}")))??;
+        let WritePlan {
+            path,
+            content,
+            before: _,
+        } = plan;
 
-        let path = Path::new(path);
-        crate::tool::workspace::guard_write(path)?;
-        let write_path = path.to_path_buf();
+        let write_path = path.clone();
         let bytes = content.as_bytes().to_vec();
         tokio::task::spawn_blocking(move || {
-            if let Some(existing) = fsio::read_existing(&write_path)? {
-                fsio::check_unchanged(&write_path, &existing)?;
-            }
             fsio::atomic_write(&write_path, &bytes).map_err(|e| {
                 ToolError::ExecutionFailed(format!(
                     "failed to write '{}': {e}",
@@ -86,9 +83,58 @@ impl Tool for WriteTool {
         })
     }
 
+    fn preview(&self, args: &Value) -> Option<FileChange> {
+        let path = args.get("path").and_then(|v| v.as_str())?;
+        Some(match plan_write(args) {
+            Ok(plan) => FileChange::new(path, plan.before, Snapshot::Text(plan.content)),
+            Err(e) => FileChange::failed(path, ChangeKind::Create, e.to_string()),
+        })
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+}
+
+/// Validated `write` call: shared by `execute` and `preview`.
+struct WritePlan {
+    path: PathBuf,
+    content: String,
+    /// What the file holds now.
+    before: Snapshot,
+}
+
+/// Check a `write` call against the workspace roots and the stale-read guard (blocking).
+fn plan_write(args: &Value) -> Result<WritePlan, ToolError> {
+    let path = args
+        .get("path")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| ToolError::InvalidArgs("missing required argument 'path'".into()))?;
+    let content = args
+        .get("content")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| ToolError::InvalidArgs("missing required argument 'content'".into()))?;
+
+    let path = Path::new(path);
+    crate::tool::workspace::guard_write(path)?;
+    let before = match fsio::read_existing(path)? {
+        Some(existing) => {
+            fsio::check_unchanged(path, &existing)?;
+            match String::from_utf8(existing) {
+                Ok(text) => Snapshot::Text(text),
+                Err(e) => Snapshot::Opaque(format!(
+                    "binary or non-UTF-8 content ({} bytes) will be replaced",
+                    e.as_bytes().len()
+                )),
+            }
+        }
+        None => Snapshot::Absent,
+    };
+    Ok(WritePlan {
+        path: path.to_path_buf(),
+        content: content.to_string(),
+        before,
+    })
 }
 
 #[cfg(test)]
@@ -156,6 +202,37 @@ mod tests {
         assert!(!result.truncated);
         let content = fs::read_to_string(&file_path).unwrap();
         assert_eq!(content, "new content");
+    }
+
+    #[tokio::test]
+    async fn preview_equals_the_file_after_writing() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("w.txt");
+        fs::write(&path, "old\nline\n").unwrap();
+        let args = json!({"path": path.to_str().unwrap(), "content": "new\nline\n"});
+
+        let tool = WriteTool::new();
+        let change = tool.preview(&args).unwrap();
+        assert_eq!(change.kind, ChangeKind::Modify);
+        assert_eq!(change.before, Snapshot::Text("old\nline\n".into()));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "old\nline\n");
+
+        tool.execute(args).await.unwrap();
+        assert_eq!(
+            change.after,
+            Snapshot::Text(fs::read_to_string(&path).unwrap())
+        );
+    }
+
+    #[test]
+    fn preview_of_overwriting_binary_names_the_size() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("b.bin");
+        fs::write(&path, [0xff, 0xfe, 0x00, 0x01]).unwrap();
+        let args = json!({"path": path.to_str().unwrap(), "content": "text"});
+        let diff = WriteTool::new().preview(&args).unwrap().to_diff();
+        assert!(diff.unified.is_empty());
+        assert!(diff.note.unwrap().contains("4 bytes"));
     }
 
     #[tokio::test]

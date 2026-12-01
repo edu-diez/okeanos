@@ -2,7 +2,7 @@
 
 Where okeanos is, how work is organized, and what is next. For the full release history see [CHANGELOG.md](../CHANGELOG.md); for requirements see [design/product-spec.md](design/product-spec.md).
 
-**Current version:** `0.29.0` (pre-1.0: any minor release may contain breaking changes).
+**Current version:** `0.30.0` (pre-1.0: any minor release may contain breaking changes).
 
 ## How we work
 
@@ -56,24 +56,11 @@ Where okeanos is, how work is organized, and what is next. For the full release 
 | 0.27.0 | M39 | Weak-model support, part 2: verified retry, candidates, per-model overrides, eval baselines, behaviour-based tiers |
 | 0.28.0 | — | TUI mouse support, working provider setup with model listing |
 | 0.29.0 | — | TUI usability pass: slash commands in the prompt, `/model` picker and `/provider`, prompt history, "Jump to latest", wrapped conversation and logs, one-row status bar with MCP chip, consistent pane layout |
+| 0.30.0 | M40 | File edits as diffs: `Tool::preview` for `edit`/`write`/`delete`, `diff` on `approval_request` and a `diff` event, diff rows in the conversation and a scrollable diff in the approval modal, `diff_add`/`diff_remove` theme tokens |
 
 ## Next
 
-Planned conversation-pane content, in suggested order. The gap today: the pane renders user and assistant messages, tool calls and results (arguments as JSON, output cut at 30 lines), and nothing else. Thoughts, edits as diffs, questions to the user and error/interruption/compaction notices are missing. Each milestone follows the usual rules: update `tui-design.md` (and `product-spec.md` with new `FR-*`, each mapped to a test) in the same change, keep headless/RPC event parity (tui-design §7), and finish with `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings` and `cargo test`. Visual changes need design review (AGENTS.md): settle the open questions below before coding.
-
-### M40: file edits as diffs
-
-**Today.** `edit`, `write` and `delete` calls show their JSON arguments when expanded (`ConversationPane::render_tool_call`); the approval modal shows arguments cut at 200 characters (`approval_modal.rs`); results are plain text.
-
-**Scope.**
-- A side-effect-free preview of what a call would change, reusing the existing preflight (`apply_diff_with_validation`, the `str_replace` matcher, whole-file replacement in `src/tool/builtin/edit.rs`; create/overwrite in `write.rs`; removal in `delete.rs`). It returns path, old and new content or a unified diff, or the preflight error. Pure Rust: generating diffs for whole-file and `str_replace` edits needs a small diff crate (e.g. `similar`); update the dependency rules in `architecture.md`.
-- `ApprovalRequest` gains an optional `diff` (unified) so the TUI, headless and RPC all show it; the field is optional and absent for other tools.
-- Conversation: a collapsed edit row shows the path and `+N −M`; expanded, it shows the hunks with line numbers. Added/removed lines carry `+`/`-` prefixes as well as color (never color-only), wrap with a hanging indent (`wrap_line`) and are truncated to a cap with a "… N more" row that expands on click. Same rendering in the approval modal, in a scrollable region that replaces the argument preview for these tools.
-- Theme tokens for added/removed lines in `assets/themes/dark.toml` and `light.toml`; extend the contrast table in `tui-design.md` §2 and keep the WCAG audit passing.
-
-**Acceptance.** For every edit format the previewed result equals the file after the tool executes. A preflight failure is shown as an error, never a blank diff. Golden frames at 80×24 and 120×40. The approval event carries the diff in headless/RPC output.
-
-**Open questions.** Inline (`+`/`-`) versus side-by-side at 120+ columns. Whether `delete` shows the removed content or just the path and size.
+Planned conversation-pane content, in suggested order (M40 shipped in 0.30.0). The gap today: the pane renders user and assistant messages, tool calls and results (arguments as JSON, output cut at 30 lines), and nothing else. Thoughts, questions to the user and error/interruption/compaction notices are missing. Each milestone follows the usual rules: update `tui-design.md` (and `product-spec.md` with new `FR-*`, each mapped to a test) in the same change, keep headless/RPC event parity (tui-design §7), and finish with `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings` and `cargo test`. Visual changes need design review (AGENTS.md): settle the open questions below before coding.
 
 ### M41: thinking blocks
 
@@ -119,7 +106,7 @@ The Logs panel keeps the verbose detail.
 
 **Open questions.** Whether consecutive retries collapse into one updating row.
 
-Suggested order: M40 first (it introduces the shared diff rendering and theme tokens), then M41 and M43 (small and independent), then M42 (largest: new tool, events and RPC surface). Each can ship as its own minor version or share one.
+Suggested order: M41 and M43 (small and independent; M40 already introduced the shared diff rendering and theme tokens), then M42 (largest: new tool, events and RPC surface). Each can ship as its own minor version or share one.
 
 ## Not planned or deferred
 

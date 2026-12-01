@@ -34,6 +34,8 @@ Canvas: `#0b0e11` (near-black, cool) · foreground: `#e2e8f0` · muted: `#94a3b8
 | system | `#cbd5e1` | log lines, file paths, meta text | ~13.2:1 (AAA) |
 | user | `#e2e8f0` | user message bubble | ~16:1 (AAA) |
 | assistant | `#818cf8` | assistant message bubble | ~6.6:1 (AAA) |
+| diff_add | `#86efac` | added diff lines (always with `+`) | ~13.8:1 (AAA) |
+| diff_remove | `#fca5a5` | removed diff lines (always with `-`) | ~10.2:1 (AAA) |
 
 ### Light mode variant
 
@@ -49,11 +51,13 @@ Canvas: `#f8fafc` · foreground: `#0f172a` · muted: `#475569` · border: `#cbd5
 | system | `#475569` | ~6.8:1 (AAA) |
 | user | `#0f172a` | ~17.8:1 (AAA) |
 | assistant | `#4338ca` | ~7.3:1 (AAA) |
+| diff_add | `#166534` | ~6.8:1 (AA) |
+| diff_remove | `#991b1b` | ~7.9:1 (AAA) |
 
 ### Contrast rationale
 
 - Small body text meets WCAG AA (4.5:1) minimum on both canvases; headings and badges target AAA (7:1).
-- Status is never color-only: ok/warn/error/pending are paired with distinct glyphs (✓/⚠/✗/⟳) and text labels, so colorblind users and monochrome terminals are not disadvantaged.
+- Status is never color-only: ok/warn/error/pending are paired with distinct glyphs (✓/⚠/✗/⟳) and text labels, so colorblind users and monochrome terminals are not disadvantaged. Diff lines are paired with `+`/`-` prefixes and line numbers.
 - Semantic hues shift lightness between modes (lighter accents on dark canvas, darker accents on light canvas) rather than inverting hue, keeping meaning constant.
 
 ## 3. Typography
@@ -110,10 +114,10 @@ Responsive behavior: on resize, regions reflow immediately; modal overlays re-ce
 
 No code here — structural descriptions for implementation.
 
-1. **Conversation pane** — vertical message list. User messages left-aligned with a `user` chip; assistant messages with an `assistant` chip and streaming token render; tool results indented under the assistant turn, collapsed by default with an expand affordance. Newest message at bottom; autoscroll follows the stream unless the user scrolls up. While the newest message is out of view (scrolled up), a "↓ Jump to latest · Ctrl+End" button floats over the bottom-right corner of the pane; clicking it or pressing Ctrl+End selects the newest message and resumes autoscroll. PgUp/PgDn scroll by page, Ctrl+Home jumps to the oldest message.
+1. **Conversation pane** — vertical message list. User messages left-aligned with a `user` chip; assistant messages with an `assistant` chip and streaming token render; tool results indented under the assistant turn, collapsed by default with an expand affordance. Newest message at bottom; autoscroll follows the stream unless the user scrolls up. While the newest message is out of view (scrolled up), a "↓ Jump to latest · Ctrl+End" button floats over the bottom-right corner of the pane; clicking it or pressing Ctrl+End selects the newest message and resumes autoscroll. PgUp/PgDn scroll by page, Ctrl+Home jumps to the oldest message. **File edits as diffs (M40):** an `edit`, `write` or `delete` call shows its path after the name chip — `▶ ✓ edit src/lib.rs +3 −1 (id)`, with `new`/`deleted` for creates and removals, or `✗ preview failed` when the preflight fails. Expanded (click the row, or `Enter` on the selected message), it shows the hunks instead of the JSON arguments: a muted `@@` header per hunk, then rows `<line number> <+|-|space> <text>` (the number is the new-file line, the old-file line for removals). Added rows use `diff_add` with a `+`, removed rows `diff_remove` with a `-`; the prefix means color is never the only cue. Long rows wrap with a hanging indent under the text, tabs become spaces and control characters are drawn as `·`. At most 40 rows show; the rest collapse into a `… N more lines · click or Enter to show all` row (a click on it, or a further `Enter`, shows everything; `Enter` once more collapses). A preflight error replaces the hunks with `✗ preview failed: <reason>`; calls with nothing to show (identical content, binary files, directories) show the note instead. The diff is inline at every width: side-by-side at 120+ columns was rejected because the conversation pane is only ~60% of the width there and code lines would wrap more, not less.
 2. **Streaming token render** — monospace text with a blinking block cursor at the insert point; typing indicator (three pulsing dots) while the model is thinking between tokens.
 3. **Tool-call invocation panel** — name chip (`tool` color), arguments as scrollable mono-data with key/string coloring, result block (expandable), status badge (`pending` → `ok`/`error`), retry counter next to the badge.
-4. **Approval/confirm modal** — centered, full width at narrow sizes. Title "Approve tool call?", tool name + args preview, three actions: Allow / Deny / Allow always for this session. Keyboard-first: Enter allows, Esc denies, arrow keys move focus. High-contrast focus ring.
+4. **Approval/confirm modal** — centered, full width at narrow sizes. Title "Approve tool call?", tool name + args preview, three actions: Allow / Deny / Allow always for this session. Keyboard-first: Enter allows, Esc denies, arrow keys move focus. High-contrast focus ring. For `edit`/`write`/`delete` the request carries a diff (M40): the tool line also shows the path and `+N −M`, and a scrollable region (modal ~75% of the height, 12–32 rows, up to 110 columns) replaces the argument preview, rendered like the conversation diff but uncapped. `↑`/`↓`, `PgUp`/`PgDn`, `Home`/`End` or the wheel scroll it (a hint row shows the visible rows); `←`/`→`/`Tab` still move the button focus and scrolling never decides. A preflight failure shows `✗ preview failed: <reason>` in that region.
 5. **Todo panel** — ordered list; each row shows checkbox glyph (`[ ]` / `[x]`), short title, status chip. Add via `/todo`; completing toggles the row. Completed items fade to `muted`.
 6. **Status bar** — left-to-right: model name, `tokens in / out`, cost estimate, elapsed time, retry count (only when non-zero), MCP chip, permission mode. One row at every size.
 7. **Command palette** — centered overlay listing `/undo`, `/redo`, `/help`, `/approve`, `/deny`, `/todos`, `/logs`. Prefix/fuzzy match as you type; Esc closes; Enter runs. Opens with `Ctrl+P` at any time, or `:` when the composer is empty (so colons can still be typed in prompts).
@@ -159,7 +163,8 @@ The TUI consumes the same event stream that headless/RPC mode emits to stdout. E
 | Tool call started | `tool_call` | `id`, `name`, `args`, `status: pending` |
 | Tool output chunk (live, while the tool runs) | `tool_output` | `id`, `name`, `seq`, `chunk`, `ts` |
 | Tool result | `tool_result` | `id`, `ok`, `output`, `duration_ms` |
-| Approval requested | `approval_request` | `id`, `tool`, `args` |
+| Approval requested | `approval_request` | `id`, `tool`, `args`, `diff` (optional; `edit`/`write`/`delete` only: `path`, `change`, `added`, `removed`, `unified`, optional `note`, optional `error`) |
+| File change about to run | `diff` | `id` (tool call), `diff` (as above) |
 | Approval resolved | `approval` | `id`, `decision` (allow/deny/allow-always) |
 | Todo added/completed | `todo` | `id`, `title`, `done` |
 | Status bar fields | `status` | `model`, `provider_configured`, `tokens_in`, `tokens_out`, `cost_usd`, `elapsed_ms`, `retries`, `mode`, `mcp` (optional `{servers, active, tools}`) |
@@ -171,7 +176,7 @@ The TUI consumes the same event stream that headless/RPC mode emits to stdout. E
 | Config saved | `config_saved` | `path`, `provider_kind`, `model`, `base_url` |
 | Config modal closed | `config_modal` | `action: "close"`, `completed: boolean` |
 
-`tool_output` events are ephemeral: emitted between `tool_call` and `tool_result` (`seq` starts at 0, in arrival order, stdout/stderr merged), capped per call, and not written to the session log. The final `tool_result.output` stays authoritative (head/tail truncated). The TUI appends chunks to the pending tool call's live output; it must not keep a parallel copy once `tool_result` arrives.
+The `tool_output` and `diff` events are ephemeral: `diff` is broadcast when an `edit`/`write`/`delete` call has been allowed (and for calls that need no approval), before its `tool_call` pending event, and is not written to the session log (the `approval_request` and `tool_result` are). The TUI keeps it by tool call id and shows it on that call's row; it must not recompute the diff itself. `tool_output` events are ephemeral: emitted between `tool_call` and `tool_result` (`seq` starts at 0, in arrival order, stdout/stderr merged), capped per call, and not written to the session log. The final `tool_result.output` stays authoritative (head/tail truncated). The TUI appends chunks to the pending tool call's live output; it must not keep a parallel copy once `tool_result` arrives.
 
 Headless mode prints identical JSON to stdout/RPC; screen readers and automation consume the canonical JSON UI. The TUI is a renderer of this stream, not a parallel state machine.
 
@@ -179,7 +184,7 @@ Headless mode prints identical JSON to stdout/RPC; screen readers and automation
 
 Named constants encoded in one theme file per canvas (`assets/themes/`). Changing one file re-themes the app; no visual rework.
 
-**Colors** — `canvas.bg`, `canvas.fg`, `canvas.muted`, `canvas.border`; `semantic.ok`, `semantic.warn`, `semantic.error`, `semantic.pending`, `semantic.tool`, `semantic.system`, `semantic.user`, `semantic.assistant`.
+**Colors** — `canvas.bg`, `canvas.fg`, `canvas.muted`, `canvas.border`; `semantic.ok`, `semantic.warn`, `semantic.error`, `semantic.pending`, `semantic.tool`, `semantic.system`, `semantic.user`, `semantic.assistant`, `semantic.diff_add`, `semantic.diff_remove` (the last two default to the dark values when a theme file omits them).
 
 **Spacing** (in cells) — `unit = 1`, `gap.small = 1`, `gap.medium = 2`, `pad = 1`, `modal.pad = 2`.
 

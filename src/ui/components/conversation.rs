@@ -8,7 +8,8 @@
 //! - Typewriter cursor blink; typing indicator (three pulsing dots) while model thinking
 
 use super::ListHits;
-use crate::events::{Event, Message, MessageRole, ToolCall, ToolCallStatus, ToolResult};
+use super::diff_view;
+use crate::events::{Event, FileDiff, Message, MessageRole, ToolCall, ToolCallStatus, ToolResult};
 #[cfg(feature = "markdown")]
 use crate::ui::components::markdown::{RenderMode, render_markdown};
 use crate::ui::theme::{SemanticRole, Theme};
@@ -28,6 +29,15 @@ const MAX_MESSAGES: usize = 1000;
 
 /// Maximum lines per message before truncation indicator.
 const MAX_MESSAGE_LINES: usize = 200;
+
+/// Diff rows shown for an expanded edit before the "… N more" row.
+const DIFF_ROWS: usize = 40;
+
+/// Diff rows start under the call's name, like its arguments do.
+const DIFF_INDENT: &str = "  │   ";
+
+/// Diffs received before their tool call row; older ones are dropped.
+const MAX_PENDING_DIFFS: usize = 32;
 
 /// Typing indicator animation frames.
 const TYPING_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -52,6 +62,21 @@ pub struct RenderedToolCall {
     pub call: ToolCall,
     pub status: ToolCallStatus,
     pub expanded: bool,
+    /// What an `edit`/`write`/`delete` call changes; shown instead of the JSON arguments.
+    pub diff: Option<FileDiff>,
+    /// Show every diff row instead of the first [`DIFF_ROWS`].
+    pub show_all: bool,
+}
+
+impl RenderedToolCall {
+    /// Whether an expanded diff is cut by the row cap (counted before wrapping).
+    fn has_hidden_rows(&self) -> bool {
+        !self.show_all
+            && self
+                .diff
+                .as_ref()
+                .is_some_and(|d| d.unified.lines().count() > DIFF_ROWS)
+    }
 }
 
 /// A tool result being rendered.
@@ -61,8 +86,19 @@ pub struct RenderedToolResult {
     pub expanded: bool,
 }
 
-/// `(line within the message, is_call, index)` of a tool call/result header.
-type HeaderLine = (usize, bool, usize);
+/// What a clickable row of a message does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeaderKind {
+    /// Tool call header: expand or collapse it.
+    Call,
+    /// Tool result header: expand or collapse it.
+    Result,
+    /// "… N more" row under a diff: show every row.
+    MoreRows,
+}
+
+/// `(line within the message, kind, index)` of a clickable tool call/result row.
+type HeaderLine = (usize, HeaderKind, usize);
 
 /// A rendered message item and its tool call/result header lines.
 type MessageItem<'a> = (ListItem<'a>, Vec<HeaderLine>);
@@ -76,6 +112,8 @@ pub struct ConversationPane {
     /// The "Jump to latest" button from the last render (empty when not shown).
     jump_hit: RRect,
     headers: Vec<Vec<HeaderLine>>,
+    /// Diffs by tool call id that arrived before the call's row.
+    pending_diffs: std::collections::HashMap<String, FileDiff>,
     auto_scroll: bool,
     typing_indicator: bool,
     typing_frame: usize,
@@ -96,6 +134,7 @@ impl ConversationPane {
             hits: ListHits::default(),
             jump_hit: RRect::default(),
             headers: Vec::new(),
+            pending_diffs: std::collections::HashMap::new(),
             auto_scroll: true,
             typing_indicator: false,
             typing_frame: 0,
@@ -132,6 +171,7 @@ impl ConversationPane {
             Event::Token(token) => self.append_token(&token.delta),
             Event::ToolCall(call) => self.add_or_update_tool_call(call.clone()),
             Event::ToolResult(result) => self.add_tool_result(result.clone()),
+            Event::Diff(event) => self.attach_diff(&event.id, event.diff.clone()),
             Event::Log(log) if log.level == crate::events::LogLevel::Info => {
                 // Could add system messages to conversation
             }
@@ -182,13 +222,35 @@ impl ConversationPane {
                 existing.call = call.clone();
                 existing.status = call.status;
             } else {
+                let diff = self.pending_diffs.remove(&call.id);
                 last.tool_calls.push(RenderedToolCall {
                     call,
                     status: ToolCallStatus::Pending,
                     expanded: false,
+                    diff,
+                    show_all: false,
                 });
             }
             last.last_update = Instant::now();
+        }
+    }
+
+    /// Attach a diff to its tool call, or hold it until the call's row appears.
+    fn attach_diff(&mut self, id: &str, diff: FileDiff) {
+        let call = self
+            .messages
+            .iter_mut()
+            .rev()
+            .flat_map(|m| m.tool_calls.iter_mut())
+            .find(|tc| tc.call.id == id);
+        match call {
+            Some(call) => call.diff = Some(diff),
+            None => {
+                if self.pending_diffs.len() >= MAX_PENDING_DIFFS {
+                    self.pending_diffs.clear();
+                }
+                self.pending_diffs.insert(id.to_string(), diff);
+            }
         }
     }
 
@@ -308,6 +370,39 @@ impl ConversationPane {
         }
     }
 
+    /// Show every row of a tool call's diff.
+    fn show_all_rows(&mut self, msg_idx: usize, call_idx: usize) {
+        if let Some(tc) = self
+            .messages
+            .get_mut(msg_idx)
+            .and_then(|m| m.tool_calls.get_mut(call_idx))
+        {
+            tc.show_all = true;
+        }
+    }
+
+    /// Keyboard equivalent of clicking the tool calls of the selected message: expand them,
+    /// then show every diff row where one was cut, then collapse them again.
+    pub fn toggle_selected(&mut self) {
+        let Some(msg) = self
+            .list_state
+            .selected()
+            .and_then(|i| self.messages.get_mut(i))
+        else {
+            return;
+        };
+        if msg.tool_calls.iter().any(|tc| !tc.expanded) {
+            msg.tool_calls.iter_mut().for_each(|tc| tc.expanded = true);
+        } else if msg.tool_calls.iter().any(|tc| tc.has_hidden_rows()) {
+            msg.tool_calls.iter_mut().for_each(|tc| tc.show_all = true);
+        } else {
+            for tc in &mut msg.tool_calls {
+                tc.expanded = false;
+                tc.show_all = false;
+            }
+        }
+    }
+
     /// Forget mouse regions (pane not drawn this frame).
     pub fn clear_hits(&mut self) {
         self.hits.clear();
@@ -337,10 +432,14 @@ impl ConversationPane {
                     let header = self.headers.get(idx).and_then(|hs| {
                         hs.iter()
                             .find(|(l, _, _)| *l == line as usize)
-                            .map(|&(_, is_call, item)| (is_call, item))
+                            .map(|&(_, kind, item)| (kind, item))
                     });
-                    if let Some((is_call, item)) = header {
-                        self.toggle_expand(idx, is_call, item);
+                    if let Some((kind, item)) = header {
+                        match kind {
+                            HeaderKind::Call => self.toggle_expand(idx, true, item),
+                            HeaderKind::Result => self.toggle_expand(idx, false, item),
+                            HeaderKind::MoreRows => self.show_all_rows(idx, item),
+                        }
                     }
                 }
             }
@@ -568,17 +667,30 @@ impl ConversationPane {
         let mut lines = wrap_block(lines, width, true);
         let mut headers = Vec::new();
         for (tc_idx, tc) in msg.tool_calls.iter().enumerate() {
-            headers.push((lines.len(), true, tc_idx));
+            headers.push((lines.len(), HeaderKind::Call, tc_idx));
             lines.extend(wrap_block(
                 self.render_tool_call(idx, tc_idx, tc),
                 width,
                 false,
             ));
+            if let (true, Some(diff)) = (tc.expanded, &tc.diff) {
+                let limit = (!tc.show_all).then_some(DIFF_ROWS);
+                let rows = diff_view::render_rows(&self.theme, diff, width, DIFF_INDENT, limit);
+                lines.extend(rows.lines);
+                if rows.hidden > 0 {
+                    headers.push((lines.len(), HeaderKind::MoreRows, tc_idx));
+                    lines.extend(wrap_block(
+                        vec![diff_view::more_row(&self.theme, rows.hidden, DIFF_INDENT)],
+                        width,
+                        false,
+                    ));
+                }
+            }
         }
 
         // Tool results
         for (tr_idx, tr) in msg.tool_results.iter().enumerate() {
-            headers.push((lines.len(), false, tr_idx));
+            headers.push((lines.len(), HeaderKind::Result, tr_idx));
             lines.extend(wrap_block(
                 self.render_tool_result(idx, tr_idx, tr),
                 width,
@@ -586,8 +698,8 @@ impl ConversationPane {
             ));
         }
 
-        // Truncate if too many lines
-        if lines.len() > MAX_MESSAGE_LINES {
+        // Truncate if too many lines (unless the user asked for whole diffs)
+        if lines.len() > MAX_MESSAGE_LINES && !msg.tool_calls.iter().any(|tc| tc.show_all) {
             lines.truncate(MAX_MESSAGE_LINES);
             lines.push(Line::from(vec![Span::styled(
                 "... (truncated) ",
@@ -621,22 +733,27 @@ impl ConversationPane {
 
         let expand_glyph = if expanded { "▼" } else { "▶" };
 
-        lines.push(Line::from(vec![
+        let mut header = vec![
             Span::raw(indent),
             Span::styled(expand_glyph, self.theme.style(SemanticRole::CanvasMuted)),
             Span::raw(" "),
             Span::styled(status_glyph, self.theme.style(status_role)),
             Span::raw(" "),
             Span::styled(tc.call.name.clone(), self.chip_style(SemanticRole::Tool)),
-            Span::raw(" "),
-            Span::styled(
-                format!("({})", tc.call.id),
-                self.theme.style(SemanticRole::CanvasMuted),
-            ),
-        ]));
+        ];
+        if let Some(diff) = &tc.diff {
+            header.push(Span::raw(" "));
+            header.extend(diff_view::summary_spans(&self.theme, diff));
+        }
+        header.push(Span::raw(" "));
+        header.push(Span::styled(
+            format!("({})", tc.call.id),
+            self.theme.style(SemanticRole::CanvasMuted),
+        ));
+        lines.push(Line::from(header));
 
-        if expanded {
-            // Show arguments as JSON
+        // A diff (rendered by the caller) replaces the raw arguments.
+        if expanded && tc.diff.is_none() {
             let args_str = serde_json::to_string_pretty(&tc.call.args).unwrap_or_default();
             for line in args_str.lines().take(20) {
                 lines.push(Line::from(vec![
@@ -1109,5 +1226,161 @@ mod tests {
         assert!(pane.auto_scroll);
         pane.scroll_up();
         assert!(!pane.auto_scroll);
+    }
+
+    mod diffs {
+        use super::*;
+        use crate::events::{ChangeKind, DiffEvent};
+        use crate::tool::diff::{FileChange, Snapshot};
+        use crate::ui::components::test_util::click;
+
+        fn diff_of(old: &str, new: &str) -> FileDiff {
+            FileChange::new(
+                "src/lib.rs",
+                Snapshot::Text(old.to_string()),
+                Snapshot::Text(new.to_string()),
+            )
+            .to_diff()
+        }
+
+        /// A pane with one assistant message and an `edit` call carrying `diff`.
+        fn pane_with(diff: FileDiff, diff_first: bool) -> ConversationPane {
+            let mut pane = ConversationPane::new(Theme::default_dark());
+            pane.handle_event(&Event::Message(Message {
+                role: MessageRole::Assistant,
+                content: "Editing".to_string(),
+                tool_calls: None,
+                tool_call_id: None,
+                ts: 1,
+                thinking: None,
+                extras: Default::default(),
+            }));
+            let event = Event::Diff(DiffEvent {
+                id: "e1".to_string(),
+                diff,
+            });
+            if diff_first {
+                pane.handle_event(&event);
+            }
+            pane.handle_event(&Event::ToolCall(ToolCall {
+                id: "e1".to_string(),
+                name: "edit".to_string(),
+                args: serde_json::json!({"path": "src/lib.rs"}),
+                status: ToolCallStatus::Pending,
+            }));
+            if !diff_first {
+                pane.handle_event(&event);
+            }
+            pane
+        }
+
+        fn screen(pane: &mut ConversationPane, w: u16, h: u16) -> Vec<String> {
+            let area = RRect::new(0, 0, w, h);
+            let mut buf = Buffer::empty(area);
+            pane.render(area, &mut buf);
+            (0..h)
+                .map(|y| {
+                    (0..w)
+                        .map(|x| buf[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                        .trim_end()
+                        .to_string()
+                })
+                .collect()
+        }
+
+        fn screen_text(pane: &mut ConversationPane, w: u16, h: u16) -> String {
+            screen(pane, w, h).join("\n")
+        }
+
+        #[test]
+        fn collapsed_row_shows_path_and_counts_at_both_sizes() {
+            for (w, h) in [(80, 24), (120, 40)] {
+                for diff_first in [true, false] {
+                    let mut pane = pane_with(diff_of("a\nb\n", "a\nc\nd\n"), diff_first);
+                    let text = screen_text(&mut pane, w, h);
+                    assert!(text.contains("▶ ⟳ edit src/lib.rs +2 −1 (e1)"), "{text}");
+                    assert!(!text.contains("@@"), "collapsed rows hide the hunks");
+                }
+            }
+        }
+
+        #[test]
+        fn expanded_shows_numbered_hunks_with_prefixes_instead_of_json() {
+            for (w, h) in [(80, 24), (120, 40)] {
+                let mut pane = pane_with(diff_of("a\nb\nc\n", "a\nB\nc\n"), true);
+                pane.toggle_expand(0, true, 0);
+                let text = screen_text(&mut pane, w, h);
+                for expected in ["@@ -1,3 +1,3 @@", " 2 - b", " 2 + B", " 3   c"] {
+                    assert!(text.contains(expected), "{expected:?} missing:\n{text}");
+                }
+                assert!(!text.contains("\"path\""), "arguments replaced by the diff");
+            }
+        }
+
+        #[test]
+        fn long_lines_wrap_inside_the_frame_with_a_hanging_indent() {
+            let long = "word ".repeat(40);
+            let mut pane = pane_with(diff_of("x\n", &format!("{long}\n")), true);
+            pane.toggle_expand(0, true, 0);
+            let rows = screen(&mut pane, 80, 24);
+            let start = rows.iter().position(|r| r.contains("+ word")).unwrap();
+            let col = |row: &str| row.find("word").map(|i| row[..i].chars().count());
+            assert_eq!(col(&rows[start]), col(&rows[start + 1]), "{rows:?}");
+            assert!(rows.iter().all(|r| r.chars().count() <= 80));
+        }
+
+        #[test]
+        fn preflight_failure_is_an_error_row() {
+            let failed = FileChange::failed("src/lib.rs", ChangeKind::Modify, "old_str not found");
+            let mut pane = pane_with(failed.to_diff(), true);
+            let text = screen_text(&mut pane, 100, 20);
+            assert!(text.contains("✗ preview failed"));
+            pane.toggle_expand(0, true, 0);
+            let text = screen_text(&mut pane, 100, 20);
+            assert!(
+                text.contains("✗ preview failed: old_str not found"),
+                "{text}"
+            );
+        }
+
+        #[test]
+        fn long_diffs_are_capped_and_the_more_row_expands_on_click() {
+            let new: String = (0..100).map(|i| format!("line {i}\n")).collect();
+            let mut pane = pane_with(diff_of("", &new), true);
+            pane.toggle_expand(0, true, 0);
+            let mut rows = screen(&mut pane, 100, 80);
+            assert!(rows.iter().any(|r| r.contains("line 38")));
+            assert!(!rows.iter().any(|r| r.contains("line 60")));
+            let more = rows
+                .iter()
+                .position(|r| r.contains("… 61 more lines"))
+                .unwrap();
+
+            assert!(pane.handle_mouse(click(10, more as u16)));
+            rows = screen(&mut pane, 100, 120);
+            assert!(rows.iter().any(|r| r.contains("line 99")));
+            assert!(!rows.iter().any(|r| r.contains("more lines")));
+        }
+
+        #[test]
+        fn enter_expands_then_shows_all_then_collapses() {
+            let new: String = (0..100).map(|i| format!("line {i}\n")).collect();
+            let mut pane = pane_with(diff_of("", &new), true);
+            pane.scroll_to_bottom();
+            pane.render(
+                RRect::new(0, 0, 100, 80),
+                &mut Buffer::empty(RRect::new(0, 0, 100, 80)),
+            );
+
+            pane.toggle_selected();
+            assert!(pane.messages[0].tool_calls[0].expanded);
+            assert!(!pane.messages[0].tool_calls[0].show_all);
+            pane.toggle_selected();
+            assert!(pane.messages[0].tool_calls[0].show_all);
+            pane.toggle_selected();
+            assert!(!pane.messages[0].tool_calls[0].expanded);
+            assert!(!pane.messages[0].tool_calls[0].show_all);
+        }
     }
 }

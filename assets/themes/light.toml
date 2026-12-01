@@ -20,6 +20,8 @@ tool = "#4338ca"      # Tool-call name, args chip - ~7.3:1 AAA
 system = "#475569"    # Log lines, file paths, meta text - ~6.8:1 AAA
 user = "#0f172a"      # User message bubble - ~17.8:1 AAA
 assistant = "#4338ca" # Assistant message bubble - ~7.3:1 AAA
+diff_add = "#166534"    # Added diff lines, always with a "+" prefix - ~6.8:1 AA
+diff_remove = "#991b1b" # Removed diff lines, always with a "-" prefix - ~7.9:1 AAA
 
 # Typography scales (relative to body)
 [typography]

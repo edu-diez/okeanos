@@ -19,6 +19,8 @@ tool = "#818cf8"      # Tool-call name, args chip
 system = "#cbd5e1"    # Log lines, file paths, meta text
 user = "#e2e8f0"      # User message bubble
 assistant = "#818cf8" # Assistant message bubble
+diff_add = "#86efac"    # Added diff lines, always with a "+" prefix (~13.8:1 AAA)
+diff_remove = "#fca5a5" # Removed diff lines, always with a "-" prefix (~10.2:1 AAA)
 
 # Typography scales (relative to body)
 [typography]

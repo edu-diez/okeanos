@@ -838,10 +838,8 @@ impl TerminalApp {
                 }
             }
             KeyCode::Enter => {
-                // Expand/collapse tool call/result at selection
-                if let Some(_msg_idx) = self.conversation.selected() {
-                    // Could expand tool calls here
-                }
+                // Expand/collapse the selected message's tool calls (and their diffs)
+                self.conversation.toggle_selected();
             }
             _ => {}
         }

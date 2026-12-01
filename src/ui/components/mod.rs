@@ -4,6 +4,7 @@ pub mod approval_modal;
 pub mod command_palette;
 pub mod config_modal;
 pub mod conversation;
+pub mod diff_view;
 pub mod fleet_view;
 pub mod input_composer;
 pub mod log_tail;

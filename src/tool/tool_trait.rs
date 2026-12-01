@@ -167,6 +167,16 @@ pub trait Tool: Send + Sync {
         self.execute(args).await
     }
 
+    /// Preview the file change a call would make, without touching anything.
+    ///
+    /// Implemented by `edit`, `write` and `delete` on top of the preflight their `execute`
+    /// runs; `None` for every other tool. A preflight failure comes back as a failed
+    /// [`FileChange`](crate::tool::diff::FileChange), never as `None`.
+    fn preview(&self, args: &Value) -> Option<crate::tool::diff::FileChange> {
+        let _ = args;
+        None
+    }
+
     /// Get the tool as `&dyn Any` for downcasting.
     fn as_any(&self) -> &dyn std::any::Any;
 }

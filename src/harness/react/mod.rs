@@ -5,8 +5,8 @@ use crate::context::{Conversation, ConversationError};
 use crate::cost::{CostBudgetError, CostTracker};
 use crate::events::{
     Approval, ApprovalDecision, ApprovalRequest, CompactionEvent, CompactionTrigger, Event,
-    EventSender, LogLevel, Message, MessageRole, SubAgentComplete, SubAgentError, ToolCall,
-    ToolCallStatus, ToolResult,
+    EventSender, FileDiff, LogLevel, Message, MessageRole, SubAgentComplete, SubAgentError,
+    ToolCall, ToolCallStatus, ToolResult,
 };
 use crate::harness::retry::{RetryDecision, RetryPolicy};
 use crate::model::text_tool::{TextToolError, TextToolParser};
@@ -2097,6 +2097,114 @@ mod tests {
         assert_eq!(chunks, vec!["one\n".to_string(), "two\n".to_string()]);
         assert!(result_seen);
         assert_eq!(tool_messages(&loop_), vec!["final".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn approval_request_carries_the_diff_and_the_allowed_call_emits_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "one\ntwo\n").unwrap();
+        let edit = ToolCall {
+            id: "e1".into(),
+            name: "edit".into(),
+            args: json!({
+                "path": path.to_string_lossy(),
+                "format": "str_replace",
+                "old_str": "two",
+                "new_str": "2"
+            }),
+            status: ToolCallStatus::Pending,
+        };
+        let model = MockModel::frontier("m");
+        model.push_responses(vec![
+            MockModel::tool_call_response("", vec![edit]),
+            MockModel::text_response("done"),
+        ]);
+        let mut tools = ToolRegistry::new();
+        tools.register(crate::tool::builtin::EditTool::new());
+        let (approval_tx, approval_rx) = mpsc::channel(4);
+        let mut loop_ = make_loop(model, tools).with_approval_receiver(approval_rx);
+        let mut events = loop_.event_tx().subscribe();
+
+        let responder = tokio::spawn(async move {
+            let (mut request, mut diff_event) = (None, None);
+            while let Ok(event) = events.recv().await {
+                match event {
+                    Event::ApprovalRequest(req) => {
+                        approval_tx
+                            .send(Approval {
+                                id: req.id.clone(),
+                                decision: ApprovalDecision::Allow,
+                            })
+                            .await
+                            .unwrap();
+                        request = Some(req);
+                    }
+                    Event::Diff(d) => diff_event = Some(d),
+                    Event::ToolResult(_) => break,
+                    _ => {}
+                }
+            }
+            (request.unwrap(), diff_event.unwrap())
+        });
+        run_one(&mut loop_, "go").await.unwrap();
+        let (request, diff_event) = responder.await.unwrap();
+
+        let diff = request.diff.expect("approval request carries the diff");
+        assert_eq!((diff.added, diff.removed), (1, 1));
+        assert!(diff.unified.contains("-two\n+2\n"));
+        assert_eq!(diff_event.id, "e1");
+        assert_eq!(diff_event.diff, diff);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\n2\n");
+    }
+
+    #[tokio::test]
+    async fn a_failing_edit_is_previewed_as_an_error_in_the_approval_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        std::fs::write(&path, "one\n").unwrap();
+        let edit = ToolCall {
+            id: "e1".into(),
+            name: "edit".into(),
+            args: json!({
+                "path": path.to_string_lossy(),
+                "format": "str_replace",
+                "old_str": "absent",
+                "new_str": "x"
+            }),
+            status: ToolCallStatus::Pending,
+        };
+        let model = MockModel::frontier("m");
+        model.push_responses(vec![
+            MockModel::tool_call_response("", vec![edit]),
+            MockModel::text_response("done"),
+        ]);
+        let mut tools = ToolRegistry::new();
+        tools.register(crate::tool::builtin::EditTool::new());
+        let (approval_tx, approval_rx) = mpsc::channel(4);
+        let mut loop_ = make_loop(model, tools).with_approval_receiver(approval_rx);
+        let mut events = loop_.event_tx().subscribe();
+
+        let responder = tokio::spawn(async move {
+            while let Ok(event) = events.recv().await {
+                if let Event::ApprovalRequest(req) = event {
+                    approval_tx
+                        .send(Approval {
+                            id: req.id.clone(),
+                            decision: ApprovalDecision::Deny,
+                        })
+                        .await
+                        .unwrap();
+                    return req;
+                }
+            }
+            panic!("no approval request");
+        });
+        run_one(&mut loop_, "go").await.unwrap();
+
+        let diff = responder.await.unwrap().diff.unwrap();
+        assert!(diff.error.is_some_and(|e| e.contains("old_str")));
+        assert!(diff.unified.is_empty());
     }
 
     fn call(id: &str, name: &str) -> ToolCall {

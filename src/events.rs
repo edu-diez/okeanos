@@ -101,6 +101,48 @@ pub struct ApprovalRequest {
     pub id: String,
     pub tool: String,
     pub args: serde_json::Value,
+    /// Preview of the file change for `edit`, `write` and `delete`; absent for other tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diff: Option<FileDiff>,
+}
+
+/// What a file tool call does to its target.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeKind {
+    Create,
+    Modify,
+    Delete,
+}
+
+/// Side-effect-free preview of the change an `edit`, `write` or `delete` call would make.
+///
+/// Computed from the same preflight the tool runs, so it equals what executing produces.
+/// A preflight failure sets `error` and leaves the diff empty.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FileDiff {
+    pub path: String,
+    pub change: ChangeKind,
+    /// Added and removed line counts (exact even when `unified` is truncated).
+    pub added: usize,
+    pub removed: usize,
+    /// Unified diff hunks (no file headers); empty on error or when there is nothing to show.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub unified: String,
+    /// Context for the reader: no changes, binary content, directory size, truncation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Why the call cannot be applied (preflight failure).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// The change a file tool call will make, tied to its tool call (ephemeral, not session-logged).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct DiffEvent {
+    /// Id of the tool call this diff belongs to.
+    pub id: String,
+    pub diff: FileDiff,
 }
 
 /// An approval decision.
@@ -377,6 +419,7 @@ pub enum Event {
     ToolCall(ToolCall),
     ToolResult(ToolResult),
     ToolOutput(ToolOutput),
+    Diff(DiffEvent),
     ApprovalRequest(ApprovalRequest),
     Approval(Approval),
     Todo(Todo),
@@ -415,6 +458,10 @@ impl Event {
 
     pub fn tool_output(output: ToolOutput) -> Self {
         Event::ToolOutput(output)
+    }
+
+    pub fn diff(id: String, diff: FileDiff) -> Self {
+        Event::Diff(DiffEvent { id, diff })
     }
 
     pub fn approval_request(req: ApprovalRequest) -> Self {
@@ -499,4 +546,51 @@ pub type EventReceiver = tokio::sync::broadcast::Receiver<Event>;
 /// Create a new event broadcast channel with a reasonable buffer.
 pub fn event_channel() -> (EventSender, EventReceiver) {
     tokio::sync::broadcast::channel(4096)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn approval_request_json_carries_the_diff_only_when_present() {
+        let plain = ApprovalRequest {
+            id: "a".into(),
+            tool: "run".into(),
+            args: serde_json::json!({}),
+            diff: None,
+        };
+        let json = serde_json::to_value(Event::ApprovalRequest(plain)).unwrap();
+        assert!(json.get("diff").is_none());
+
+        let with_diff = ApprovalRequest {
+            id: "a".into(),
+            tool: "edit".into(),
+            args: serde_json::json!({}),
+            diff: Some(FileDiff {
+                path: "src/a.rs".into(),
+                change: ChangeKind::Modify,
+                added: 1,
+                removed: 1,
+                unified: "@@ -1 +1 @@\n-a\n+b\n".into(),
+                note: None,
+                error: None,
+            }),
+        };
+        let json = serde_json::to_value(Event::ApprovalRequest(with_diff.clone())).unwrap();
+        assert_eq!(json["diff"]["change"], "modify");
+        assert_eq!(json["diff"]["added"], 1);
+        assert!(json["diff"].get("error").is_none());
+        let back: Event = serde_json::from_value(json).unwrap();
+        assert_eq!(back, Event::ApprovalRequest(with_diff));
+    }
+
+    #[test]
+    fn approval_requests_without_a_diff_field_still_parse() {
+        let old = r#"{"type":"ApprovalRequest","id":"a","tool":"run","args":{}}"#;
+        let Event::ApprovalRequest(req) = serde_json::from_str(old).unwrap() else {
+            panic!("approval request expected");
+        };
+        assert!(req.diff.is_none());
+    }
 }

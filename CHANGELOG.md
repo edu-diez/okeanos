@@ -4,6 +4,13 @@ All notable changes to okeanos are documented here. The format follows [Keep a C
 
 Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](docs/roadmap.md).
 
+## [0.30.0]
+### Added
+- File edits as diffs: `edit`, `write` and `delete` calls now show what they change. In the TUI the conversation row shows the path and `+N −M`; expanded (click or `Enter`), it shows numbered hunks with `+`/`-` prefixes (capped at 40 rows with a "… N more lines" row that expands on click or `Enter`). The approval modal shows the full diff in a scrollable region (`↑`/`↓`, `PgUp`/`PgDn`, `Home`/`End`, wheel) instead of the raw arguments. A patch that can't be applied shows `✗ preview failed: <reason>` instead of a blank diff. `delete` shows the removed text of a file, and path and size for directories and binary files.
+- The preview is computed by the tool's own preflight (`Tool::preview`), so it equals the file after the call runs. `approval_request` events gain an optional `diff` (`path`, `change`, `added`, `removed`, `unified`, `note`, `error`) and allowed calls emit an ephemeral `diff` event (not session-logged); headless mode prints the diff with the approval request.
+- `diff_add` / `diff_remove` theme tokens in `dark.toml` and `light.toml` (WCAG AA checked); theme files without them fall back to the dark values.
+- New dependency: `similar` (pure Rust) for unified diffs.
+
 ## [0.29.0]
 ### Added
 - TUI: slash commands typed in the prompt (`/undo`, `/redo`, `/provider`, …) now run instead of being sent to the model; unknown ones show an error. `Ctrl+P` opens the command palette and is shown in the key hints.

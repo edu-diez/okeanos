@@ -19,8 +19,17 @@ impl<M: Model + 'static> ReactLoop<M> {
         .await;
         tool_call.args = outcome.args;
 
+        // A denied call changes nothing, so only calls that may run get a preview.
+        let diff = match outcome.verdict {
+            GateVerdict::Deny(_) => None,
+            _ => self.preview_diff(tool_call).await,
+        };
+
         match outcome.verdict {
-            GateVerdict::Allow => Ok(()),
+            GateVerdict::Allow => {
+                self.emit_diff(tool_call, diff);
+                Ok(())
+            }
             GateVerdict::Deny(reason) => {
                 Err(ReactError::Tool(format!("permission denied: {reason}")))
             }
@@ -31,14 +40,19 @@ impl<M: Model + 'static> ReactLoop<M> {
                     id: approval_id.clone(),
                     tool: tool_call.name.clone(),
                     args: tool_call.args.clone(),
+                    diff: diff.clone(),
                 })
                 .await;
 
                 match self.wait_for_approval(&approval_id).await? {
-                    ApprovalDecision::Allow => Ok(()),
+                    ApprovalDecision::Allow => {
+                        self.emit_diff(tool_call, diff);
+                        Ok(())
+                    }
                     ApprovalDecision::AllowAlways => {
                         self.policy
                             .allow_always_call(&tool_call.name, &tool_call.args);
+                        self.emit_diff(tool_call, diff);
                         Ok(())
                     }
                     ApprovalDecision::Deny => Err(ReactError::Tool(format!(
@@ -47,6 +61,24 @@ impl<M: Model + 'static> ReactLoop<M> {
                     ))),
                 }
             }
+        }
+    }
+
+    /// Preview the file change of an `edit`, `write` or `delete` call; `None` for other tools.
+    async fn preview_diff(&self, tool_call: &ToolCall) -> Option<FileDiff> {
+        let tool = self.tools.get(&tool_call.name)?;
+        let args = tool_call.args.clone();
+        let change = tokio::task::spawn_blocking(move || tool.preview(&args))
+            .await
+            .ok()??;
+        Some(change.to_diff())
+    }
+
+    /// Tell renderers what an allowed call is about to change. Ephemeral: broadcast only,
+    /// never session-logged (the approval request and tool result are).
+    fn emit_diff(&self, tool_call: &ToolCall, diff: Option<FileDiff>) {
+        if let Some(diff) = diff {
+            let _ = self.event_tx.send(Event::diff(tool_call.id.clone(), diff));
         }
     }
 

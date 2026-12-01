@@ -478,6 +478,7 @@ impl<M: Model + 'static> ReactLoop<M> {
             id: approval_id.clone(),
             tool: crate::tool::agent::EXIT_PLAN_TOOL.to_string(),
             args: serde_json::json!({ "plan": args.plan, "path": location }),
+            diff: None,
         })
         .await;
 

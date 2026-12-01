@@ -3,7 +3,9 @@
 //! Category: Write (requires approval).
 //! Output is truncated to MAX_OUTPUT_BYTES.
 
+use crate::events::ChangeKind;
 use crate::tool::builtin::{MAX_OUTPUT_BYTES, fsio, truncate_output};
+use crate::tool::diff::{FileChange, Snapshot};
 use crate::tool::tool_trait::{Tool, ToolError, ToolExecutionResult, ToolSpec};
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -177,97 +179,22 @@ impl Tool for EditTool {
     }
 
     async fn execute(&self, args: Value) -> Result<ToolExecutionResult, ToolError> {
-        let path = args
-            .get("path")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| ToolError::InvalidArgs("missing required argument 'path'".into()))?;
-
-        let path = Path::new(path);
-        crate::tool::workspace::guard_write(path)?;
-
-        // Determine the edit format
-        let format = args
-            .get("format")
-            .and_then(|v| v.as_str())
-            .and_then(|s| s.parse::<EditFormat>().ok())
-            .unwrap_or(self.default_format);
-
-        // Parse the edit operation based on format
-        let op = match format {
-            EditFormat::Diff => {
-                let content = args
-                    .get("content")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| {
-                        ToolError::InvalidArgs(
-                            "missing required argument 'content' for diff format".into(),
-                        )
-                    })?;
-                EditOp::Diff(content.to_string())
-            }
-            EditFormat::WholeFile => {
-                let content = args
-                    .get("content")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| {
-                        ToolError::InvalidArgs(
-                            "missing required argument 'content' for whole_file format".into(),
-                        )
-                    })?;
-                EditOp::WholeFile(content.to_string())
-            }
-            EditFormat::StrReplace => {
-                let old_str = args
-                    .get("old_str")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| {
-                        ToolError::InvalidArgs(
-                            "missing required argument 'old_str' for str_replace format".into(),
-                        )
-                    })?;
-                let new_str = args
-                    .get("new_str")
-                    .and_then(|v| v.as_str())
-                    .ok_or_else(|| {
-                        ToolError::InvalidArgs(
-                            "missing required argument 'new_str' for str_replace format".into(),
-                        )
-                    })?;
-                EditOp::StrReplace {
-                    old_str: old_str.to_string(),
-                    new_str: new_str.to_string(),
-                }
-            }
-        };
-
-        // Read existing file content for diff/str_replace
-        let read_path = path.to_path_buf();
-        let (original_content, text_format) =
-            tokio::task::spawn_blocking(move || match fsio::read_existing(&read_path)? {
-                Some(bytes) => {
-                    fsio::check_unchanged(&read_path, &bytes)?;
-                    fsio::decode(&read_path, bytes)
-                }
-                None => Ok((String::new(), fsio::TextFormat::plain())),
-            })
+        let default_format = self.default_format;
+        let plan = tokio::task::spawn_blocking(move || plan_edit(default_format, &args))
             .await
             .map_err(|e| ToolError::ExecutionFailed(format!("read task failed: {e}")))??;
-
-        // Apply the edit with preflight validation
-        let mut fuzzy = false;
-        let new_content = match &op {
-            EditOp::Diff(patch) => apply_diff_with_validation(&original_content, patch)?,
-            EditOp::WholeFile(content) => content.clone(),
-            EditOp::StrReplace { old_str, new_str } => {
-                let (content, used_fuzzy) = replace_forgiving(&original_content, old_str, new_str)?;
-                fuzzy = used_fuzzy;
-                content
-            }
-        };
+        let EditPlan {
+            path,
+            original,
+            existed: _,
+            new_content,
+            text_format,
+            fuzzy,
+        } = plan;
 
         // Write the new content
         let bytes = text_format.restore(&new_content);
-        let write_path = path.to_path_buf();
+        let write_path = path.clone();
         tokio::task::spawn_blocking(move || {
             fsio::atomic_write(&write_path, &bytes)?;
             fsio::record(&write_path, &bytes);
@@ -282,7 +209,7 @@ impl Tool for EditTool {
         let mut output = format!(
             "Edited {} ({} -> {} bytes)",
             path.display(),
-            original_content.len(),
+            original.len(),
             new_content.len()
         );
         if fuzzy {
@@ -300,9 +227,135 @@ impl Tool for EditTool {
         })
     }
 
+    fn preview(&self, args: &Value) -> Option<FileChange> {
+        let path = args.get("path").and_then(|v| v.as_str())?;
+        Some(match plan_edit(self.default_format, args) {
+            Ok(plan) => {
+                let before = if plan.existed {
+                    Snapshot::Text(plan.original)
+                } else {
+                    Snapshot::Absent
+                };
+                FileChange::new(path, before, Snapshot::Text(plan.new_content))
+            }
+            Err(e) => FileChange::failed(path, ChangeKind::Modify, e.to_string()),
+        })
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+}
+
+/// Everything an edit needs to run, computed without writing: shared by `execute` and `preview`
+/// so the previewed content is exactly what gets written.
+struct EditPlan {
+    path: std::path::PathBuf,
+    /// Content before the edit (empty when the file did not exist).
+    original: String,
+    existed: bool,
+    /// Content after the edit, line endings normalised to `\n`.
+    new_content: String,
+    text_format: fsio::TextFormat,
+    /// `old_str` only matched ignoring whitespace differences.
+    fuzzy: bool,
+}
+
+/// Validate and apply an edit in memory (blocking: reads the file).
+fn plan_edit(default_format: EditFormat, args: &Value) -> Result<EditPlan, ToolError> {
+    let path = args
+        .get("path")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| ToolError::InvalidArgs("missing required argument 'path'".into()))?;
+
+    let path = Path::new(path);
+    crate::tool::workspace::guard_write(path)?;
+
+    // Determine the edit format
+    let format = args
+        .get("format")
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse::<EditFormat>().ok())
+        .unwrap_or(default_format);
+
+    // Parse the edit operation based on format
+    let op = match format {
+        EditFormat::Diff => {
+            let content = args
+                .get("content")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    ToolError::InvalidArgs(
+                        "missing required argument 'content' for diff format".into(),
+                    )
+                })?;
+            EditOp::Diff(content.to_string())
+        }
+        EditFormat::WholeFile => {
+            let content = args
+                .get("content")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    ToolError::InvalidArgs(
+                        "missing required argument 'content' for whole_file format".into(),
+                    )
+                })?;
+            EditOp::WholeFile(content.to_string())
+        }
+        EditFormat::StrReplace => {
+            let old_str = args
+                .get("old_str")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    ToolError::InvalidArgs(
+                        "missing required argument 'old_str' for str_replace format".into(),
+                    )
+                })?;
+            let new_str = args
+                .get("new_str")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| {
+                    ToolError::InvalidArgs(
+                        "missing required argument 'new_str' for str_replace format".into(),
+                    )
+                })?;
+            EditOp::StrReplace {
+                old_str: old_str.to_string(),
+                new_str: new_str.to_string(),
+            }
+        }
+    };
+
+    // Read existing file content for diff/str_replace
+    let (original, text_format, existed) = match fsio::read_existing(path)? {
+        Some(bytes) => {
+            fsio::check_unchanged(path, &bytes)?;
+            let (text, text_format) = fsio::decode(path, bytes)?;
+            (text, text_format, true)
+        }
+        None => (String::new(), fsio::TextFormat::plain(), false),
+    };
+
+    // Apply the edit with preflight validation
+    let mut fuzzy = false;
+    let new_content = match &op {
+        EditOp::Diff(patch) => apply_diff_with_validation(&original, patch)?,
+        EditOp::WholeFile(content) => content.clone(),
+        EditOp::StrReplace { old_str, new_str } => {
+            let (content, used_fuzzy) = replace_forgiving(&original, old_str, new_str)?;
+            fuzzy = used_fuzzy;
+            content
+        }
+    };
+
+    Ok(EditPlan {
+        path: path.to_path_buf(),
+        original,
+        existed,
+        new_content,
+        text_format,
+        fuzzy,
+    })
 }
 
 /// Apply a unified diff/patch with preflight validation.
@@ -664,6 +717,73 @@ mod tests {
     use serde_json::json;
     use std::fs;
     use tempfile::tempdir;
+
+    /// The preview of every edit format equals the file after executing it.
+    #[tokio::test]
+    async fn preview_equals_the_file_after_every_edit_format() {
+        let cases = [
+            json!({"format": "str_replace", "old_str": "two", "new_str": "2\nextra"}),
+            json!({"format": "whole_file", "content": "new\nbody\n"}),
+            json!({
+                "format": "diff",
+                "content": "@@ -1,3 +1,3 @@\n one\n-two\n+TWO\n three\n"
+            }),
+        ];
+        for (n, mut args) in cases.into_iter().enumerate() {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join(format!("f{n}.txt"));
+            // CRLF must not leak into the preview, and must survive the edit.
+            fs::write(&path, "one\r\ntwo\r\nthree\r\n").unwrap();
+            args["path"] = json!(path.to_str().unwrap());
+
+            let tool = EditTool::new();
+            let change = tool.preview(&args).expect("edit previews");
+            assert!(change.error.is_none(), "{:?}", change.error);
+            let Snapshot::Text(after) = change.after.clone() else {
+                panic!("text expected");
+            };
+            assert_eq!(change.before, Snapshot::Text("one\ntwo\nthree\n".into()));
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                "one\r\ntwo\r\nthree\r\n"
+            );
+
+            tool.execute(args).await.unwrap();
+            let (written, _) = fsio::decode(&path, fs::read(&path).unwrap()).expect("valid text");
+            assert_eq!(written, after, "format #{n}");
+        }
+    }
+
+    #[test]
+    fn preview_of_a_failing_edit_is_an_error_not_a_blank_diff() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("a.txt");
+        fs::write(&path, "alpha\n").unwrap();
+        let args = json!({
+            "path": path.to_str().unwrap(),
+            "format": "str_replace",
+            "old_str": "missing",
+            "new_str": "x"
+        });
+        let diff = EditTool::new().preview(&args).unwrap().to_diff();
+        assert!(!diff.error.as_deref().unwrap().is_empty());
+        assert!(diff.unified.is_empty());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "alpha\n");
+    }
+
+    #[test]
+    fn preview_of_a_new_file_is_a_create() {
+        let dir = tempdir().unwrap();
+        let args = json!({
+            "path": dir.path().join("new.txt").to_str().unwrap(),
+            "format": "whole_file",
+            "content": "hello\n"
+        });
+        let diff = EditTool::new().preview(&args).unwrap().to_diff();
+        assert_eq!(diff.change, ChangeKind::Create);
+        assert_eq!(diff.added, 1);
+        assert!(!dir.path().join("new.txt").exists());
+    }
 
     #[tokio::test]
     async fn test_str_replace_preserves_crlf_and_bom() {

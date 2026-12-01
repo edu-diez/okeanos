@@ -153,6 +153,7 @@ Headless/RPC (JSON over stdout/stdio/HTTP)            │
 - In both modes, the harness emits the **same event structs** (tui-design.md §7).
 - The TUI is a **renderer + input driver** in interactive mode; a **passive renderer** in headless mode (not used).
 - Approval requests pause the harness turn; the loop resumes on an `Approval` event (from TUI modal or RPC).
+- File previews (M40): after the gate (hooks, policy) allows or asks for `edit`/`write`/`delete`, `ReactLoop::authorize` calls `Tool::preview`, which runs the tool's own preflight without writing. The resulting `FileDiff` rides on the `ApprovalRequest` (when asked) and is broadcast as an ephemeral `diff` event once the call may run; renderers show it and never recompute it. A preflight failure is a `FileDiff` with `error`, not a missing diff.
 - Context cap errors propagate as a terminal `error` event; the turn stops cleanly.
 
 ### Sub-agent delegation data flow
@@ -259,6 +260,7 @@ okeanos/
 │   │   ├── trait.rs       # Tool trait, ToolSpec
 │   │   ├── registry.rs    # ToolRegistry (tool subset by tier)
 │   │   ├── edit/          # diff/patch + whole-file fallback, preflight validation
+│   │   ├── diff.rs        # FileChange previews → FileDiff (unified hunks via `similar`), parse_unified (M40)
 │   │   ├── execute/       # interruptible process execution, streaming, timeout
 │   │   └── builtin/
 │   │       ├── todo.rs    # extended with Delegate action (M27)
@@ -357,6 +359,7 @@ okeanos/
 ## Dependency rules
 
 - **Primary crates:** ratatui + crossterm (TUI), tokio `current_thread` (runtime), reqwest with rustls (HTTP), clap derive (CLI), thiserror (lib errors) + anyhow (bin), serde + serde_json (JSON), toml (config), tracing + tracing-subscriber `json` (logging), gix (git), jsonrpsee feature-gated (RPC). + crossterm (TUI), tokio `current_thread` (runtime), reqwest with rustls (HTTP), clap derive (CLI), thiserror (lib errors) + anyhow (bin), serde + serde_json (JSON), toml (config), tracing + tracing-subscriber `json` (logging), gix (git), jsonrpsee feature-gated (RPC).
+- **Diff crate (M40):** `similar` (3.x, default features: text diffing only, pure Rust, no dependencies) builds the unified diffs behind `edit`/`write`/`delete` previews in `src/tool/diff.rs`. It is used only there; the TUI parses the resulting unified text and never depends on it.
 - **No C dependencies** in the primary tree: avoid git2, openssl, rapidjson. Build with `--target x86_64-unknown-linux-musl` for full static.
 - **Platform process-control crates (M29):** `nix` (`signal`, Unix-only target dependency) for process-group signalling and `windows-sys` (Windows-only target dependency, features `Win32_Foundation`/`Security`/`System_IO`/`System_JobObjects`/`System_Threading`) for Job Objects. Both are raw-binding crates with no C code; neither is compiled on the other platform. tokio additionally enables `io-util` and `sync`.
 - **TUI input crates (`tui` feature):** `arboard` (`default-features = false`, so no image support) for the system clipboard in the input composer, and `unicode-width` (0.1, the version ratatui 0.28 uses) to map mouse columns to text columns. `arboard` is pure Rust on all targets (Win32 via `clipboard-win`, `objc2` on macOS, `x11rb` on Linux; no Wayland feature), so musl static builds stay C-free. Both are used only from `src/ui/`.

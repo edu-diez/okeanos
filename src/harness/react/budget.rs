@@ -77,6 +77,7 @@ impl<M: Model + 'static> ReactLoop<M> {
             id: approval_id.clone(),
             tool: tool_call.name.clone(),
             args: tool_call.args.clone(),
+            diff: None,
         })
         .await;
 

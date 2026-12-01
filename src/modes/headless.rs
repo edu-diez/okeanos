@@ -322,6 +322,19 @@ pub(crate) async fn run_headless(
                             }
                             Event::ApprovalRequest(req) => {
                                 eprintln!("[APPROVAL REQUIRED] tool={} args={}", req.tool, req.args);
+                                if let Some(diff) = &req.diff {
+                                    match &diff.error {
+                                        Some(e) => eprintln!("[DIFF] {}: preview failed: {e}", diff.path),
+                                        None => {
+                                            eprintln!("[DIFF] {} +{} -{}", diff.path, diff.added, diff.removed);
+                                            let safe = diff.unified.replace(
+                                                |c: char| c.is_control() && c != '\n' && c != '\t',
+                                                "·",
+                                            );
+                                            eprint!("{safe}");
+                                        }
+                                    }
+                                }
                             }
                             _ => {}
                         }

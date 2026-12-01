@@ -499,7 +499,7 @@ impl SessionManager {
         // and a flush per token.
         if matches!(
             event,
-            Event::ToolOutput(_) | Event::Token(_) | Event::Thinking(_)
+            Event::ToolOutput(_) | Event::Token(_) | Event::Thinking(_) | Event::Diff(_)
         ) {
             return Ok(false);
         }
