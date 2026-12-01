@@ -65,9 +65,28 @@ Where okeanos is, how work is organized, and what is next. For the full release 
 
 ## Next
 
-The conversation-pane milestones (M40, M41, M42, M43) have all shipped. The pane now renders user and assistant messages, thinking, diffs, notices, questions, tool calls and results; no milestone is currently planned. New work starts from the ideas below or from a fresh roadmap entry, following the usual rules: update `tui-design.md` (and `product-spec.md` with new `FR-*`, each mapped to a test) in the same change, keep headless/RPC event parity (tui-design §7), and finish with `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings` and `cargo test`. Visual changes need design review (AGENTS.md).
+The conversation-pane milestones (M40, M41, M42, M43) have all shipped. The pane now renders user and assistant messages, thinking, diffs, notices, questions, tool calls and results. The planned work is M44 and M45 ("input while the agent works", below); other work starts from the ideas further down or from a fresh roadmap entry, following the usual rules: update `tui-design.md` (and `product-spec.md` with new `FR-*`, each mapped to a test) in the same change, keep headless/RPC event parity (tui-design §7), and finish with `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings` and `cargo test`. Visual changes need design review (AGENTS.md).
 
-Decisions taken in M42: no multi-select (a question has one answer; the model can ask again), the composer is not usable while a question is open (it is disabled during every turn anyway, and the card takes every key), and `Esc`/`Ctrl+C` dismiss the question rather than the turn (a second `Esc` after the card closes cancels the turn).
+### Planned: input while the agent works (M44, M45)
+
+Today the composer is disabled for the whole turn: the user can only watch or cancel with `Esc`/`Ctrl+C`, and cancelling discards the run. Other agents keep the input available, so the user can draft the next prompt, queue a follow-up, or steer the run without losing progress. Two milestones, in this order (M45 builds on M44); each ships on its own, as a minor version (0.36.0 and 0.37.0 if nothing else lands first).
+
+#### M44: draft and queue (UI only; no change to the ReAct loop)
+- The composer stays editable while a turn runs (a question card or the approval modal still takes every key, as now). Today it is disabled in `InputComposer::set_disabled`, and `TerminalApp::handle_key`, `handle_paste` and the interactive loop (`modes/interactive.rs`: `run_turn`, `pump_ui`) all gate input on `turn_in_progress`.
+- `Enter` during a turn queues the prompt instead of sending it. The conversation shows it as a muted `queued` user row, and the composer hint row keeps the working indicator (`Working… · Esc to cancel`) next to a queue count. When the turn ends normally the oldest queued prompt is sent as a normal turn, one at a time. A cancelled or failed turn does not send the queue: it stays visible and the user decides (send, edit, or clear it).
+- Slash commands typed during a turn keep today's rules (`/model` is refused during a turn; undo/redo and compaction need an idle loop), now with a clear "available when the turn ends" message instead of a disabled box.
+- Decisions to take: a cap on queued prompts, whether `↑` recalls a queued prompt to edit it, and whether `Esc` cancels the turn only or also clears the queue.
+- Spec and tests: `tui-design.md` §5.1/§5.9 (queued row, hint row) and a new `FR-*`; unit tests for queueing order, the cancel/failure case, and the composer staying editable at 80×24 and 120×40.
+
+#### M45: steering (needs a loop change and a new event)
+- `ReactLoop` gets an input channel (like `with_answer_receiver` and the approval receiver) that it drains in `prepare_iteration`, between iterations only. A pending message is appended as a user message there, never between a tool call and its result, so the conversation history stays valid for every provider. A message sent while a model call is in flight waits for that call to finish, and the interrupt on `Esc` stays separate.
+- A new shared event (name to decide, e.g. `user_message_injected` or reusing `message` with a `steered` marker) so the TUI, headless and RPC modes render and log the same thing. It must be written to the session log and rebuilt on `--resume`.
+- Headless/RPC: an RPC/WebSocket method to send a steering message to a running turn, validated like `answer`; `--approval-policy` modes and non-interactive `prompt` mode have no source for it and just ignore it.
+- In the TUI, `Enter` during a turn becomes "steer now" and the queue from M44 becomes an explicit choice (e.g. `Enter` steers, `Alt+Enter` queues for after the turn). Decide the exact keys at design review.
+- Edge cases to cover: sub-agents (steering goes to the top-level loop only), a steering message arriving while a question or approval is open (it waits, the card keeps focus), the context cap and per-turn limits counting the injected message, stall detection resetting on new user input, and cost/context warnings.
+- Spec and tests: `product-spec.md` `FR-*` for the channel and event, `architecture.md` (data flow and shared event structs), `tui-design.md` §7 (event table); loop tests with the mock provider (message lands at the next boundary, never inside a tool call/result pair, survives retries and compaction), session-log round trip with `--resume`, and headless/RPC parity.
+
+Decisions taken in M42: no multi-select (a question has one answer; the model can ask again), the composer is not usable while a question is open (the card takes every key, which stays true after M44 and M45), and `Esc`/`Ctrl+C` dismiss the question rather than the turn (a second `Esc` after the card closes cancels the turn).
 
 ## Not planned or deferred
 
