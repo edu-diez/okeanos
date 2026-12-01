@@ -65,7 +65,7 @@ Where okeanos is, how work is organized, and what is next. For the full release 
 
 ## Next
 
-The conversation-pane milestones (M40, M41, M42, M43) have all shipped. The pane now renders user and assistant messages, thinking, diffs, notices, questions, tool calls and results. The planned work is M44 and M45 ("input while the agent works", below); other work starts from the ideas further down or from a fresh roadmap entry, following the usual rules: update `tui-design.md` (and `product-spec.md` with new `FR-*`, each mapped to a test) in the same change, keep headless/RPC event parity (tui-design §7), and finish with `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings` and `cargo test`. Visual changes need design review (AGENTS.md).
+The conversation-pane milestones (M40, M41, M42, M43) have all shipped. The pane now renders user and assistant messages, thinking, diffs, notices, questions, tool calls and results. The planned work is M44 and M45 ("input while the agent works") and M46–M50 ("quality at low token cost"), both below; other work starts from the ideas further down or from a fresh roadmap entry, following the usual rules: update `tui-design.md` (and `product-spec.md` with new `FR-*`, each mapped to a test) in the same change, keep headless/RPC event parity (tui-design §7), and finish with `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings` and `cargo test`. Visual changes need design review (AGENTS.md).
 
 ### Planned: input while the agent works (M44, M45)
 
@@ -85,6 +85,49 @@ Today the composer is disabled for the whole turn: the user can only watch or ca
 - In the TUI, `Enter` during a turn becomes "steer now" and the queue from M44 becomes an explicit choice (e.g. `Enter` steers, `Alt+Enter` queues for after the turn). Decide the exact keys at design review.
 - Edge cases to cover: sub-agents (steering goes to the top-level loop only), a steering message arriving while a question or approval is open (it waits, the card keeps focus), the context cap and per-turn limits counting the injected message, stall detection resetting on new user input, and cost/context warnings.
 - Spec and tests: `product-spec.md` `FR-*` for the channel and event, `architecture.md` (data flow and shared event structs), `tui-design.md` §7 (event table); loop tests with the mock provider (message lands at the next boundary, never inside a tool call/result pair, survives retries and compaction), session-log round trip with `--resume`, and headless/RPC parity.
+
+### Planned: quality at low token cost (M46–M50)
+
+Goal: close the quality gap with heavier agents without growing the fixed per-turn overhead (system prompt, tool schemas, instructions, memory), which is sent on every model call. Each milestone ships on its own as a minor version, after M44/M45 or in parallel with them. Suggested order: M46 first, because it gives the baseline the rest are measured against; M47–M50 are independent of each other.
+
+Rules for all five:
+- Every new tool schema or prompt line has to justify its cost against the M46 budget test. New tools are registered only through `tool::builtin_registry` and stay out of the small tier unless stated; prompts never list tools.
+- Token figures are estimates and are labelled as such.
+- Spec and docs per milestone: new `FR-*` in `product-spec.md` mapped to a test, `architecture.md` where a component or dependency is added, `tui-design.md` for anything visible, and headless/RPC parity for any new surface (tui-design §7).
+
+#### M46: `/context` breakdown and an overhead budget
+- A `/context` slash command (and an RPC method with the same data, for parity) shows what the next model call carries, as estimated tokens: the system prompt, the tool schemas (total and per tool), project instructions (per file), the memory index, the skills index and the conversation history, plus the share of the context cap each takes. Built from the same pieces `build_system_prompt_with_context` and `ToolRegistry::specs` produce, with `TokenCounter`, so it cannot drift from what is sent.
+- Budget test, one per tier: the bundled system prompt stays under 1k tokens (already an AGENTS.md rule for small models) and the total schema size of `builtin_registry(tier, …)` stays under a ceiling set from the measured baseline when the milestone lands. Adding a tool or lengthening a description then fails the test until the ceiling is raised on purpose.
+- First step: measure today's per-tier schema cost and record it in this file. If one tool dominates (likely `edit` with its diff and str_replace variants or `run`), trim its description before anything else.
+- Decisions to take: whether `okeanos doctor` also prints the fixed overhead, and how `/context` shows instruction files that were truncated at their cap.
+
+#### M47: cache-aware cost
+- Today cache reads and writes are already captured per call (`Usage.cache_read_tokens`/`cache_write_tokens` for Anthropic, OpenAI chat and responses, and Google) and `okeanos stats` reports a cache hit rate, but `estimate_cost` in `context/tokens.rs` does not price them, so the status bar and the session cost cap treat a cached token like a fresh one.
+- Price cache reads and cache writes separately when the catalog (models.dev-derived, `model/catalog.rs`) has the rates; a TOML override can set them for other models. Unknown cache pricing fails closed to the plain input rate with a warning, never to $0. The session cap and the per-turn warning use the cache-aware figure, still labelled as an estimate.
+- The status bar shows cached input tokens next to input and output, so the user can see that the byte-stable prefix pays off. Headless and RPC `status` carry the same field.
+- Tests: pricing with and without cache rates, fail-closed on missing rates, cap enforcement with cached tokens, and a mock-provider session whose second call reports cache reads.
+
+#### M48: outline for large files (pure Rust, no tree-sitter)
+- Goal: let the model see a file's structure (functions, types, headings, with line numbers) before reading any of it, so it reads the right window with `read`'s `offset`/`limit` instead of the whole file.
+- Regex/line-based extraction for Rust, Python, JavaScript/TypeScript, Go, Java/Kotlin/C#, C/C++ and Markdown headings, with no new C dependency (tree-sitter stays out, see M25). Unknown languages return a clear "no outline for this file type, use `read`" result, never an empty success.
+- Decision to take at design time: a new read-only `outline` tool or an `outline: true` parameter on `read`. Prefer the parameter if the M46 budget shows a new tool costs more than the parameter does; it also reaches the small tier without changing its tool set.
+- Read-only: no approval, covered by the TTL cache (src/tool/cache.rs) and invalidated by writes; output capped in bytes with the usual head/tail overflow marker; `read`/`grep` secret-file protection applies.
+- Tests: per-language fixtures (nested items, impl blocks, decorators, generics), a file that is not text or too large, cache invalidation after an edit, and the budget test from M46.
+
+#### M49: checks on stop
+- Goal: the model finds out about build, type and lint errors without spending turns exploring or re-running commands itself, and the feedback stays small.
+- A `[checks]` config (name, command, optional file globs, timeout) runs after a turn that changed files, once at stop rather than after every edit, reusing the `Stop` hook mechanism (a blocking stop makes the model continue, at most 3 rounds). Only failures are fed back, as the tail of the output capped at a small byte limit, with the exit code and a truncation marker; a passing run adds nothing to the context.
+- Every command goes through `Policy::check` and the sandbox like any `run` call (process category, approval rules, env scrubbing, interruptible with `exit_code`, `timed_out` and `cancelled` in the result). Like hooks, `[checks]` only load from trusted project config; untrusted projects ignore them.
+- Ship with documented recipes (Rust: `cargo check`; TypeScript: `tsc --noEmit`; Python: `ruff`/`mypy`) and an `okeanos init` comment block, not on by default.
+- Decision to take: build this on the existing hook machinery with a thinner `[checks]` front end, or document a plain `Stop` hook recipe only and skip the new config if that already gives the same result.
+- Tests: no run when nothing changed, a failing check makes the model continue, the round cap, output truncation, a timed-out and a cancelled check, and the untrusted-project case.
+
+#### M50: web fetch (search as a follow-up)
+- A `web_fetch` tool (mid and frontier tiers) that takes a URL and returns readable text, using the existing `reqwest`/rustls client. Network category, so every call goes through `Policy::check`; `[permissions]` rules can allow domains (`web_fetch:docs.rs`). HTML is converted to plain text or Markdown in pure Rust (a new dependency means updating the rules in `architecture.md`).
+- Safety: http(s) only, a redirect limit that re-checks each hop against the policy, a response size and time cap, and blocking of loopback, private and link-local addresses (including cloud metadata endpoints) unless explicitly allowed. Fetched text is untrusted input and is returned wrapped and labelled as such, so it cannot widen permissions or be mistaken for instructions.
+- Output follows the usual byte cap with head/tail truncation; truncated output counts against the context cap. No TTL cache, since a network call is not a read-only tool in the sense of FR-35.
+- Follow-up, not in this milestone: `web_search` through a configured provider. It needs an API key through `{env:VAR}` or `{file:path}` (never committed) and fails closed when the key is missing, so it is a separate decision.
+- Tests (mock HTTP server, no real network): policy deny and ask, redirect to a blocked address, oversize body, non-text content type, timeout and cancellation, and prompt-injection text staying inside the labelled wrapper.
 
 Decisions taken in M42: no multi-select (a question has one answer; the model can ask again), the composer is not usable while a question is open (the card takes every key, which stays true after M44 and M45), and `Esc`/`Ctrl+C` dismiss the question rather than the turn (a second `Esc` after the card closes cancels the turn).
 
