@@ -144,7 +144,7 @@ pub fn more_row(theme: &Theme, hidden: usize, indent: &str) -> Line<'static> {
 
 /// Make file content safe to draw: tabs become spaces and other control characters
 /// (such as escape sequences) are shown as `·` so they can't drive the terminal.
-fn clean(text: &str) -> String {
+pub(crate) fn clean(text: &str) -> String {
     text.chars()
         .map(|c| if c.is_control() && c != '\t' { '·' } else { c })
         .collect::<String>()

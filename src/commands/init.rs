@@ -152,6 +152,8 @@ allow_list = ["todo", "read", "grep"]
 # theme = "dark"
 # Markdown rendering mode for assistant messages: "plain", "markdown", or "auto" (default: "auto")
 # markdown_render = "auto"
+# Thinking blocks above assistant text: "collapsed" (default), "expanded" or "hidden"
+# show_thinking = "collapsed"
 
 # Snapshots configuration (opt-in)
 # [snapshots]

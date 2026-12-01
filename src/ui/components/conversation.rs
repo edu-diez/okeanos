@@ -39,6 +39,36 @@ const DIFF_INDENT: &str = "  │   ";
 /// Diffs received before their tool call row; older ones are dropped.
 const MAX_PENDING_DIFFS: usize = 32;
 
+/// Rows of an expanded thinking block; a longer one keeps its newest rows.
+const THINKING_ROWS: usize = 40;
+
+/// Thinking rows start under the chip, like tool call rows do.
+const THINKING_INDENT: &str = "  │ ";
+
+/// How thinking blocks appear above the assistant text (`[ui] show_thinking`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ShowThinking {
+    /// One `▶ thinking · N words` row; click or `Enter` expands it.
+    #[default]
+    Collapsed,
+    /// Open by default, still collapsible.
+    Expanded,
+    /// Nothing is rendered.
+    Hidden,
+}
+
+impl std::str::FromStr for ShowThinking {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_lowercase().as_str() {
+            "collapsed" => Ok(Self::Collapsed),
+            "expanded" => Ok(Self::Expanded),
+            "hidden" => Ok(Self::Hidden),
+            _ => Err(format!("invalid show_thinking: {s}")),
+        }
+    }
+}
+
 /// Typing indicator animation frames.
 const TYPING_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
@@ -54,6 +84,10 @@ pub struct RenderedMessage {
     pub is_streaming: bool,
     pub stream_cursor_pos: usize,
     pub last_update: Instant,
+    /// The user's choice for the thinking block; `None` follows `show_thinking`.
+    pub thinking_open: Option<bool>,
+    /// Built from `thinking` events; the final `message` event replaces it.
+    pub thinking_pending: bool,
 }
 
 /// A tool call being rendered.
@@ -89,6 +123,8 @@ pub struct RenderedToolResult {
 /// What a clickable row of a message does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HeaderKind {
+    /// Thinking block header: expand or collapse it.
+    Thinking,
     /// Tool call header: expand or collapse it.
     Call,
     /// Tool result header: expand or collapse it.
@@ -121,6 +157,7 @@ pub struct ConversationPane {
     last_typing_tick: Instant,
     theme: Arc<Theme>,
     reduced_motion: bool,
+    show_thinking: ShowThinking,
     #[cfg(feature = "markdown")]
     render_mode: RenderMode,
 }
@@ -142,9 +179,37 @@ impl ConversationPane {
             last_typing_tick: Instant::now(),
             theme,
             reduced_motion,
+            show_thinking: ShowThinking::default(),
             #[cfg(feature = "markdown")]
             render_mode: RenderMode::Auto,
         }
+    }
+
+    /// Set how thinking blocks are shown (`Hidden` renders nothing, also for blocks already built).
+    pub fn set_show_thinking(&mut self, mode: ShowThinking) {
+        self.show_thinking = mode;
+    }
+
+    /// Rebuild the pane from a resumed session's messages (user and assistant text, with
+    /// the thinking each assistant message carries).
+    pub fn load_history(&mut self, messages: &[Message]) {
+        for msg in messages {
+            let shown = match msg.role {
+                MessageRole::User => true,
+                MessageRole::Assistant => {
+                    !msg.content.is_empty()
+                        || msg
+                            .thinking
+                            .as_deref()
+                            .is_some_and(|t| !t.trim().is_empty())
+                }
+                MessageRole::System | MessageRole::Tool => false,
+            };
+            if shown {
+                self.add_message(msg.clone());
+            }
+        }
+        self.scroll_to_bottom();
     }
 
     /// Set the markdown render mode (feature-gated).
@@ -169,6 +234,10 @@ impl ConversationPane {
         match event {
             Event::Message(msg) => self.add_message(msg.clone()),
             Event::Token(token) => self.append_token(&token.delta),
+            Event::Thinking(thinking) => self.append_thinking(&thinking.content, thinking.ts),
+            // A retried attempt starts over, so its partial thinking is dropped.
+            Event::ModelCall(call) if call.retried => self.drop_pending_thinking(),
+            Event::Interrupted(_) | Event::Error(_) => self.settle_pending_thinking(),
             Event::ToolCall(call) => self.add_or_update_tool_call(call.clone()),
             Event::ToolResult(result) => self.add_tool_result(result.clone()),
             Event::Diff(event) => self.attach_diff(&event.id, event.diff.clone()),
@@ -179,16 +248,26 @@ impl ConversationPane {
         }
     }
 
-    /// Add a new message to the conversation.
+    /// Add a new message to the conversation. An assistant message replaces the block
+    /// streamed from `thinking` events for the same model call, keeping its open state.
     fn add_message(&mut self, message: Message) {
-        let rendered = RenderedMessage {
+        let mut rendered = RenderedMessage {
             message,
             tool_calls: Vec::new(),
             tool_results: Vec::new(),
             is_streaming: false,
             stream_cursor_pos: 0,
             last_update: Instant::now(),
+            thinking_open: None,
+            thinking_pending: false,
         };
+
+        if rendered.message.role == MessageRole::Assistant
+            && self.messages.back().is_some_and(|m| m.thinking_pending)
+            && let Some(pending) = self.messages.pop_back()
+        {
+            rendered.thinking_open = pending.thinking_open;
+        }
 
         self.messages.push_back(rendered);
         if self.messages.len() > MAX_MESSAGES {
@@ -197,6 +276,62 @@ impl ConversationPane {
 
         if self.auto_scroll {
             self.scroll_to_bottom();
+        }
+    }
+
+    /// Stream a thinking delta into the block above the answer that is being generated.
+    fn append_thinking(&mut self, delta: &str, ts: u64) {
+        if self.show_thinking == ShowThinking::Hidden || delta.is_empty() {
+            return;
+        }
+        match self.messages.back_mut() {
+            Some(last) if last.thinking_pending => {
+                last.message
+                    .thinking
+                    .get_or_insert_with(String::new)
+                    .push_str(delta);
+                last.last_update = Instant::now();
+            }
+            _ => {
+                self.messages.push_back(RenderedMessage {
+                    message: Message {
+                        role: MessageRole::Assistant,
+                        content: String::new(),
+                        tool_calls: None,
+                        tool_call_id: None,
+                        ts,
+                        thinking: Some(delta.to_string()),
+                        extras: Default::default(),
+                    },
+                    tool_calls: Vec::new(),
+                    tool_results: Vec::new(),
+                    is_streaming: false,
+                    stream_cursor_pos: 0,
+                    last_update: Instant::now(),
+                    thinking_open: None,
+                    thinking_pending: true,
+                });
+                if self.messages.len() > MAX_MESSAGES {
+                    self.messages.pop_front();
+                }
+            }
+        }
+        if self.auto_scroll {
+            self.scroll_to_bottom();
+        }
+    }
+
+    /// Remove the block of an attempt that is being retried.
+    fn drop_pending_thinking(&mut self) {
+        if self.messages.back().is_some_and(|m| m.thinking_pending) {
+            self.messages.pop_back();
+        }
+    }
+
+    /// The turn ended without a final message: keep what streamed, but it is no longer live.
+    fn settle_pending_thinking(&mut self) {
+        if let Some(last) = self.messages.back_mut() {
+            last.thinking_pending = false;
         }
     }
 
@@ -381,9 +516,11 @@ impl ConversationPane {
         }
     }
 
-    /// Keyboard equivalent of clicking the tool calls of the selected message: expand them,
-    /// then show every diff row where one was cut, then collapse them again.
+    /// Keyboard equivalent of clicking the rows of the selected message: open its thinking
+    /// block, then expand its tool calls, then show every diff row where one was cut, then
+    /// collapse them all again.
     pub fn toggle_selected(&mut self) {
+        let mode = self.show_thinking;
         let Some(msg) = self
             .list_state
             .selected()
@@ -391,15 +528,29 @@ impl ConversationPane {
         else {
             return;
         };
-        if msg.tool_calls.iter().any(|tc| !tc.expanded) {
+        let has_thinking = mode != ShowThinking::Hidden && thinking_text(msg).is_some();
+        if has_thinking && !thinking_is_open(msg, mode) {
+            msg.thinking_open = Some(true);
+        } else if msg.tool_calls.iter().any(|tc| !tc.expanded) {
             msg.tool_calls.iter_mut().for_each(|tc| tc.expanded = true);
         } else if msg.tool_calls.iter().any(|tc| tc.has_hidden_rows()) {
             msg.tool_calls.iter_mut().for_each(|tc| tc.show_all = true);
         } else {
+            if has_thinking {
+                msg.thinking_open = Some(false);
+            }
             for tc in &mut msg.tool_calls {
                 tc.expanded = false;
                 tc.show_all = false;
             }
+        }
+    }
+
+    /// Open or close a message's thinking block.
+    fn toggle_thinking(&mut self, msg_idx: usize) {
+        let mode = self.show_thinking;
+        if let Some(msg) = self.messages.get_mut(msg_idx) {
+            msg.thinking_open = Some(!thinking_is_open(msg, mode));
         }
     }
 
@@ -436,6 +587,7 @@ impl ConversationPane {
                     });
                     if let Some((kind, item)) = header {
                         match kind {
+                            HeaderKind::Thinking => self.toggle_thinking(idx),
                             HeaderKind::Call => self.toggle_expand(idx, true, item),
                             HeaderKind::Result => self.toggle_expand(idx, false, item),
                             HeaderKind::MoreRows => self.show_all_rows(idx, item),
@@ -540,6 +692,7 @@ impl ConversationPane {
     /// tool call/result headers as `(line, is_call, index)` for mouse hit-testing.
     fn render_message(&self, idx: usize, msg: &RenderedMessage, width: usize) -> MessageItem<'_> {
         let mut lines = Vec::new();
+        let mut headers = Vec::new();
 
         // Role chip + content
         match msg.message.role {
@@ -559,86 +712,22 @@ impl ConversationPane {
                     Span::raw(" "),
                 ];
 
-                if msg.is_streaming {
-                    // Streaming: show content + cursor (plain text during streaming)
-                    let content = msg.message.content.clone();
-                    let cursor_pos = msg.stream_cursor_pos.min(content.len());
-                    let before = content[..cursor_pos].to_string();
-                    let after = if cursor_pos < content.len() {
-                        content[cursor_pos..].to_string()
-                    } else {
-                        String::new()
-                    };
-
-                    let mut spans = chip_spans;
-                    spans.push(Span::styled(
-                        before,
-                        self.theme.style(SemanticRole::CanvasFg),
-                    ));
-
-                    // Blinking cursor
-                    if !self.reduced_motion
-                        && (Instant::now().elapsed().as_millis() / 500).is_multiple_of(2)
-                    {
-                        spans.push(Span::styled(
-                            "█",
-                            self.theme
-                                .style(SemanticRole::CanvasFg)
-                                .add_modifier(Modifier::SLOW_BLINK),
-                        ));
-                    } else if self.reduced_motion {
-                        spans.push(Span::styled("|", self.theme.style(SemanticRole::CanvasFg)));
-                    }
-
-                    if !after.is_empty() {
-                        spans.push(Span::styled(
-                            after,
-                            self.theme.style(SemanticRole::CanvasFg),
-                        ));
-                    }
-
-                    // Typing indicator
-                    if self.typing_indicator && !self.reduced_motion {
-                        spans.push(Span::raw(" "));
-                        spans.push(Span::styled(
-                            TYPING_FRAMES[self.typing_frame],
-                            self.theme.style(SemanticRole::Pending),
-                        ));
-                    } else if self.typing_indicator && self.reduced_motion {
-                        spans.push(Span::raw(" …"));
-                    }
-
-                    lines.push(Line::from(spans));
-                } else {
-                    // Non-streaming: render with markdown if enabled
-                    #[cfg(feature = "markdown")]
-                    {
-                        let markdown_lines = render_markdown(
-                            &msg.message.content,
-                            &self.theme,
-                            width as u16,
-                            self.render_mode,
-                        );
-                        // Prepend chip to first line
-                        if let Some(first_line) = markdown_lines.first() {
-                            let mut chip_spans_with_content = chip_spans.clone();
-                            chip_spans_with_content.extend(first_line.spans.iter().cloned());
-                            lines.push(Line::from(chip_spans_with_content));
-                        }
-                        // Add remaining lines
-                        for line in markdown_lines.iter().skip(1) {
-                            lines.push(line.clone());
-                        }
-                    }
-                    #[cfg(not(feature = "markdown"))]
-                    {
-                        let mut spans = chip_spans;
-                        spans.push(Span::styled(
-                            msg.message.content.clone(),
-                            self.theme.style(SemanticRole::CanvasFg),
-                        ));
-                        lines.push(Line::from(spans));
-                    }
+                // The thinking block sits above the text; the chip leads whichever comes first.
+                let mut thinking = self.thinking_rows(msg, width);
+                let has_thinking = !thinking.is_empty();
+                let content = self.assistant_lines(msg, width, has_thinking);
+                if has_thinking {
+                    headers.push((0, HeaderKind::Thinking, 0));
+                    let mut first = chip_spans;
+                    first.extend(thinking.remove(0).spans);
+                    lines.push(Line::from(first));
+                    lines.extend(thinking);
+                    lines.extend(content);
+                } else if let Some((first_line, rest)) = content.split_first() {
+                    let mut first = chip_spans;
+                    first.extend(first_line.spans.iter().cloned());
+                    lines.push(Line::from(first));
+                    lines.extend(rest.iter().cloned());
                 }
             }
             MessageRole::Tool => {
@@ -665,7 +754,6 @@ impl ConversationPane {
 
         // Tool calls
         let mut lines = wrap_block(lines, width, true);
-        let mut headers = Vec::new();
         for (tc_idx, tc) in msg.tool_calls.iter().enumerate() {
             headers.push((lines.len(), HeaderKind::Call, tc_idx));
             lines.extend(wrap_block(
@@ -711,6 +799,140 @@ impl ConversationPane {
             ListItem::new(lines).style(self.theme.style(SemanticRole::CanvasBg)),
             headers,
         )
+    }
+
+    /// Rows of an assistant message's text, without the role chip.
+    fn assistant_lines(
+        &self,
+        msg: &RenderedMessage,
+        width: usize,
+        has_thinking: bool,
+    ) -> Vec<Line<'static>> {
+        #[cfg(not(feature = "markdown"))]
+        let _ = width;
+        if msg.message.content.is_empty() && !msg.is_streaming && has_thinking {
+            return Vec::new();
+        }
+        if msg.is_streaming {
+            // Streaming: show content + cursor (plain text during streaming)
+            let content = msg.message.content.clone();
+            let cursor_pos = msg.stream_cursor_pos.min(content.len());
+            let before = content[..cursor_pos].to_string();
+            let after = if cursor_pos < content.len() {
+                content[cursor_pos..].to_string()
+            } else {
+                String::new()
+            };
+
+            let mut spans = vec![Span::styled(
+                before,
+                self.theme.style(SemanticRole::CanvasFg),
+            )];
+
+            // Blinking cursor
+            if !self.reduced_motion
+                && (Instant::now().elapsed().as_millis() / 500).is_multiple_of(2)
+            {
+                spans.push(Span::styled(
+                    "█",
+                    self.theme
+                        .style(SemanticRole::CanvasFg)
+                        .add_modifier(Modifier::SLOW_BLINK),
+                ));
+            } else if self.reduced_motion {
+                spans.push(Span::styled("|", self.theme.style(SemanticRole::CanvasFg)));
+            }
+
+            if !after.is_empty() {
+                spans.push(Span::styled(
+                    after,
+                    self.theme.style(SemanticRole::CanvasFg),
+                ));
+            }
+
+            // Typing indicator
+            if self.typing_indicator && !self.reduced_motion {
+                spans.push(Span::raw(" "));
+                spans.push(Span::styled(
+                    TYPING_FRAMES[self.typing_frame],
+                    self.theme.style(SemanticRole::Pending),
+                ));
+            } else if self.typing_indicator && self.reduced_motion {
+                spans.push(Span::raw(" …"));
+            }
+
+            return vec![Line::from(spans)];
+        }
+
+        // Non-streaming: render with markdown if enabled
+        #[cfg(feature = "markdown")]
+        {
+            render_markdown(
+                &msg.message.content,
+                &self.theme,
+                width as u16,
+                self.render_mode,
+            )
+        }
+        #[cfg(not(feature = "markdown"))]
+        {
+            vec![Line::from(Span::styled(
+                msg.message.content.clone(),
+                self.theme.style(SemanticRole::CanvasFg),
+            ))]
+        }
+    }
+
+    /// The thinking block of an assistant message: a header row, plus the text while open.
+    /// Muted and italic, never part of the visible output. Empty when there is nothing to
+    /// show or `show_thinking` is `hidden`.
+    fn thinking_rows(&self, msg: &RenderedMessage, width: usize) -> Vec<Line<'static>> {
+        if self.show_thinking == ShowThinking::Hidden {
+            return Vec::new();
+        }
+        let Some(text) = thinking_text(msg) else {
+            return Vec::new();
+        };
+        let open = thinking_is_open(msg, self.show_thinking);
+        let live = msg.thinking_pending && msg.message.content.is_empty();
+        let words = text.split_whitespace().count();
+        let unit = if words == 1 { "word" } else { "words" };
+        let label = if live { "thinking…" } else { "thinking" };
+        let style = self
+            .theme
+            .style(SemanticRole::CanvasMuted)
+            .add_modifier(Modifier::ITALIC);
+
+        let glyph = if open { "▼" } else { "▶" };
+        let mut rows = vec![Line::from(Span::styled(
+            format!("{glyph} {label} · {words} {unit}"),
+            style,
+        ))];
+        if open {
+            let body: Vec<Line<'static>> = text
+                .lines()
+                .map(|l| {
+                    Line::from(vec![
+                        Span::raw(THINKING_INDENT),
+                        Span::styled(diff_view::clean(l), style),
+                    ])
+                })
+                .collect();
+            let mut body = wrap_block(body, width, false);
+            if body.len() > THINKING_ROWS {
+                let skipped = body.len() - THINKING_ROWS;
+                body.drain(..skipped);
+                body.insert(
+                    0,
+                    Line::from(vec![
+                        Span::raw(THINKING_INDENT),
+                        Span::styled(format!("… {skipped} earlier lines"), style),
+                    ]),
+                );
+            }
+            rows.extend(body);
+        }
+        rows
     }
 
     /// Render a tool call.
@@ -879,6 +1101,19 @@ impl ConversationPane {
             self.list_state.select(Some(0));
         }
     }
+}
+
+/// The readable thinking of a message, if it has any.
+fn thinking_text(msg: &RenderedMessage) -> Option<&str> {
+    msg.message
+        .thinking
+        .as_deref()
+        .filter(|t| !t.trim().is_empty())
+}
+
+/// Whether a message's thinking block is open: the user's choice, else the configured default.
+fn thinking_is_open(msg: &RenderedMessage, mode: ShowThinking) -> bool {
+    msg.thinking_open.unwrap_or(mode == ShowThinking::Expanded)
 }
 
 /// Wrap a message's lines to `width` cells. With `chip`, the first line starts with a role
@@ -1381,6 +1616,269 @@ mod tests {
             pane.toggle_selected();
             assert!(!pane.messages[0].tool_calls[0].expanded);
             assert!(!pane.messages[0].tool_calls[0].show_all);
+        }
+    }
+
+    mod thinking {
+        use super::*;
+        use crate::events::{ModelCall, Thinking};
+        use crate::ui::components::test_util::click;
+
+        const REASONING: &str = "first compare the two options then pick the cheaper one";
+
+        fn think(pane: &mut ConversationPane, delta: &str) {
+            pane.handle_event(&Event::Thinking(Thinking {
+                content: delta.to_string(),
+                ts: 1,
+            }));
+        }
+
+        fn answer(thinking: Option<&str>, content: &str) -> Message {
+            Message {
+                role: MessageRole::Assistant,
+                content: content.to_string(),
+                tool_calls: None,
+                tool_call_id: None,
+                ts: 2,
+                thinking: thinking.map(str::to_string),
+                extras: Default::default(),
+            }
+        }
+
+        /// A finished model call: streamed thinking, then the final message.
+        fn pane_with(mode: ShowThinking, content: &str) -> ConversationPane {
+            let mut pane = ConversationPane::new(Theme::default_dark());
+            pane.set_show_thinking(mode);
+            think(&mut pane, "first compare the two options ");
+            think(&mut pane, "then pick the cheaper one");
+            pane.handle_event(&Event::Message(answer(Some(REASONING), content)));
+            pane
+        }
+
+        fn screen(pane: &mut ConversationPane, w: u16, h: u16) -> Vec<String> {
+            let area = RRect::new(0, 0, w, h);
+            let mut buf = Buffer::empty(area);
+            pane.render(area, &mut buf);
+            (0..h)
+                .map(|y| {
+                    (0..w)
+                        .map(|x| buf[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                        .trim_end()
+                        .to_string()
+                })
+                .collect()
+        }
+
+        fn text(pane: &mut ConversationPane, w: u16, h: u16) -> String {
+            screen(pane, w, h).join("\n")
+        }
+
+        #[test]
+        fn collapsed_is_one_row_above_the_answer() {
+            for (w, h) in [(80, 24), (120, 40)] {
+                let mut pane = pane_with(ShowThinking::Collapsed, "Use the cheaper one.");
+                let rows = screen(&mut pane, w, h);
+                let head = rows
+                    .iter()
+                    .position(|r| r.contains("assistant"))
+                    .expect("chip row");
+                assert!(rows[head].contains("▶ thinking · 10 words"), "{rows:?}");
+                assert!(rows[head + 1].contains("Use the cheaper one."), "{rows:?}");
+                assert!(!rows.join("\n").contains("compare"));
+            }
+        }
+
+        #[test]
+        fn thinking_streams_live_then_the_message_replaces_it() {
+            let mut pane = ConversationPane::new(Theme::default_dark());
+            think(&mut pane, "first compare ");
+            assert_eq!(pane.len(), 1);
+            assert!(text(&mut pane, 80, 10).contains("▶ thinking… · 2 words"));
+
+            // Tokens stream into the same row, which stops being live.
+            pane.handle_event(&Event::Token(crate::events::Token {
+                delta: "Use".to_string(),
+                ts: 2,
+            }));
+            let shown = text(&mut pane, 80, 10);
+            assert!(shown.contains("▶ thinking · 2 words") && shown.contains("Use"));
+
+            pane.handle_event(&Event::Message(answer(Some("first compare "), "Use it")));
+            assert_eq!(pane.len(), 1, "the final message replaces the live block");
+            assert!(!pane.messages[0].thinking_pending);
+            assert_eq!(pane.messages[0].message.content, "Use it");
+        }
+
+        #[test]
+        fn expanded_mode_opens_by_default_and_wraps_with_a_hanging_indent() {
+            let long = "reason ".repeat(30);
+            let mut pane = ConversationPane::new(Theme::default_dark());
+            pane.set_show_thinking(ShowThinking::Expanded);
+            pane.handle_event(&Event::Message(answer(Some(&long), "Done.")));
+            for (w, h) in [(80, 24), (120, 40)] {
+                let rows = screen(&mut pane, w, h);
+                assert!(rows.iter().any(|r| r.contains("▼ thinking · 30 words")));
+                assert!(rows.iter().all(|r| r.chars().count() <= w as usize));
+                let body: Vec<_> = rows.iter().filter(|r| r.contains("reason")).collect();
+                assert!(body.len() > 1, "long thinking wraps");
+                let col = |r: &str| r[..r.find("reason").unwrap()].chars().count();
+                assert!(body.iter().all(|r| col(r) == col(body[0])), "{body:?}");
+                assert!(rows.iter().any(|r| r.contains("Done.")));
+            }
+        }
+
+        #[test]
+        fn hidden_mode_renders_nothing_and_builds_no_block() {
+            let mut pane = pane_with(ShowThinking::Hidden, "Use the cheaper one.");
+            assert_eq!(pane.len(), 1);
+            let shown = text(&mut pane, 80, 10);
+            assert!(!shown.contains("thinking") && !shown.contains("compare"));
+            assert!(shown.contains("assistant") && shown.contains("Use the cheaper one."));
+            pane.toggle_selected();
+            assert_eq!(pane.messages[0].thinking_open, None);
+        }
+
+        #[test]
+        fn enter_and_click_toggle_the_block() {
+            let mut pane = pane_with(ShowThinking::Collapsed, "Use the cheaper one.");
+            pane.scroll_to_bottom();
+            assert!(!text(&mut pane, 80, 24).contains("compare"));
+
+            pane.toggle_selected();
+            let rows = screen(&mut pane, 80, 24);
+            assert!(rows.iter().any(|r| r.contains("▼ thinking")));
+            assert!(rows.iter().any(|r| r.contains("compare the two options")));
+            pane.toggle_selected();
+            assert!(!text(&mut pane, 80, 24).contains("compare"));
+
+            let head = screen(&mut pane, 80, 24)
+                .iter()
+                .position(|r| r.contains("▶ thinking"))
+                .unwrap();
+            assert!(pane.handle_mouse(click(10, head as u16)));
+            assert!(text(&mut pane, 80, 24).contains("compare the two options"));
+            let head = screen(&mut pane, 80, 24)
+                .iter()
+                .position(|r| r.contains("▼ thinking"))
+                .unwrap();
+            assert!(pane.handle_mouse(click(10, head as u16)));
+            assert!(!text(&mut pane, 80, 24).contains("compare"));
+        }
+
+        #[test]
+        fn enter_opens_thinking_before_the_tool_calls() {
+            let mut pane = pane_with(ShowThinking::Collapsed, "Running it.");
+            pane.handle_event(&Event::ToolCall(ToolCall {
+                id: "t1".to_string(),
+                name: "read".to_string(),
+                args: serde_json::json!({"path": "a"}),
+                status: ToolCallStatus::Pending,
+            }));
+            pane.scroll_to_bottom();
+            pane.toggle_selected();
+            assert!(pane.messages[0].thinking_open == Some(true));
+            assert!(!pane.messages[0].tool_calls[0].expanded);
+            pane.toggle_selected();
+            assert!(pane.messages[0].tool_calls[0].expanded);
+            pane.toggle_selected();
+            assert!(!pane.messages[0].tool_calls[0].expanded);
+            assert_eq!(pane.messages[0].thinking_open, Some(false));
+        }
+
+        #[test]
+        fn thinking_is_not_visible_output() {
+            let pane = pane_with(ShowThinking::Expanded, "Use the cheaper one.");
+            assert_eq!(pane.messages[0].message.content, "Use the cheaper one.");
+            assert_eq!(
+                pane.messages[0].message.thinking.as_deref(),
+                Some(REASONING)
+            );
+            // A message with only thinking shows the block and no empty answer row.
+            let mut only = ConversationPane::new(Theme::default_dark());
+            only.handle_event(&Event::Message(answer(Some("hm"), "")));
+            let rows = screen(&mut only, 60, 8);
+            assert!(
+                rows.iter()
+                    .any(|r| r.contains("assistant") && r.contains("▶ thinking"))
+            );
+        }
+
+        #[test]
+        fn a_retried_attempt_drops_its_partial_block() {
+            let mut pane = ConversationPane::new(Theme::default_dark());
+            think(&mut pane, "half a thought");
+            pane.handle_event(&Event::ModelCall(ModelCall {
+                iteration: 1,
+                attempt: 1,
+                model: "m".to_string(),
+                ttft_ms: None,
+                total_ms: 5,
+                usage: None,
+                usage_estimated: false,
+                cost_usd: None,
+                stop_reason: None,
+                error: Some("stream interrupted".to_string()),
+                retried: true,
+                ts: 1,
+            }));
+            assert!(pane.is_empty());
+        }
+
+        #[test]
+        fn an_interrupted_turn_keeps_the_block_but_stops_it_being_live() {
+            let mut pane = ConversationPane::new(Theme::default_dark());
+            think(&mut pane, "half a thought");
+            pane.handle_event(&Event::Interrupted(crate::events::Interrupted {
+                user_initiated: true,
+            }));
+            let shown = text(&mut pane, 60, 8);
+            assert!(shown.contains("▶ thinking · 3 words"), "{shown}");
+        }
+
+        #[test]
+        fn long_thinking_keeps_its_newest_rows() {
+            let body: String = (0..100).map(|i| format!("step {i}\n")).collect();
+            let mut pane = ConversationPane::new(Theme::default_dark());
+            pane.set_show_thinking(ShowThinking::Expanded);
+            pane.handle_event(&Event::Message(answer(Some(&body), "Done.")));
+            let shown = text(&mut pane, 80, 80);
+            assert!(shown.contains("… 60 earlier lines"), "{shown}");
+            assert!(shown.contains("step 99") && !shown.contains("step 10\n"));
+            assert!(shown.contains("Done."), "the answer is never cut off");
+        }
+
+        #[test]
+        fn resumed_history_rebuilds_blocks_from_message_thinking() {
+            let history = [
+                Message {
+                    role: MessageRole::User,
+                    ..answer(None, "Which one?")
+                },
+                answer(Some(REASONING), "The cheaper one."),
+                Message {
+                    role: MessageRole::Tool,
+                    tool_call_id: Some("t".to_string()),
+                    ..answer(None, "tool output")
+                },
+                answer(None, ""),
+            ];
+            for (mode, expect) in [
+                (ShowThinking::Collapsed, "▶ thinking · 10 words"),
+                (ShowThinking::Expanded, "compare the two options"),
+            ] {
+                let mut pane = ConversationPane::new(Theme::default_dark());
+                pane.set_show_thinking(mode);
+                pane.load_history(&history);
+                assert_eq!(pane.len(), 2, "only user and assistant text with content");
+                let shown = text(&mut pane, 80, 24);
+                assert!(shown.contains(expect), "{shown}");
+                assert!(shown.contains("The cheaper one."));
+            }
+            let mut hidden = ConversationPane::new(Theme::default_dark());
+            hidden.set_show_thinking(ShowThinking::Hidden);
+            hidden.load_history(&history);
+            assert!(!text(&mut hidden, 80, 24).contains("thinking"));
         }
     }
 }

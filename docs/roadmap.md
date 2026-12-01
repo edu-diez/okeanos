@@ -2,7 +2,7 @@
 
 Where okeanos is, how work is organized, and what is next. For the full release history see [CHANGELOG.md](../CHANGELOG.md); for requirements see [design/product-spec.md](design/product-spec.md).
 
-**Current version:** `0.30.0` (pre-1.0: any minor release may contain breaking changes).
+**Current version:** `0.31.0` (pre-1.0: any minor release may contain breaking changes).
 
 ## How we work
 
@@ -57,23 +57,11 @@ Where okeanos is, how work is organized, and what is next. For the full release 
 | 0.28.0 | — | TUI mouse support, working provider setup with model listing |
 | 0.29.0 | — | TUI usability pass: slash commands in the prompt, `/model` picker and `/provider`, prompt history, "Jump to latest", wrapped conversation and logs, one-row status bar with MCP chip, consistent pane layout |
 | 0.30.0 | M40 | File edits as diffs: `Tool::preview` for `edit`/`write`/`delete`, `diff` on `approval_request` and a `diff` event, diff rows in the conversation and a scrollable diff in the approval modal, `diff_add`/`diff_remove` theme tokens |
+| 0.31.0 | M41 | Thinking blocks in the conversation (`[ui] show_thinking`: collapsed, expanded, hidden), live while the model thinks, rebuilt from `Message.thinking` on `--resume` (which now repaints the pane) |
 
 ## Next
 
-Planned conversation-pane content, in suggested order (M40 shipped in 0.30.0). The gap today: the pane renders user and assistant messages, tool calls and results (arguments as JSON, output cut at 30 lines), and nothing else. Thoughts, questions to the user and error/interruption/compaction notices are missing. Each milestone follows the usual rules: update `tui-design.md` (and `product-spec.md` with new `FR-*`, each mapped to a test) in the same change, keep headless/RPC event parity (tui-design §7), and finish with `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings` and `cargo test`. Visual changes need design review (AGENTS.md): settle the open questions below before coding.
-
-### M41: thinking blocks
-
-**Today.** `Event::Thinking` and `Message.thinking` exist (thinking is captured apart from visible output and only replayed into context for large-context frontier models), but `ConversationPane` ignores both.
-
-**Scope.**
-- A muted, italic "thinking" block above the assistant text. Collapsed by default to a single row (`▶ thinking · N words`); click or `Enter` expands it. While the model is thinking, the typing indicator says "thinking…" and the block streams.
-- `[ui] show_thinking = "collapsed" | "expanded" | "hidden"` (default `collapsed`). `hidden` renders nothing.
-- No change to context handling or cost accounting; resumed sessions rebuild blocks from `Message.thinking` in the session log.
-
-**Acceptance.** Thinking never counts as visible output or enters the UI-only path into the model context. All three modes covered by tests, including wrapping and a resumed session. Headless/RPC output is unchanged.
-
-**Open questions.** Whether `Event::Thinking` carries deltas or full blocks for each provider (check `src/model/*`), and how to show providers that only report a summary.
+Planned conversation-pane content, in suggested order (M40 shipped in 0.30.0, M41 in 0.31.0). The gap today: the pane renders user and assistant messages, thinking, tool calls and results (arguments as JSON, output cut at 30 lines), and nothing else. Questions to the user and error/interruption/compaction notices are missing. Each milestone follows the usual rules: update `tui-design.md` (and `product-spec.md` with new `FR-*`, each mapped to a test) in the same change, keep headless/RPC event parity (tui-design §7), and finish with `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings` and `cargo test`. Visual changes need design review (AGENTS.md): settle the open questions below before coding.
 
 ### M42: questions to the user
 
@@ -106,7 +94,7 @@ The Logs panel keeps the verbose detail.
 
 **Open questions.** Whether consecutive retries collapse into one updating row.
 
-Suggested order: M41 and M43 (small and independent; M40 already introduced the shared diff rendering and theme tokens), then M42 (largest: new tool, events and RPC surface). Each can ship as its own minor version or share one.
+Suggested order: M43 (small and independent; M40 already introduced the shared diff rendering and theme tokens), then M42 (largest: new tool, events and RPC surface). Each can ship as its own minor version or share one.
 
 ## Not planned or deferred
 

@@ -4,6 +4,11 @@ All notable changes to okeanos are documented here. The format follows [Keep a C
 
 Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](docs/roadmap.md).
 
+## [0.31.0]
+### Added
+- Thinking blocks in the TUI conversation: a model's reasoning shows as a muted italic block above its answer, collapsed to `▶ thinking · N words` by default (click it or press `Enter` on the message to open it). While the model thinks the block is live (`▶ thinking… · N words`) and streams when open. Long blocks keep their newest 40 rows so the answer is never pushed out. `[ui] show_thinking = "collapsed" | "expanded" | "hidden"` picks the default (invalid values fail `okeanos config validate`); `hidden` renders nothing. Context handling, cost accounting and the headless/RPC events are unchanged.
+- `--resume` now repaints the previous user and assistant messages in the conversation pane, with thinking blocks rebuilt from the session log.
+
 ## [0.30.0]
 ### Added
 - File edits as diffs: `edit`, `write` and `delete` calls now show what they change. In the TUI the conversation row shows the path and `+N −M`; expanded (click or `Enter`), it shows numbered hunks with `+`/`-` prefixes (capped at 40 rows with a "… N more lines" row that expands on click or `Enter`). The approval modal shows the full diff in a scrollable region (`↑`/`↓`, `PgUp`/`PgDn`, `Home`/`End`, wheel) instead of the raw arguments. A patch that can't be applied shows `✗ preview failed: <reason>` instead of a blank diff. `delete` shows the removed text of a file, and path and size for directories and binary files.

@@ -183,6 +183,7 @@ pub(crate) async fn run_interactive_tui(
     let mut conversation =
         Conversation::with_system_prompt(system_prompt, context_cap, model_capabilities);
 
+    let history_for_pane = restored_messages.clone();
     restore_messages(&mut conversation, restored_messages);
 
     // Create tool registry with tier-appropriate tools (using restored todo list)
@@ -264,6 +265,17 @@ pub(crate) async fn run_interactive_tui(
         .context("failed to create TUI app")?;
 
     // Set provider/model configuration status for welcome screen
+    let show_thinking = config
+        .ui
+        .as_ref()
+        .and_then(|u| u.show_thinking.as_deref())
+        .and_then(|m| {
+            m.parse::<okeanos::ui::components::conversation::ShowThinking>()
+                .ok()
+        })
+        .unwrap_or_default();
+    tui_app.conversation.set_show_thinking(show_thinking);
+    tui_app.conversation.load_history(&history_for_pane);
     tui_app.set_permission_mode(permission_mode);
     tui_app.set_current_model(&model_name);
     let config_root = cli.root.clone();

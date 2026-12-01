@@ -452,6 +452,8 @@ pub struct UiSection {
     pub theme: Option<String>, // "dark" or "light"
     /// Markdown rendering mode for assistant messages: "plain", "markdown", or "auto" (default: "auto")
     pub markdown_render: Option<String>,
+    /// Thinking blocks above assistant text: "collapsed" (default), "expanded" or "hidden".
+    pub show_thinking: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -786,6 +788,17 @@ impl Config {
                     message: "context.max_elapsed_sec must be > 0".to_string(),
                 });
             }
+        }
+
+        // Validate UI section
+        if let Some(mode) = self.ui.as_ref().and_then(|u| u.show_thinking.as_deref())
+            && !matches!(mode, "collapsed" | "expanded" | "hidden")
+        {
+            return Err(ConfigError::Validation {
+                message: format!(
+                    "ui.show_thinking must be 'collapsed', 'expanded' or 'hidden', got '{mode}'"
+                ),
+            });
         }
 
         // Validate cost section
@@ -1775,6 +1788,24 @@ per_turn_warning_usd = -0.5
             assert!(
                 err.to_string()
                     .contains("cost.per_turn_warning_usd must be >= 0")
+            );
+        }
+
+        #[test]
+        fn test_validation_ui_show_thinking() {
+            let dir = tmp_dir();
+            let path = dir.join("config.toml");
+            for mode in ["collapsed", "expanded", "hidden"] {
+                write_file(&path, &format!("[ui]\nshow_thinking = \"{mode}\"\n"));
+                let config = Config::load_from_raw(None, Some(&path)).expect("load_raw");
+                config.validate().expect("valid mode");
+            }
+            write_file(&path, "[ui]\nshow_thinking = \"open\"\n");
+            let config = Config::load_from_raw(None, Some(&path)).expect("load_raw");
+            let err = config.validate().unwrap_err();
+            assert!(
+                err.to_string().contains("ui.show_thinking must be"),
+                "{err}"
             );
         }
 
