@@ -4,6 +4,11 @@ All notable changes to okeanos are documented here. The format follows [Keep a C
 
 Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](docs/roadmap.md).
 
+## [0.34.0]
+### Added
+- One-line installers that download the latest release binary, verify it against `SHA256SUMS.txt` and put it in your user directory: `scripts/install.sh` (Linux, macOS) and `scripts/install.ps1` (Windows, also adds the directory to your user `PATH`). Both accept `OKEANOS_VERSION` and `OKEANOS_INSTALL_DIR`.
+- Releases now include a static Linux ARM64 binary (`okeanos-aarch64-unknown-linux-musl.tar.gz`), built on a native arm64 runner and supported by `install.sh`.
+
 ## [0.33.0]
 ### Added
 - The model can ask you questions. New built-in `ask` tool (frontier and mid tiers; the small tier keeps its minimal set): `question`, optional `options` (2–8, each with a `label` and optional `description`) and `allow_free_text` (default: true without options, false with). It is read-only, needs no approval, and pauses the loop until you answer, with no timeout. The result tells the model whether you `answered`, `cancelled` (dismissed) or nobody was `unavailable`, so it can proceed on its best assumption.

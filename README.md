@@ -21,14 +21,31 @@
 
 ## Install
 
+### Install script
+
+The script downloads the latest release for your platform, verifies it against `SHA256SUMS.txt` and installs it. Linux and macOS (installs to `~/.local/bin`):
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/edu-diez/okeanos/main/scripts/install.sh | sh
+```
+
+Windows PowerShell (installs to `%LOCALAPPDATA%\Programs\okeanos\bin` and adds it to your user `PATH`):
+
+```powershell
+irm https://raw.githubusercontent.com/edu-diez/okeanos/main/scripts/install.ps1 | iex
+```
+
+Set `OKEANOS_VERSION` (e.g. `v0.33.0`) to pin a release and `OKEANOS_INSTALL_DIR` to change the destination. Re-run the script to upgrade. Prefer to read it first? It's in [`scripts/`](scripts/).
+
 ### Prebuilt binaries
 
-Download the archive for your platform from the [latest release](https://github.com/edu-diez/okeanos/releases/latest):
+To install by hand, download the archive for your platform from the [latest release](https://github.com/edu-diez/okeanos/releases/latest):
 
 | Platform | Asset |
 |---|---|
 | Linux x86_64 (glibc) | `okeanos-x86_64-unknown-linux-gnu.tar.gz` |
 | Linux x86_64 (static) | `okeanos-x86_64-unknown-linux-musl.tar.gz` |
+| Linux ARM64 (static) | `okeanos-aarch64-unknown-linux-musl.tar.gz` |
 | macOS Apple Silicon | `okeanos-aarch64-apple-darwin.tar.gz` |
 | macOS Intel | `okeanos-x86_64-apple-darwin.tar.gz` |
 | Windows x86_64 | `okeanos-x86_64-pc-windows-msvc.zip` |
