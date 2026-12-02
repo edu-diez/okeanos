@@ -485,7 +485,7 @@ impl ConversationPane {
 
         if rendered.message.role == MessageRole::Assistant
             && let Some(idx) = self.last_message_index()
-            && self.messages[idx].thinking_pending
+            && (self.messages[idx].thinking_pending || self.messages[idx].is_streaming)
             && let Some(pending) = self.messages.remove(idx)
         {
             rendered.thinking_open = pending.thinking_open;
@@ -541,7 +541,7 @@ impl ConversationPane {
     /// Remove the block of an attempt that is being retried.
     fn drop_pending_thinking(&mut self) {
         if let Some(idx) = self.last_message_index()
-            && self.messages[idx].thinking_pending
+            && (self.messages[idx].thinking_pending || self.messages[idx].is_streaming)
         {
             self.messages.remove(idx);
         }
@@ -551,19 +551,49 @@ impl ConversationPane {
     fn settle_pending_thinking(&mut self) {
         if let Some(idx) = self.last_message_index() {
             self.messages[idx].thinking_pending = false;
+            self.messages[idx].is_streaming = false;
         }
     }
 
-    /// Append a streaming token delta to the last assistant message.
+    /// Append a streaming token delta to the answer being generated. Each model call streams
+    /// into its own block, which the final assistant message replaces.
     fn append_token(&mut self, delta: &str) {
-        if let Some(idx) = self.last_message_index()
-            && let Some(last) = self.messages.get_mut(idx)
-            && last.message.role == MessageRole::Assistant
-        {
-            last.message.content.push_str(delta);
-            last.is_streaming = true;
-            last.last_update = Instant::now();
-            last.stream_cursor_pos = last.message.content.len();
+        if delta.is_empty() {
+            return;
+        }
+        let live = self.last_message_index().filter(|&i| {
+            let m = &self.messages[i];
+            m.message.role == MessageRole::Assistant && (m.is_streaming || m.thinking_pending)
+        });
+        let Some(idx) = live else {
+            self.push_item(RenderedMessage {
+                message: Message {
+                    role: MessageRole::Assistant,
+                    content: delta.to_string(),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    ts: 0,
+                    thinking: None,
+                    extras: Default::default(),
+                },
+                tool_calls: Vec::new(),
+                tool_results: Vec::new(),
+                is_streaming: true,
+                stream_cursor_pos: delta.len(),
+                last_update: Instant::now(),
+                thinking_open: None,
+                thinking_pending: false,
+                notice: None,
+            });
+            return;
+        };
+        let last = &mut self.messages[idx];
+        last.message.content.push_str(delta);
+        last.is_streaming = true;
+        last.last_update = Instant::now();
+        last.stream_cursor_pos = last.message.content.len();
+        if self.auto_scroll {
+            self.scroll_to_bottom();
         }
     }
 
@@ -1863,29 +1893,31 @@ mod tests {
     #[test]
     fn test_streaming_tokens() {
         let mut pane = ConversationPane::new(test_theme());
-        let msg = Message {
+        let assistant = |content: &str| Message {
             role: MessageRole::Assistant,
-            content: "Hello".to_string(),
+            content: content.to_string(),
             tool_calls: None,
             tool_call_id: None,
             ts: 1,
             thinking: None,
             extras: Default::default(),
         };
-        pane.handle_event(&crate::events::Event::Message(msg));
-        pane.handle_event(&crate::events::Event::Token(crate::events::Token {
-            delta: " world".to_string(),
-            ts: 2,
-        }));
-        assert!(
-            pane.messages
-                .back()
-                .unwrap()
-                .message
-                .content
-                .contains("world")
-        );
-        assert!(pane.messages.back().unwrap().is_streaming);
+        pane.handle_event(&crate::events::Event::Message(assistant("Hello")));
+        for delta in ["Next ", "call"] {
+            pane.handle_event(&crate::events::Event::Token(crate::events::Token {
+                delta: delta.to_string(),
+                ts: 2,
+            }));
+        }
+        assert_eq!(pane.len(), 2);
+        assert_eq!(pane.messages[0].message.content, "Hello");
+        assert!(!pane.messages[0].is_streaming);
+        assert_eq!(pane.messages[1].message.content, "Next call");
+        assert!(pane.messages[1].is_streaming);
+
+        pane.handle_event(&crate::events::Event::Message(assistant("Next call")));
+        assert_eq!(pane.len(), 2);
+        assert!(pane.messages.iter().all(|m| !m.is_streaming));
     }
 
     #[test]

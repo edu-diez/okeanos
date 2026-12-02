@@ -271,12 +271,20 @@ fn plan_edit(default_format: EditFormat, args: &Value) -> Result<EditPlan, ToolE
     let path = Path::new(path);
     crate::tool::workspace::guard_write(path)?;
 
-    // Determine the edit format
+    // Determine the edit format. Without an explicit `format`, the fields supplied decide
+    // it, so `old_str`/`new_str` never fail for lack of `content`.
+    let infer_str_replace = args.get("content").is_none()
+        && args.get("old_str").is_some()
+        && args.get("new_str").is_some();
     let format = args
         .get("format")
         .and_then(|v| v.as_str())
         .and_then(|s| s.parse::<EditFormat>().ok())
-        .unwrap_or(default_format);
+        .unwrap_or(if infer_str_replace {
+            EditFormat::StrReplace
+        } else {
+            default_format
+        });
 
     // Parse the edit operation based on format
     let op = match format {
@@ -795,6 +803,18 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(fs::read(&p).unwrap(), "\u{feff}a\r\nB\r\nc\r\n".as_bytes());
+    }
+
+    #[tokio::test]
+    async fn old_str_and_new_str_imply_str_replace_on_a_diff_default_tool() {
+        let dir = tempdir().unwrap();
+        let p = dir.path().join("infer.txt");
+        fs::write(&p, "a\nb\n").unwrap();
+        EditTool::new()
+            .execute(json!({"path": p.to_str().unwrap(), "old_str": "b", "new_str": "B"}))
+            .await
+            .unwrap();
+        assert_eq!(fs::read_to_string(&p).unwrap(), "a\nB\n");
     }
 
     #[tokio::test]

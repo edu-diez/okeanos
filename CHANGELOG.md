@@ -4,6 +4,11 @@ All notable changes to okeanos are documented here. The format follows [Keep a C
 
 Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](docs/roadmap.md).
 
+## [0.35.1]
+### Fixed
+- Streamed answers no longer repeat: each model call streams into its own block, which the final message replaces, so text is not appended to the previous message and only the live block shows a cursor.
+- `edit` with `old_str`/`new_str` and no `format` now does a string replace instead of failing with a missing `content` error.
+
 ## [0.35.0]
 ### Added
 - The conversation scrolls by row: the wheel moves three rows a notch and `PgUp`/`PgDn` a page, even inside a message with many tool calls (it used to jump a whole message at a time, so a long run of tool calls scrolled in blocks of random size). A scrollbar sits on the right border while there is more to see; click the track to jump, or drag the thumb.
