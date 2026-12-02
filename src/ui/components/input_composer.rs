@@ -49,6 +49,9 @@ const SPINNER_MS: u128 = 100;
 /// Most text rows the composer shows before it scrolls.
 const MAX_ROWS: usize = 10;
 
+/// Most prompts that can wait for the running turn to end.
+pub const MAX_QUEUED: usize = 5;
+
 /// Split `line` into visual rows of at most `width` cells, as contiguous char ranges
 /// `(start, end)`. Rows break after a space where possible, else inside a long word.
 /// An empty line is one empty row.
@@ -122,15 +125,22 @@ pub struct InputComposer {
     theme: Arc<Theme>,
     reduced_motion: bool,
     visible: bool,
-    disabled: bool, // During in-flight turn
+    /// A turn is running. The composer stays editable; Enter queues the prompt instead of
+    /// sending it.
+    busy: bool,
     /// When the in-flight turn started, for the "working" indicator.
     busy_since: Option<std::time::Instant>,
+    /// Prompts waiting for the turn to end, as last reported by the app (plus the ones
+    /// queued since, so the cap holds within a frame).
+    queued: usize,
     /// Cells per row that text wraps at (the text width minus one for the cursor).
     wrap_width: usize,
     /// First visual row shown, so the cursor stays visible past [`MAX_ROWS`].
     scroll: usize,
     status: ComposerStatus,
     on_submit: Option<mpsc::Sender<String>>,
+    /// Receives prompts submitted while a turn runs (falls back to `on_submit` when unset).
+    on_queue: Option<mpsc::Sender<String>>,
     on_command: Option<mpsc::Sender<CommandAction>>,
     /// Submitted prompts and commands, oldest first (this session).
     history: Vec<String>,
@@ -165,12 +175,14 @@ impl InputComposer {
             theme,
             reduced_motion,
             visible: true,
-            disabled: false,
+            busy: false,
             busy_since: None,
+            queued: 0,
             wrap_width: 77,
             scroll: 0,
             status: ComposerStatus::Ready,
             on_submit: None,
+            on_queue: None,
             on_command: None,
             history: Vec::new(),
             history_pos: None,
@@ -194,6 +206,22 @@ impl InputComposer {
     /// Set the callback for when a prompt is submitted.
     pub fn on_submit(&mut self, tx: mpsc::Sender<String>) {
         self.on_submit = Some(tx);
+    }
+
+    /// Set the channel that receives prompts submitted while a turn runs.
+    pub fn on_queue(&mut self, tx: mpsc::Sender<String>) {
+        self.on_queue = Some(tx);
+    }
+
+    /// Set how many prompts are queued, for the hint row and the queue cap.
+    pub fn set_queued(&mut self, queued: usize) {
+        self.queued = queued;
+    }
+
+    /// Replace the input with `text` (the user takes a queued prompt back to edit it).
+    pub fn set_input(&mut self, text: &str) {
+        self.history_pos = None;
+        self.set_text(text);
     }
 
     /// Set the channel that receives `/commands` typed into the composer.
@@ -233,28 +261,26 @@ impl InputComposer {
         // Could handle events like Token to update streaming status
     }
 
-    /// Disable/enable the composer (during in-flight turn).
-    pub fn set_disabled(&mut self, disabled: bool) {
-        if disabled {
+    /// Mark a turn as running or finished. The composer stays editable either way.
+    pub fn set_busy(&mut self, busy: bool) {
+        if busy {
             self.busy_since.get_or_insert_with(std::time::Instant::now);
             self.status = ComposerStatus::Running;
         } else {
             self.busy_since = None;
             self.status = ComposerStatus::Ready;
         }
-        self.disabled = disabled;
+        self.busy = busy;
     }
 
-    /// Check if disabled.
-    pub fn is_disabled(&self) -> bool {
-        self.disabled
+    /// Whether a turn is running.
+    pub fn is_busy(&self) -> bool {
+        self.busy
     }
 
-    /// Set error status.
+    /// Show a message in the hint row until the next key.
     pub fn set_error(&mut self, error: String) {
         self.status = ComposerStatus::Error(error);
-        self.disabled = false;
-        self.busy_since = None;
     }
 
     /// Get the current input as a single string.
@@ -342,8 +368,18 @@ impl InputComposer {
     /// (Windows consoles) a paste arrives as keystrokes in a tight burst, so an Enter
     /// right after another key is a pasted newline rather than a submit.
     fn handle_key_at(&mut self, key: crossterm::event::KeyEvent, now: std::time::Instant) -> bool {
-        if !self.visible || self.disabled {
+        if !self.visible {
             return false;
+        }
+        if matches!(
+            self.status,
+            ComposerStatus::Error(_) | ComposerStatus::Cancelled
+        ) {
+            self.status = if self.busy {
+                ComposerStatus::Running
+            } else {
+                ComposerStatus::Ready
+            };
         }
         let in_paste_burst = self
             .last_key_at
@@ -714,7 +750,6 @@ impl InputComposer {
         let inside = super::rect_contains(self.area, mouse.column, mouse.row);
         match mouse.kind {
             MouseEventKind::Down(_) if !inside => ComposerMouse::Ignored,
-            MouseEventKind::Down(_) if self.disabled => ComposerMouse::Handled,
             MouseEventKind::Down(MouseButton::Left) => {
                 if super::rect_contains(self.text_area, mouse.column, mouse.row) {
                     (self.cursor_line, self.cursor_col) = self.position_at(mouse.column, mouse.row);
@@ -767,12 +802,26 @@ impl InputComposer {
             }
             return;
         }
-        if !input.is_empty() {
-            if let Some(tx) = &self.on_submit {
-                let _ = tx.try_send(input.clone());
-            }
-            self.clear();
+        if input.is_empty() {
+            return;
         }
+        if self.busy {
+            // The turn runs on: keep the prompt for when it ends. A full queue keeps the
+            // text here instead of dropping it.
+            if self.queued >= MAX_QUEUED {
+                self.set_error(format!(
+                    "Queue is full ({MAX_QUEUED} prompts): wait for the turn to end"
+                ));
+                return;
+            }
+            if let Some(tx) = self.on_queue.as_ref().or(self.on_submit.as_ref()) {
+                let _ = tx.try_send(input);
+            }
+            self.queued += 1;
+        } else if let Some(tx) = &self.on_submit {
+            let _ = tx.try_send(input);
+        }
+        self.clear();
     }
 
     /// Get the height needed for the composer: 1-10 text rows (wrapped), a key-hint row
@@ -795,7 +844,7 @@ impl InputComposer {
             Modifier::REVERSED | Modifier::SLOW_BLINK
         };
         let selection = self.selection_range();
-        let show_cursor = !self.disabled && idx == self.cursor_line;
+        let show_cursor = idx == self.cursor_line;
         let cursor_col = self.cursor_col;
 
         let mut spans = Vec::new();
@@ -843,10 +892,31 @@ impl InputComposer {
                 .map_or(0, |t| t.elapsed().as_millis() / SPINNER_MS);
             SPINNER[frame as usize % SPINNER.len()]
         };
+        let queued = match self.queued {
+            0 => String::new(),
+            n => format!(" · {n} queued"),
+        };
         format!(
-            " {spinner} Working… {} · Esc to cancel ",
+            " {spinner} Working… {}{queued} · Esc to cancel ",
             format_elapsed(secs)
         )
+    }
+
+    /// The hint row: a message to the user, the working indicator while a turn runs, or
+    /// the key bindings.
+    fn hint_text(&self) -> String {
+        if let ComposerStatus::Error(message) = &self.status {
+            return format!(" {message} ");
+        }
+        if self.busy {
+            return self.working_hint();
+        }
+        match self.queued {
+            0 => " Enter: send · Shift+Enter: newline · Ctrl+P: commands · Ctrl+D: exit ".into(),
+            n => {
+                format!(" {n} queued · Enter: send next · ↑: edit · Esc: clear · Ctrl+P: commands ")
+            }
+        }
     }
 
     /// Render the input composer.
@@ -861,7 +931,7 @@ impl InputComposer {
             .title(" Input ")
             .title_style(self.theme.title_style())
             .borders(Borders::ALL)
-            .border_style(if self.disabled {
+            .border_style(if self.busy {
                 self.theme.style(SemanticRole::Warn)
             } else {
                 self.theme.style(SemanticRole::CanvasBorder)
@@ -906,7 +976,6 @@ impl InputComposer {
         // Show placeholder after the cursor if empty
         if self.lines.len() == 1
             && self.lines[0].is_empty()
-            && !self.disabled
             && let Some(first) = display_lines.first_mut()
         {
             first.spans.push(Span::styled(
@@ -916,20 +985,10 @@ impl InputComposer {
         }
 
         // Build key hints
-        let hints = if !self.show_key_hints {
-            String::new()
-        } else if self.disabled {
-            self.working_hint()
+        let hints = if self.show_key_hints {
+            self.hint_text()
         } else {
-            match self.status {
-                ComposerStatus::Ready => {
-                    " Enter: send · Shift+Enter: newline · Ctrl+P: commands · Ctrl+D: exit "
-                }
-                ComposerStatus::Running => " Running… Ctrl+C to cancel ",
-                ComposerStatus::Cancelled => " Cancelled ",
-                ComposerStatus::Error(_) => " Error ",
-            }
-            .to_string()
+            String::new()
         };
 
         if inner.height > 1 {
@@ -969,7 +1028,7 @@ mod tests {
     fn test_composer_new() {
         let composer = InputComposer::new(test_theme());
         assert!(composer.is_visible());
-        assert!(!composer.is_disabled());
+        assert!(!composer.is_busy());
         assert_eq!(composer.get_input(), "");
     }
 
@@ -1039,14 +1098,108 @@ mod tests {
     }
 
     #[test]
-    fn test_disabled_state() {
+    fn test_busy_state() {
         let mut composer = InputComposer::new(test_theme());
-        composer.set_disabled(true);
-        assert!(composer.is_disabled());
+        composer.set_busy(true);
+        assert!(composer.is_busy());
         assert_eq!(composer.status, ComposerStatus::Running);
-        composer.set_disabled(false);
-        assert!(!composer.is_disabled());
+        composer.set_busy(false);
+        assert!(!composer.is_busy());
         assert_eq!(composer.status, ComposerStatus::Ready);
+    }
+
+    #[test]
+    fn the_composer_stays_editable_and_queues_while_a_turn_runs() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut composer = InputComposer::new(test_theme());
+        let (tx, mut rx) = mpsc::channel(8);
+        let (queue_tx, mut queue_rx) = mpsc::channel(8);
+        composer.on_submit(tx);
+        composer.on_queue(queue_tx);
+        composer.set_busy(true);
+
+        assert!(composer.handle_key(key(KeyCode::Char('h'))));
+        assert!(composer.handle_key(key(KeyCode::Char('i'))));
+        assert_eq!(composer.get_input(), "hi");
+        composer.submit();
+        assert_eq!(queue_rx.try_recv().unwrap(), "hi");
+        assert!(rx.try_recv().is_err(), "nothing is sent during the turn");
+        assert_eq!(composer.get_input(), "");
+        assert_eq!(composer.queued, 1);
+
+        // Idle again: Enter sends as before.
+        composer.set_busy(false);
+        composer.set_queued(0);
+        composer.insert_text("now");
+        composer.submit();
+        assert_eq!(rx.try_recv().unwrap(), "now");
+    }
+
+    #[test]
+    fn a_busy_composer_shows_its_text_and_cursor_at_both_sizes() {
+        for width in [80u16, 120] {
+            let mut composer = InputComposer::new(test_theme());
+            composer.set_max_width(width);
+            composer.set_busy(true);
+            composer.set_queued(1);
+            composer.paste("draft the next prompt");
+            let area = RRect::new(0, 0, width, composer.required_height());
+            let mut buf = Buffer::empty(area);
+            composer.render(area, &mut buf);
+            assert!(row_text(&buf, 1).contains("draft the next prompt"));
+            let hint = row_text(&buf, area.height - 2);
+            assert!(
+                hint.contains("Working…") && hint.contains("1 queued"),
+                "{hint}"
+            );
+            let cursor = (0..width).any(|x| buf[(x, 1)].modifier.contains(Modifier::REVERSED));
+            assert!(cursor, "the cursor is drawn while a turn runs");
+        }
+    }
+
+    #[test]
+    fn a_full_queue_keeps_the_text_in_the_composer() {
+        let mut composer = InputComposer::new(test_theme());
+        let (queue_tx, mut queue_rx) = mpsc::channel(16);
+        composer.on_queue(queue_tx);
+        composer.set_busy(true);
+        composer.set_queued(MAX_QUEUED);
+        composer.insert_text("one more");
+        composer.submit();
+        assert_eq!(composer.get_input(), "one more");
+        assert!(queue_rx.try_recv().is_err());
+        assert!(matches!(composer.status, ComposerStatus::Error(ref m) if m.contains("full")));
+    }
+
+    #[test]
+    fn the_hint_row_keeps_the_working_indicator_next_to_the_queue_count() {
+        let mut composer = InputComposer::new(test_theme());
+        composer.set_busy(true);
+        composer.set_queued(2);
+        let hint = composer.hint_text();
+        assert!(
+            hint.contains("Working… 0s · 2 queued · Esc to cancel"),
+            "{hint}"
+        );
+        composer.set_busy(false);
+        assert!(composer.hint_text().contains("2 queued"));
+        composer.set_queued(0);
+        assert!(composer.hint_text().contains("Enter: send"));
+    }
+
+    #[test]
+    fn a_composer_slash_command_is_not_queued_during_a_turn() {
+        let mut composer = InputComposer::new(test_theme());
+        let (queue_tx, mut queue_rx) = mpsc::channel(4);
+        let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+        composer.on_queue(queue_tx);
+        composer.on_command(cmd_tx);
+        composer.set_busy(true);
+        composer.insert_text("/undo");
+        composer.submit();
+        assert_eq!(cmd_rx.try_recv().unwrap(), CommandAction::Undo);
+        assert!(queue_rx.try_recv().is_err());
     }
 
     #[test]
@@ -1279,7 +1432,7 @@ mod tests {
     fn a_running_turn_shows_an_animated_working_hint() {
         let mut composer = InputComposer::new(test_theme());
         composer.set_max_width(80);
-        composer.set_disabled(true);
+        composer.set_busy(true);
         let render = |c: &mut InputComposer| {
             let area = RRect::new(0, 0, 80, c.required_height());
             let mut buf = Buffer::empty(area);
@@ -1297,7 +1450,7 @@ mod tests {
         let hint = render(&mut composer);
         assert!(hint.contains("… Working…") && !SPINNER.iter().any(|f| hint.contains(f)));
 
-        composer.set_disabled(false);
+        composer.set_busy(false);
         assert!(render(&mut composer).contains("Enter: send"));
     }
 
@@ -1410,14 +1563,14 @@ mod tests {
     }
 
     #[test]
-    fn test_mouse_outside_or_disabled_composer() {
+    fn test_mouse_outside_composer_and_while_busy() {
         use crate::ui::components::test_util::click;
         let (mut composer, _) = rendered("hello");
         assert_eq!(composer.handle_mouse(click(3, 20)), ComposerMouse::Ignored);
 
-        composer.set_disabled(true);
+        composer.set_busy(true);
         assert_eq!(composer.handle_mouse(click(3, 1)), ComposerMouse::Handled);
-        assert!(composer.selection_anchor.is_none());
+        assert_eq!(composer.cursor_col, 2, "editable while a turn runs");
     }
 
     #[test]

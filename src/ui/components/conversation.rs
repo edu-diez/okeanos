@@ -249,6 +249,9 @@ pub struct ConversationPane {
     live_output: std::collections::HashMap<String, String>,
     /// Open questions by id, until their answer turns them into a notice.
     open_questions: std::collections::HashMap<String, String>,
+    /// Prompts waiting for the running turn to end (M44), oldest first. Drawn after every
+    /// message, so output that arrives meanwhile stays above them.
+    queued: Vec<String>,
     auto_scroll: bool,
     typing_indicator: bool,
     typing_frame: usize,
@@ -281,6 +284,7 @@ impl ConversationPane {
             pending_diffs: std::collections::HashMap::new(),
             live_output: std::collections::HashMap::new(),
             open_questions: std::collections::HashMap::new(),
+            queued: Vec::new(),
             auto_scroll: true,
             typing_indicator: false,
             typing_frame: 0,
@@ -293,6 +297,29 @@ impl ConversationPane {
             #[cfg(feature = "markdown")]
             render_mode: RenderMode::Auto,
         }
+    }
+
+    /// Show the prompts queued behind the running turn as muted `queued` rows at the end.
+    pub fn set_queued(&mut self, prompts: Vec<String>) {
+        self.queued = prompts;
+        if self.auto_scroll {
+            self.scroll_to_bottom();
+        }
+    }
+
+    /// The row of a queued prompt: a muted `user` chip, `queued ·` and the text.
+    fn queued_rows(&self, text: &str, width: usize) -> Vec<Line<'static>> {
+        let muted = self.theme.style(SemanticRole::CanvasMuted);
+        let chip = Style::default()
+            .fg(self.theme.color(SemanticRole::CanvasBg))
+            .bg(self.theme.color(SemanticRole::CanvasMuted))
+            .add_modifier(Modifier::BOLD);
+        let line = Line::from(vec![
+            Span::styled(" user ", chip),
+            Span::raw(" "),
+            Span::styled(format!("queued · {}", diff_view::clean(text)), muted),
+        ]);
+        wrap_block(vec![line], width, true)
     }
 
     /// Set how thinking blocks are shown (`Hidden` renders nothing, also for blocks already built).
@@ -934,12 +961,16 @@ impl ConversationPane {
     pub fn render(&mut self, area: RRect, buf: &mut Buffer) {
         // Borders (2) + horizontal padding (2) + the selection marker's column (2).
         let wrap_width = (area.width as usize).saturating_sub(6).max(1);
-        let (items, headers): (Vec<Vec<Line>>, Vec<Vec<HeaderLine>>) = self
+        let (mut items, mut headers): (Vec<Vec<Line>>, Vec<Vec<HeaderLine>>) = self
             .messages
             .iter()
             .enumerate()
             .map(|(idx, msg)| self.render_message(idx, msg, wrap_width))
             .unzip();
+        for text in &self.queued {
+            items.push(self.queued_rows(text, wrap_width));
+            headers.push(Vec::new());
+        }
         let heights: Vec<usize> = items.iter().map(|lines| lines.len().max(1)).collect();
         let starts: Vec<usize> = heights
             .iter()
@@ -3137,6 +3168,72 @@ mod tests {
             let shown = text(&mut pane, 80, 12);
             assert!(shown.find("? asked: Which port? → 8080") < shown.find("✗ model_error"));
             assert!(!shown.contains("Unanswered"));
+        }
+    }
+
+    mod queued {
+        use super::*;
+
+        fn screen(pane: &mut ConversationPane, w: u16, h: u16) -> String {
+            let area = RRect::new(0, 0, w, h);
+            let mut buf = Buffer::empty(area);
+            pane.render(area, &mut buf);
+            (0..h)
+                .map(|y| {
+                    (0..w)
+                        .map(|x| buf[(x, y)].symbol().to_string())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+
+        fn user(content: &str) -> Event {
+            Event::Message(Message {
+                role: MessageRole::User,
+                content: content.to_string(),
+                tool_calls: None,
+                tool_call_id: None,
+                ts: 1,
+                thinking: None,
+                extras: Default::default(),
+            })
+        }
+
+        #[test]
+        fn queued_prompts_show_as_muted_rows_after_the_output_at_both_sizes() {
+            for (w, h) in [(80, 24), (120, 40)] {
+                let mut pane = ConversationPane::new(Theme::default_dark());
+                pane.handle_event(&user("fix the bug"));
+                pane.set_queued(vec!["then add a test".into(), "and update docs".into()]);
+                // Output that arrives while they wait stays above them.
+                pane.handle_event(&Event::Message(Message {
+                    role: MessageRole::Assistant,
+                    content: "on it".to_string(),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    ts: 2,
+                    thinking: None,
+                    extras: Default::default(),
+                }));
+                let shown = screen(&mut pane, w, h);
+                let at = |needle: &str| shown.find(needle).unwrap_or_else(|| panic!("{needle}"));
+                assert!(at("queued · then add a test") > at("on it"), "{shown}");
+                assert!(at("queued · and update docs") > at("queued · then add a test"));
+                assert_eq!(pane.len(), 2, "queued prompts are not messages");
+            }
+        }
+
+        #[test]
+        fn a_long_queued_prompt_wraps_and_an_empty_queue_shows_nothing() {
+            let mut pane = ConversationPane::new(Theme::default_dark());
+            pane.set_queued(vec!["word ".repeat(30)]);
+            let shown = screen(&mut pane, 40, 12);
+            assert!(shown.contains("queued · word"), "{shown}");
+            assert!(shown.matches("word").count() >= 30, "wrapped, not cut");
+
+            pane.set_queued(Vec::new());
+            assert!(!screen(&mut pane, 40, 12).contains("queued"));
         }
     }
 }

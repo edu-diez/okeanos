@@ -2,7 +2,7 @@
 name = "okeanos"
 description = "Autonomous coding agent harness"
 license = "AGPL-3.0-or-later"
-version = "0.35.1"
+version = "0.36.0"
 edition = "2024"
 resolver = "2"
 

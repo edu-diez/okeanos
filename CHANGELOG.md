@@ -4,6 +4,12 @@ All notable changes to okeanos are documented here. The format follows [Keep a C
 
 Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](docs/roadmap.md).
 
+## [0.36.0]
+### Added
+- Draft and queue (M44): the prompt box stays editable while the agent works. `Enter` queues the prompt (up to 5) instead of sending it; queued prompts show in the conversation as muted `queued` rows and the hint row reads `Working… 1m 23s · 2 queued · Esc to cancel`. When the turn ends normally the oldest queued prompt is sent as a normal turn, one at a time. After a cancelled or failed turn the queue is kept but not sent: `Enter` on an empty box sends the next prompt, `↑` takes the newest back to edit it and `Esc` clears the queue.
+### Changed
+- `/model`, `/undo`, `/redo` and `/compact` typed during a turn now say `<command> is available when the turn ends.` instead of being blocked by a disabled prompt box. Pasting and clicking in the box work during a turn too.
+
 ## [0.35.1]
 ### Fixed
 - Streamed answers no longer repeat: each model call streams into its own block, which the final message replaces, so text is not appended to the previous message and only the live block shows a cursor.

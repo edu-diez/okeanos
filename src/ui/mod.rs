@@ -6,6 +6,7 @@
 pub mod clipboard;
 pub mod components;
 pub mod layout;
+pub mod prompt_queue;
 pub mod theme;
 
 use crate::events::{Event, EventReceiver, EventSender, event_channel};
@@ -78,6 +79,9 @@ pub struct TerminalApp {
     pub answer_rx: Option<mpsc::Receiver<crate::events::Answer>>,
     pub composer_tx: mpsc::Sender<String>,
     pub composer_rx: Option<mpsc::Receiver<String>>,
+    /// Prompts submitted while a turn runs arrive here (M44) and wait in `queue`.
+    queue_rx: mpsc::Receiver<String>,
+    queue: prompt_queue::PromptQueue,
     /// Channel for command palette actions
     pub palette_tx: mpsc::Sender<CommandAction>,
     pub palette_rx: mpsc::Receiver<CommandAction>,
@@ -152,6 +156,7 @@ impl TerminalApp {
         let (approval_tx, approval_rx) = mpsc::channel(16);
         let (answer_tx, answer_rx) = mpsc::channel(16);
         let (composer_tx, composer_rx) = mpsc::channel(16);
+        let (queue_tx, queue_rx) = mpsc::channel(16);
         let (palette_tx, palette_rx) = mpsc::channel(16);
         let (undo_redo_tx, undo_redo_rx) = mpsc::channel(16);
         let (compaction_tx, compaction_rx) = mpsc::channel(16);
@@ -191,6 +196,7 @@ impl TerminalApp {
         // Set up input composer callback
         let mut input_composer = input_composer;
         input_composer.on_submit(composer_tx.clone());
+        input_composer.on_queue(queue_tx.clone());
         input_composer.on_command(palette_tx.clone());
 
         Ok(Self {
@@ -222,6 +228,8 @@ impl TerminalApp {
             answer_rx: Some(answer_rx),
             composer_tx,
             composer_rx: Some(composer_rx),
+            queue_rx,
+            queue: prompt_queue::PromptQueue::default(),
             palette_tx,
             palette_rx,
             undo_redo_tx,
@@ -276,7 +284,72 @@ impl TerminalApp {
     /// Set the turn in progress state.
     pub fn set_turn_in_progress(&mut self, in_progress: bool) {
         self.turn_in_progress = in_progress;
-        self.input_composer.set_disabled(in_progress);
+        self.input_composer.set_busy(in_progress);
+    }
+
+    /// Move prompts submitted during the turn from the composer's channel into the queue
+    /// and show them.
+    fn drain_queue_input(&mut self) {
+        let before = self.queue.len();
+        while let Ok(prompt) = self.queue_rx.try_recv() {
+            self.queue.push(prompt);
+        }
+        if self.queue.len() != before {
+            self.sync_queue();
+        }
+    }
+
+    /// Show the queue in the conversation and the composer's hint row.
+    fn sync_queue(&mut self) {
+        self.input_composer.set_queued(self.queue.len());
+        self.conversation
+            .set_queued(self.queue.iter().cloned().collect());
+    }
+
+    /// Number of prompts waiting for the turn to end (or for the user, when held).
+    pub fn queued_len(&self) -> usize {
+        self.queue.len()
+    }
+
+    /// Whether the queue is kept back until the user releases it.
+    pub fn queue_held(&self) -> bool {
+        self.queue.is_held()
+    }
+
+    /// The oldest queued prompt, once the turn has ended normally (or the user released the
+    /// queue). The caller runs it as a normal turn.
+    pub fn take_next_queued(&mut self) -> Option<String> {
+        self.drain_queue_input();
+        let prompt = self.queue.next(self.turn_in_progress);
+        if prompt.is_some() {
+            self.sync_queue();
+        }
+        prompt
+    }
+
+    /// Drop every queued prompt.
+    fn clear_queue(&mut self) -> usize {
+        self.drain_queue_input();
+        let dropped = self.queue.clear();
+        self.sync_queue();
+        dropped
+    }
+
+    /// Take the newest queued prompt back into the composer to edit it.
+    fn recall_queued(&mut self) -> bool {
+        self.drain_queue_input();
+        let Some(prompt) = self.queue.recall() else {
+            return false;
+        };
+        self.sync_queue();
+        self.input_composer.set_input(&prompt);
+        true
+    }
+    /// Say that `command` waits for the turn to end.
+    async fn refuse_during_turn(&mut self, command: &str) {
+        let message = format!("{command} is available when the turn ends.");
+        self.input_composer.set_error(message.clone());
+        self.emit_log(crate::events::LogLevel::Warn, message).await;
     }
 
     /// Set the pending turn decision.
@@ -351,11 +424,7 @@ impl TerminalApp {
     async fn open_model_picker(&mut self) {
         use crate::events::LogLevel;
         if self.turn_in_progress {
-            self.emit_log(
-                LogLevel::Warn,
-                "Wait for the current turn to finish before switching models.".to_string(),
-            )
-            .await;
+            self.refuse_during_turn("/model").await;
             return;
         }
         let sources = self.model_sources.as_ref().map(|f| f()).unwrap_or_default();
@@ -441,6 +510,7 @@ impl TerminalApp {
     pub async fn process_pending(&mut self) {
         self.config_modal.poll_models();
         self.model_picker.poll();
+        self.drain_queue_input();
         self.handle_events().await;
         while let Ok(action) = self.palette_rx.try_recv() {
             self.handle_command_action(action).await;
@@ -452,18 +522,27 @@ impl TerminalApp {
         if let Some(decision) = self.take_pending_decision() {
             self.set_turn_in_progress(false);
             self.question_card.dismiss_all();
+            self.drain_queue_input();
 
             match decision {
-                // The final answer is already in the conversation; nothing to add.
+                // The final answer is already in the conversation; nothing to add. The
+                // oldest queued prompt goes next.
                 crate::harness::react::LoopDecision::Continue
-                | crate::harness::react::LoopDecision::Complete(_) => {}
+                | crate::harness::react::LoopDecision::Complete(_) => self.queue.turn_ended(true),
                 crate::harness::react::LoopDecision::Stop(reason) => {
-                    // Loop stopped
+                    // A cancelled or failed turn does not send the queue: the user decides.
+                    self.queue.turn_ended(false);
                     self.emit_log(
                         crate::events::LogLevel::Warn,
                         format!("Loop stopped: {}", reason),
                     )
                     .await;
+                    if self.queue.is_held() {
+                        self.input_composer.set_error(format!(
+                            "{} queued: Enter sends the next, ↑ edits, Esc clears",
+                            self.queue.len()
+                        ));
+                    }
                 }
             }
         }
@@ -604,7 +683,6 @@ impl TerminalApp {
         } else if !self.welcome_screen.is_visible()
             && !self.approval_modal.is_visible()
             && !self.command_palette.is_visible()
-            && !self.turn_in_progress
         {
             self.input_composer.paste(text);
         }
@@ -801,9 +879,35 @@ impl TerminalApp {
                 return Ok(true);
             }
             (KeyCode::Esc, KeyModifiers::NONE) => {
-                // Esc at idle: no-op (welcome screen handled above)
+                // Esc at idle: clear the prompts the cancelled turn left queued
+                if !self.command_palette.is_visible() && !self.approval_modal.is_visible() {
+                    let dropped = self.clear_queue();
+                    if dropped > 0 {
+                        self.input_composer
+                            .set_error(format!("Cleared {dropped} queued"));
+                        return Ok(true);
+                    }
+                }
             }
             _ => {}
+        }
+
+        // An empty composer: `↑` takes the newest queued prompt back to edit it, and Enter
+        // releases a queue held back by a cancelled or failed turn.
+        if !self.approval_modal.is_visible()
+            && !self.command_palette.is_visible()
+            && self.input_composer.get_input().is_empty()
+            && !self.queue.is_empty()
+            && key.modifiers == KeyModifiers::NONE
+        {
+            match key.code {
+                KeyCode::Up if self.recall_queued() => return Ok(true),
+                KeyCode::Enter if self.queue.is_held() && !self.turn_in_progress => {
+                    self.queue.release();
+                    return Ok(true);
+                }
+                _ => {}
+            }
         }
 
         // If modal is visible, handle modal keys first
@@ -836,7 +940,7 @@ impl TerminalApp {
         }
 
         // Let input composer handle keys if not in a turn
-        if !self.turn_in_progress && self.input_composer.handle_key(key) {
+        if self.input_composer.handle_key(key) {
             return Ok(true);
         }
 
@@ -894,6 +998,12 @@ impl TerminalApp {
                         .to_string(),
                 )
                 .await;
+            }
+            CommandAction::Undo | CommandAction::Redo | CommandAction::Compact
+                if self.turn_in_progress =>
+            {
+                let command = action.command().to_string();
+                self.refuse_during_turn(&command).await;
             }
             CommandAction::Undo => {
                 let _ = self.undo_redo_tx.try_send(UndoRedoAction::Undo);

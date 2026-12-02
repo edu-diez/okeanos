@@ -511,10 +511,13 @@ pub(crate) async fn run_tui_and_loop(
             }
         }
 
-        // A prompt from the command line goes first, then whatever the composer submits.
+        // A prompt from the command line goes first, then whatever the composer submits,
+        // then the oldest prompt queued during the last turn (held back after a cancelled
+        // or failed turn).
         let prompt = pending_prompt
             .take()
-            .or_else(|| composer_rx.try_recv().ok());
+            .or_else(|| composer_rx.try_recv().ok())
+            .or_else(|| tui_app.take_next_queued());
         if let Some(user_prompt) = prompt {
             run_turn(
                 &mut tui_app,

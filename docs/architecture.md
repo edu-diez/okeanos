@@ -147,7 +147,7 @@ Headless/RPC (JSON over stdout/stdio/HTTP)            │
 | Aspect | Interactive (TUI) | Headless / RPC |
 |--------|-------------------|----------------|
 | Loop driver | TUI (turn-by-turn) | Harness (autonomous) |
-| Input | Composer (user types) | CLI arg / RPC request |
+| Input | Composer (user types; while a turn runs it queues prompts in `ui/prompt_queue.rs`, sent one at a time after the turn ends normally, M44) | CLI arg / RPC request |
 | Turn control | One `run_turn()` per user prompt | Continuous until done/error/cap |
 | Approval | Modal blocks composer | JSON event on stdout / RPC call |
 | Exit | Ctrl+D / `/quit` | Task complete / error / SIGINT |
