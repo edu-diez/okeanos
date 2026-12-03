@@ -25,6 +25,7 @@ pub enum CommandAction {
     Todos,
     Logs,
     Compact,
+    Context,
     Rotate,
     Provider,
     Model,
@@ -43,6 +44,7 @@ impl CommandAction {
             CommandAction::Todos => "/todos",
             CommandAction::Logs => "/logs",
             CommandAction::Compact => "/compact",
+            CommandAction::Context => "/context",
             CommandAction::Rotate => "/rotate",
             CommandAction::Provider => "/provider",
             CommandAction::Model => "/model",
@@ -61,6 +63,7 @@ impl CommandAction {
             CommandAction::Todos => "Show/hide todo panel",
             CommandAction::Logs => "Show/hide log panel",
             CommandAction::Compact => "Compact context (summarize history)",
+            CommandAction::Context => "Show estimated model context usage",
             CommandAction::Rotate => "Rotate session log (start new segment)",
             CommandAction::Provider => "Add or change a provider (setup)",
             CommandAction::Model => "Switch to another model of your providers",
@@ -89,6 +92,7 @@ impl CommandAction {
             CommandAction::Todos,
             CommandAction::Logs,
             CommandAction::Compact,
+            CommandAction::Context,
             CommandAction::Rotate,
             CommandAction::Provider,
             CommandAction::Model,
@@ -489,7 +493,7 @@ mod tests {
         let palette = CommandPalette::new(test_theme());
         assert!(!palette.is_visible());
         assert_eq!(palette.query(), "");
-        assert_eq!(palette.filtered.len(), 11); // built-in commands (including /compact, /rotate, /provider, /model)
+        assert_eq!(palette.filtered.len(), 12); // built-in commands (including /compact, /context, /rotate, /provider, /model)
     }
 
     #[test]
@@ -571,7 +575,12 @@ mod tests {
         assert_eq!(CommandAction::Todos.command(), "/todos");
         assert_eq!(CommandAction::Logs.command(), "/logs");
         assert_eq!(CommandAction::Compact.command(), "/compact");
+        assert_eq!(CommandAction::Context.command(), "/context");
         assert_eq!(CommandAction::Rotate.command(), "/rotate");
+        assert_eq!(
+            CommandAction::parse("/context"),
+            Some(CommandAction::Context)
+        );
 
         assert_eq!(CommandAction::Help.description(), "Show help");
         assert_eq!(CommandAction::Undo.description(), "Undo last action");

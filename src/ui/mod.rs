@@ -95,6 +95,8 @@ pub struct TerminalApp {
     /// Channel for compaction actions
     pub compaction_tx: mpsc::Sender<CompactionAction>,
     pub compaction_rx: mpsc::Receiver<CompactionAction>,
+    /// Latest context estimate, refreshed before each model request.
+    context_snapshot: Option<Arc<std::sync::RwLock<crate::context::ContextBreakdown>>>,
     /// Session manager for log rotation (shared with harness)
     pub session_manager:
         Option<std::sync::Arc<tokio::sync::Mutex<crate::session::log::SessionManager>>>,
@@ -244,6 +246,7 @@ impl TerminalApp {
             undo_redo_rx,
             compaction_tx,
             compaction_rx,
+            context_snapshot: None,
             session_manager,
             terminal,
             last_tick: Instant::now(),
@@ -461,6 +464,13 @@ impl TerminalApp {
     /// Record the running model's `model.name` (marked in the `/model` picker).
     pub fn set_current_model(&mut self, name: &str) {
         self.current_model = name.to_string();
+    }
+
+    pub fn set_context_snapshot(
+        &mut self,
+        snapshot: Arc<std::sync::RwLock<crate::context::ContextBreakdown>>,
+    ) {
+        self.context_snapshot = Some(snapshot);
     }
 
     /// The `model.name` picked in `/model` since the last call; the owner of the ReAct loop
@@ -1047,7 +1057,7 @@ impl TerminalApp {
             CommandAction::Help => {
                 self.emit_log(
                     crate::events::LogLevel::Info,
-                    "Help: Ctrl+P opens the command palette; type a command (/undo, /redo, /todos, /logs, /compact, /rotate, /provider, /model, /approve, /deny) in the prompt to run it"
+                    "Help: Ctrl+P opens the command palette; type a command (/undo, /redo, /todos, /logs, /compact, /context, /rotate, /provider, /model, /approve, /deny) in the prompt to run it"
                         .to_string(),
                 )
                 .await;
@@ -1105,6 +1115,25 @@ impl TerminalApp {
                     "Manual compaction requested".to_string(),
                 )
                 .await;
+            }
+            CommandAction::Context => {
+                let report = self
+                    .context_snapshot
+                    .as_ref()
+                    .map(|snapshot| snapshot.read().unwrap_or_else(|e| e.into_inner()).clone());
+                match report {
+                    Some(report) => {
+                        self.emit_log(crate::events::LogLevel::Info, report.to_string())
+                            .await;
+                    }
+                    None => {
+                        self.emit_log(
+                            crate::events::LogLevel::Error,
+                            "Context estimate is not available".to_string(),
+                        )
+                        .await;
+                    }
+                }
             }
             CommandAction::Rotate => {
                 if let Some(session_manager) = &self.session_manager {

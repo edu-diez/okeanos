@@ -2,7 +2,7 @@
 
 Where okeanos is, how work is organized, and what is next. For the full release history see [CHANGELOG.md](../CHANGELOG.md); for requirements see [design/product-spec.md](design/product-spec.md).
 
-**Current version:** `0.37.0` (pre-1.0: any minor release may contain breaking changes).
+**Current version:** `0.38.0` (pre-1.0: any minor release may contain breaking changes).
 
 ## How we work
 
@@ -64,10 +64,11 @@ Where okeanos is, how work is organized, and what is next. For the full release 
 | 0.35.0 | — | TUI usability pass 2: row-based scrolling with a scrollbar, tool-call rows that say what they do (call and result on one row, live output, spinner), wrapped prompt box, a "working" indicator, no Tool Calls panel, and no default 300 s turn limit |
 | 0.36.0 | M44 | Draft and queue: the composer stays editable while a turn runs, `Enter` queues the prompt (muted `queued` rows, `N queued` in the hint row), the oldest is sent when the turn ends normally, a cancelled or failed turn holds the queue (`Enter` sends, `↑` edits, `Esc` clears), slash commands that need an idle loop say so instead of a disabled box |
 | 0.37.0 | M45 | Steering: `Enter` during a turn sends the message to the running agent (read at its next step, never between a tool call and its result), `Alt+Enter` queues for after the turn; a `steered` user `message` in the event stream and session log, RPC/WebSocket `steer`, pending `steering` rows |
+| 0.38.0 | M46 | `/context` next-request token breakdown (system prompt, tool schemas per tool, instruction files, memory/skills indexes and history), matching RPC/WebSocket `context`, and per-tier prompt/schema regression budgets |
 
 ## Next
 
-The conversation-pane milestones (M40, M41, M42, M43) have all shipped, and so have M44 and M45. The pane now renders user and assistant messages, thinking, diffs, notices, questions, queued prompts, tool calls and results. The planned work is M46–M50 ("quality at low token cost"), below; other work starts from the ideas further down or from a fresh roadmap entry, following the usual rules: update `tui-design.md` (and `product-spec.md` with new `FR-*`, each mapped to a test) in the same change, keep headless/RPC event parity (tui-design §7), and finish with `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings` and `cargo test`. Visual changes need design review (AGENTS.md).
+The conversation-pane milestones (M40, M41, M42, M43) have all shipped, and so have M44–M46. The pane now renders user and assistant messages, thinking, diffs, notices, questions, queued prompts, tool calls and results. The remaining planned work is M47–M50 ("quality at low token cost"), below; other work starts from the ideas further down or from a fresh roadmap entry, following the usual rules: update `tui-design.md` (and `product-spec.md` with new `FR-*`, each mapped to a test) in the same change, keep headless/RPC event parity (tui-design §7), and finish with `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings` and `cargo test`. Visual changes need design review (AGENTS.md).
 
 ### Shipped: input while the agent works (M44 in 0.36.0, M45 in 0.37.0)
 
@@ -95,20 +96,28 @@ Decisions taken:
 - Sub-agents are not steerable. A question card or approval modal still takes every key, so the composer cannot send while one is open; RPC messages wait for the next boundary.
 - The pending message is TUI state (muted `steering` rows), not an event.
 - Queued (M44) prompts are still not session-logged until they are sent.
-### Planned: quality at low token cost (M46–M50)
+### Shipped: quality at low token cost (M46 in 0.38.0)
 
-Goal: close the quality gap with heavier agents without growing the fixed per-turn overhead (system prompt, tool schemas, instructions, memory), which is sent on every model call. Each milestone ships on its own as a minor version, after M44/M45. Suggested order: M46 first, because it gives the baseline the rest are measured against; M47–M50 are independent of each other.
+M46 adds `/context` to the TUI and a matching `context` method to JSON-RPC and WebSocket RPC. The shared `ContextBreakdown` is refreshed just before each model request and counts the actual assembled request, tool schemas, prompt-source sections and current history with `TokenCounter`. It identifies per-file instruction truncation; doctor output was left unchanged. Component rows are parts of the system-prompt total; tool schemas for text-only models are shown separately but not charged twice in the request total.
 
-Rules for all five:
+The tier budget test uses the default built-in registry (`StrReplace` edit for small; each larger tier's default edit format) and bundled system prompt. Baseline schema figures are recorded in the corresponding test and the thresholds below; changing a tool description/schema or adding a built-in tool requires an intentional threshold update.
+
+| Tier | Prompt tokens (max 1,000) | Built-in schema tokens (ceiling) |
+|---|---:|---:|
+| Small | 233 | 785 |
+| Mid | 230 | 1,566 |
+| Frontier | 239 | 1,566 |
+
+No single schema dominates enough to trim: the largest is `grep` at 221 estimated tokens on small and `ask` at 259 on mid/frontier. `/context` reports omitted instruction bytes per file; no separate `doctor` output was added.
+
+### Planned: quality at low token cost (M47–M50)
+
+Goal: close the quality gap with heavier agents without growing the fixed per-turn overhead (system prompt, tool schemas, instructions, memory), which is sent on every model call. Each milestone ships on its own as a minor version, after M46. M47–M50 are independent of each other.
+
+Rules for M47–M50:
 - Every new tool schema or prompt line has to justify its cost against the M46 budget test. New tools are registered only through `tool::builtin_registry` and stay out of the small tier unless stated; prompts never list tools.
 - Token figures are estimates and are labelled as such.
 - Spec and docs per milestone: new `FR-*` in `product-spec.md` mapped to a test, `architecture.md` where a component or dependency is added, `tui-design.md` for anything visible, and headless/RPC parity for any new surface (tui-design §7).
-
-#### M46: `/context` breakdown and an overhead budget
-- A `/context` slash command (and an RPC method with the same data, for parity) shows what the next model call carries, as estimated tokens: the system prompt, the tool schemas (total and per tool), project instructions (per file), the memory index, the skills index and the conversation history, plus the share of the context cap each takes. Built from the same pieces `build_system_prompt_with_context` and `ToolRegistry::specs` produce, with `TokenCounter`, so it cannot drift from what is sent.
-- Budget test, one per tier: the bundled system prompt stays under 1k tokens (already an AGENTS.md rule for small models) and the total schema size of `builtin_registry(tier, …)` stays under a ceiling set from the measured baseline when the milestone lands. Adding a tool or lengthening a description then fails the test until the ceiling is raised on purpose.
-- First step: measure today's per-tier schema cost and record it in this file. If one tool dominates (likely `edit` with its diff and str_replace variants or `run`), trim its description before anything else.
-- Decisions to take: whether `okeanos doctor` also prints the fixed overhead, and how `/context` shows instruction files that were truncated at their cap.
 
 #### M47: cache-aware cost
 - Today cache reads and writes are already captured per call (`Usage.cache_read_tokens`/`cache_write_tokens` for Anthropic, OpenAI chat and responses, and Google) and `okeanos stats` reports a cache hit rate, but `estimate_cost` in `context/tokens.rs` does not price them, so the status bar and the session cost cap treat a cached token like a fresh one.

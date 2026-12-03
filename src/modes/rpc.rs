@@ -145,7 +145,7 @@ pub(crate) async fn run_rpc(
         model_tier,
         &memory_cfg,
     );
-    let system_prompt = build_system_prompt_with_context(
+    let (system_prompt, prompt_components) = build_system_prompt_with_context_components(
         model_tier,
         config.model.as_ref().and_then(|m| m.skills_dir.as_deref()),
         &project_ctx,
@@ -173,8 +173,12 @@ pub(crate) async fn run_rpc(
     // Extract edit_format before model_capabilities is moved into Conversation
     let edit_format = model_capabilities.edit_format;
 
-    let mut conversation =
-        Conversation::with_system_prompt(system_prompt, context_cap, model_capabilities);
+    let mut conversation = Conversation::with_system_prompt_components(
+        system_prompt,
+        context_cap,
+        model_capabilities,
+        prompt_components,
+    );
 
     restore_messages(&mut conversation, restored_messages);
 
@@ -334,6 +338,9 @@ pub(crate) async fn run_rpc(
         loop_ = loop_.with_cost_tracker(tracker);
     }
 
+    let context_snapshot = Arc::new(std::sync::RwLock::new(loop_.context_breakdown()));
+    loop_ = loop_.with_context_snapshot(context_snapshot.clone());
+
     // Build JSON-RPC module
     let mut rpc_module = RpcModule::new(());
 
@@ -343,6 +350,23 @@ pub(crate) async fn run_rpc(
     let rpc_approval_tx_for_rpc = rpc_approval_tx.clone();
     let loop_running = Arc::new(AtomicBool::new(true));
     let loop_running_for_rpc = loop_running.clone();
+
+    let context_snapshot_for_rpc = context_snapshot.clone();
+    rpc_module.register_async_method(
+        "context",
+        move |_params: Params, _ctx: Arc<()>, _ext: jsonrpsee::server::Extensions| {
+            let snapshot = context_snapshot_for_rpc.clone();
+            async move {
+                let report = snapshot
+                    .read()
+                    .map_err(|_| {
+                        ErrorObject::owned(-32000, "context estimate unavailable", None::<()>)
+                    })?
+                    .clone();
+                Ok::<serde_json::Value, ErrorObject<'static>>(serde_json::json!(report))
+            }
+        },
+    )?;
 
     // RPC method: approve
     rpc_module.register_async_method(

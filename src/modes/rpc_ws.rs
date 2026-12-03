@@ -139,7 +139,7 @@ pub(crate) async fn run_rpc_ws(
         model_tier,
         &memory_cfg,
     );
-    let system_prompt = build_system_prompt_with_context(
+    let (system_prompt, prompt_components) = build_system_prompt_with_context_components(
         model_tier,
         config.model.as_ref().and_then(|m| m.skills_dir.as_deref()),
         &project_ctx,
@@ -167,8 +167,12 @@ pub(crate) async fn run_rpc_ws(
     // Extract edit_format before model_capabilities is moved into Conversation
     let edit_format = model_capabilities.edit_format;
 
-    let mut conversation =
-        Conversation::with_system_prompt(system_prompt, context_cap, model_capabilities);
+    let mut conversation = Conversation::with_system_prompt_components(
+        system_prompt,
+        context_cap,
+        model_capabilities,
+        prompt_components,
+    );
 
     restore_messages(&mut conversation, restored_messages);
 
@@ -340,6 +344,9 @@ pub(crate) async fn run_rpc_ws(
         loop_ = loop_.with_cost_tracker(tracker);
     }
 
+    let context_snapshot = Arc::new(std::sync::RwLock::new(loop_.context_breakdown()));
+    loop_ = loop_.with_context_snapshot(context_snapshot.clone());
+
     // Build JSON-RPC module
     let mut rpc_module = RpcModule::new(());
 
@@ -352,7 +359,38 @@ pub(crate) async fn run_rpc_ws(
     let connections_for_init = connections.clone();
     let connections_for_initialized = connections.clone();
     let connections_for_approve = connections.clone();
+    let connections_for_context = connections.clone();
     let next_conn_id_for_rpc = next_conn_id.clone();
+
+    let context_snapshot_for_rpc = context_snapshot.clone();
+    rpc_module.register_async_method(
+        "context",
+        move |_params: Params, _ctx: Arc<()>, ext: jsonrpsee::server::Extensions| {
+            let snapshot = context_snapshot_for_rpc.clone();
+            let connections = connections_for_context.clone();
+            async move {
+                let conn_id = ext.get::<usize>().copied().unwrap_or(0);
+                let conns = connections.read().await;
+                if let Some(state) = conns.get(&conn_id)
+                    && (!state.initialized || !state.authenticated)
+                {
+                    return Err(ErrorObject::owned(
+                        -32002,
+                        "not initialized or authenticated",
+                        None::<()>,
+                    ));
+                }
+                drop(conns);
+                let report = snapshot
+                    .read()
+                    .map_err(|_| {
+                        ErrorObject::owned(-32000, "context estimate unavailable", None::<()>)
+                    })?
+                    .clone();
+                Ok::<serde_json::Value, ErrorObject<'static>>(serde_json::json!(report))
+            }
+        },
+    )?;
 
     // Initialize method - must be called first
     rpc_module.register_async_method(

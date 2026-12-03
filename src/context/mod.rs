@@ -8,6 +8,7 @@ pub mod cap;
 pub mod compaction;
 pub mod conversation;
 pub mod memory;
+pub mod report;
 pub mod selective;
 pub mod skills;
 pub mod tier;
@@ -22,10 +23,11 @@ pub use compaction::{
     NativeCompactionResponse, NoopCompactionObserver, summarize_plan,
 };
 pub use conversation::{
-    Conversation, ConversationError, PruneStats, build_system_prompt,
-    build_system_prompt_with_context, load_skills,
+    Conversation, ConversationError, PromptComponents, PruneStats, build_system_prompt,
+    build_system_prompt_with_context, build_system_prompt_with_context_components, load_skills,
 };
 pub use memory::{MemoryConfig, ProjectContext};
+pub use report::{ContextBreakdown, InstructionEstimate, TokenShare, ToolSchemaEstimate};
 pub use selective::{
     IncludedFile, SelectiveContextConfig, SelectiveContextError, build_file_context,
     expand_mentions, find_relevant_files,

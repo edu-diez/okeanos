@@ -167,6 +167,11 @@ impl ProjectContext {
 
     /// Render the system-prompt suffix. Empty when there is nothing to add.
     pub fn render(&self) -> String {
+        format!("{}{}", self.render_instructions(), self.render_memory())
+    }
+
+    /// Render project instruction files as their system-prompt section.
+    pub fn render_instructions(&self) -> String {
         let mut out = String::new();
 
         if !self.instructions.is_empty() {
@@ -192,6 +197,12 @@ impl ProjectContext {
             }
         }
 
+        out
+    }
+
+    /// Render the memory indexes as their system-prompt section.
+    pub fn render_memory(&self) -> String {
+        let mut out = String::new();
         if let Some(indexes) = &self.memory {
             out.push_str("\n\n## Memory\n");
             out.push_str(

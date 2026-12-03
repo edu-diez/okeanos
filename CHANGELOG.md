@@ -4,6 +4,11 @@ All notable changes to okeanos are documented here. The format follows [Keep a C
 
 Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](docs/roadmap.md).
 
+## [0.38.0]
+### Added
+- M46: `/context` reports the estimated next model request in the TUI log tail: total/cap share, system prompt, conversation history, total and per-tool schemas, and per-file instructions (including truncation), memory index and skills index. JSON-RPC and WebSocket RPC expose the same live breakdown through `context`. Component rows are included in the system-prompt total; text-tool schemas aren't double-counted. Counts are estimates.
+- Per-tier regression budgets keep the bundled prompt below 1,000 tokens and pin the built-in tool-schema costs to measured baselines.
+
 ## [0.37.0]
 ### Added
 - Steering (M45): `Enter` while the agent works now sends your message to the running agent. It reads it at its next step (after the model call or tool calls in progress finish, never between a tool call and its result) and answers it; the turn is not interrupted and a reply never ends the turn while a message waits. Until it is read, the message shows as a muted `steering` row and `N steering` in the hint row; afterwards it is a `user` message marked `steered`, also after `--resume`. A message the turn did not pick up (it ended or was cancelled first) goes to the front of the queue instead of being lost.

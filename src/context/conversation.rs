@@ -9,6 +9,7 @@
 //! request prefix stays byte-stable (provider prompt caches rely on this).
 
 use crate::context::cap::{ContextCap, ContextCapError};
+use crate::context::report::ContextBreakdown;
 use crate::context::selective::SelectiveContextConfig;
 use crate::context::tier::TierConfig;
 use crate::context::tokens::{CostEstimate, TokenCounter};
@@ -98,6 +99,15 @@ pub struct Conversation {
     cost_estimate: CostEstimate,
     /// Configured tool-output cap that wins over the tier default.
     output_cap_override: Option<usize>,
+    /// Prompt subsections reported by `/context`.
+    prompt_components: PromptComponents,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PromptComponents {
+    pub instructions: Vec<crate::context::memory::InstructionFile>,
+    pub memory_index: String,
+    pub skills_index: String,
 }
 
 impl Conversation {
@@ -123,6 +133,7 @@ impl Conversation {
             estimated_tokens: system_tokens,
             cost_estimate: CostEstimate::default(),
             output_cap_override: None,
+            prompt_components: PromptComponents::default(),
         }
     }
 
@@ -148,6 +159,18 @@ impl Conversation {
         Self::new(system_prompt, cap, capabilities)
     }
 
+    /// Create a conversation while retaining prompt sources for `/context`.
+    pub fn with_system_prompt_components(
+        system_prompt: String,
+        max_context: usize,
+        capabilities: ModelCapabilities,
+        prompt_components: PromptComponents,
+    ) -> Self {
+        let mut conversation = Self::with_system_prompt(system_prompt, max_context, capabilities);
+        conversation.prompt_components = prompt_components;
+        conversation
+    }
+
     /// Get the system prompt.
     pub fn system_prompt(&self) -> &str {
         &self.system_prompt
@@ -156,6 +179,16 @@ impl Conversation {
     /// Get the message history.
     pub fn messages(&self) -> &[Message] {
         &self.messages
+    }
+
+    /// Estimate the contents of the model request currently assembled by the harness.
+    pub fn estimate_request(
+        &self,
+        specs: &[crate::tool::ToolSpec],
+        request: &[crate::model::ModelMessage],
+        native_tools: bool,
+    ) -> ContextBreakdown {
+        ContextBreakdown::new(self, specs, request, native_tools, &self.prompt_components)
     }
 
     /// Get the context cap.
@@ -687,8 +720,20 @@ pub fn build_system_prompt_with_context(
     skills_dir: Option<&Path>,
     project: &crate::context::memory::ProjectContext,
 ) -> Result<String, ConversationError> {
+    Ok(build_system_prompt_with_context_components(tier, skills_dir, project)?.0)
+}
+
+/// Build the system prompt and retain source sections used for its estimate.
+pub fn build_system_prompt_with_context_components(
+    tier: ModelTier,
+    skills_dir: Option<&Path>,
+    project: &crate::context::memory::ProjectContext,
+) -> Result<(String, PromptComponents), ConversationError> {
     let mut prompt = build_system_prompt(tier, skills_dir)?;
-    prompt.push_str(&project.render());
+    let instructions = project.render_instructions();
+    let memory_index = project.render_memory();
+    prompt.push_str(&instructions);
+    prompt.push_str(&memory_index);
     let root = project
         .project_root
         .clone()
@@ -697,8 +742,16 @@ pub fn build_system_prompt_with_context(
     let skills = crate::context::skills::discover_skills(&crate::context::skills::skill_roots(
         skills_dir, &root,
     ));
-    prompt.push_str(&crate::context::skills::render_index(&skills));
-    Ok(prompt)
+    let skills_index = crate::context::skills::render_index(&skills);
+    prompt.push_str(&skills_index);
+    Ok((
+        prompt,
+        PromptComponents {
+            instructions: project.instructions.clone(),
+            memory_index,
+            skills_index,
+        },
+    ))
 }
 fn system_prompt_for_tier(tier: ModelTier) -> &'static str {
     crate::model::system_prompt_template(tier)

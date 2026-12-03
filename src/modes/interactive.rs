@@ -158,7 +158,7 @@ pub(crate) async fn run_interactive_tui(
         model_tier,
         &memory_cfg,
     );
-    let system_prompt = build_system_prompt_with_context(
+    let (system_prompt, prompt_components) = build_system_prompt_with_context_components(
         model_tier,
         config.model.as_ref().and_then(|m| m.skills_dir.as_deref()),
         &project_ctx,
@@ -186,8 +186,12 @@ pub(crate) async fn run_interactive_tui(
     // Extract edit_format before model_capabilities is moved into Conversation
     let edit_format = model_capabilities.edit_format;
 
-    let mut conversation =
-        Conversation::with_system_prompt(system_prompt, context_cap, model_capabilities);
+    let mut conversation = Conversation::with_system_prompt_components(
+        system_prompt,
+        context_cap,
+        model_capabilities,
+        prompt_components,
+    );
 
     restore_messages(&mut conversation, restored_messages);
 
@@ -337,6 +341,10 @@ pub(crate) async fn run_interactive_tui(
     if let Some(tracker) = cost_tracker {
         loop_ = loop_.with_cost_tracker(tracker);
     }
+
+    let context_snapshot = Arc::new(std::sync::RwLock::new(loop_.context_breakdown()));
+    loop_ = loop_.with_context_snapshot(context_snapshot.clone());
+    tui_app.set_context_snapshot(context_snapshot);
 
     // Run the combined TUI + ReAct loop (single task). A prompt given on the command line
     // is submitted like one typed into the composer, so the UI is live while it runs.

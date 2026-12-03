@@ -9,7 +9,7 @@ pub(crate) use okeanos::config::Config;
 pub(crate) use okeanos::context::memory::user_config_dir;
 pub(crate) use okeanos::context::{
     Conversation, MemoryConfig, ProjectContext, build_system_prompt_with_context,
-    tokens::default_pricing_table,
+    build_system_prompt_with_context_components, tokens::default_pricing_table,
 };
 pub(crate) use okeanos::cost::{CostBudgetConfig, CostTracker};
 #[allow(unused_imports)]

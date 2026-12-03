@@ -20,7 +20,7 @@ use crate::tool::tool_trait::ToolCategory;
 use crate::tool::{CacheConfig, ToolRegistry, ToolResultCache};
 use anyhow::Context as _;
 use futures::StreamExt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::mpsc;
@@ -227,6 +227,8 @@ pub struct ReactLoop<M: Model> {
     answer_routes: crate::harness::subagent::AnswerRoutes,
     /// Whether the answer router task has been installed.
     answer_router_started: bool,
+    /// Latest estimate shared with `/context` and RPC clients.
+    context_snapshot: Option<Arc<RwLock<crate::context::ContextBreakdown>>>,
     /// Questions asked so far; makes question ids unique within the loop.
     question_seq: u64,
     /// Signature of the previous tool call and its consecutive repeat count.
@@ -257,6 +259,17 @@ struct CallTiming {
 
 /// Sub-agents allowed to run at the same time.
 const MAX_PARALLEL_AGENTS: usize = 4;
+
+fn tool_overhead_tokens(specs: &[crate::tool::ToolSpec], native_tools: bool) -> usize {
+    let counter = crate::context::TokenCounter;
+    if native_tools {
+        crate::context::report::tool_schema_tokens(specs)
+    } else if specs.is_empty() {
+        0
+    } else {
+        counter.count(&TextToolParser::generate_system_prompt_snippet(specs))
+    }
+}
 
 /// Messages after the last user message before the task is restated.
 const GOAL_REMINDER_GAP: usize = 8;
@@ -340,13 +353,7 @@ impl<M: Model + 'static> ReactLoop<M> {
     ) -> Self {
         let mut conversation = conversation;
         let specs = tools.specs();
-        let tool_overhead = if model.capabilities().tool_calling {
-            serde_json::to_string(&specs).map_or(0, |s| s.len() / 4)
-        } else if specs.is_empty() {
-            0
-        } else {
-            TextToolParser::generate_system_prompt_snippet(&specs).len() / 4
-        };
+        let tool_overhead = tool_overhead_tokens(&specs, model.capabilities().tool_calling);
         conversation.set_tool_overhead(tool_overhead);
         Self {
             model,
@@ -385,6 +392,7 @@ impl<M: Model + 'static> ReactLoop<M> {
             approval_router_started: false,
             answer_routes: Arc::default(),
             answer_router_started: false,
+            context_snapshot: None,
             question_seq: 0,
             stall: StallDetector::default(),
             verify: None,
@@ -424,6 +432,8 @@ impl<M: Model + 'static> ReactLoop<M> {
     pub fn set_model(&mut self, model: Arc<M>) {
         self.recovery.model_id = model.model_id().to_string();
         self.model = model;
+        self.refresh_tool_overhead();
+        self.refresh_context_snapshot();
     }
 
     /// Get the model capabilities.
@@ -652,14 +662,45 @@ impl<M: Model + 'static> ReactLoop<M> {
 
     fn refresh_tool_overhead(&mut self) {
         let specs = self.tools.specs();
-        let overhead = if self.model.capabilities().tool_calling {
-            serde_json::to_string(&specs).map_or(0, |s| s.len() / 4)
-        } else if specs.is_empty() {
-            0
-        } else {
-            TextToolParser::generate_system_prompt_snippet(&specs).len() / 4
-        };
+        let overhead = tool_overhead_tokens(&specs, self.model.capabilities().tool_calling);
         self.conversation.set_tool_overhead(overhead);
+    }
+
+    /// Describe the context assembled for the next model request.
+    pub fn context_breakdown(&self) -> crate::context::ContextBreakdown {
+        let request = self.build_model_messages();
+        self.context_breakdown_for(&request)
+    }
+
+    fn context_breakdown_for(&self, request: &[ModelMessage]) -> crate::context::ContextBreakdown {
+        self.conversation.estimate_request(
+            &self.tools.specs(),
+            request,
+            self.model.capabilities().tool_calling,
+        )
+    }
+
+    /// Share a live context estimate with the UI or RPC transport.
+    pub fn with_context_snapshot(
+        mut self,
+        snapshot: Arc<RwLock<crate::context::ContextBreakdown>>,
+    ) -> Self {
+        let report = self.context_breakdown();
+        *snapshot.write().unwrap_or_else(|e| e.into_inner()) = report;
+        self.context_snapshot = Some(snapshot);
+        self
+    }
+
+    fn refresh_context_snapshot(&self) {
+        let request = self.build_model_messages();
+        self.refresh_context_snapshot_for(&request);
+    }
+
+    fn refresh_context_snapshot_for(&self, request: &[ModelMessage]) {
+        if let Some(snapshot) = &self.context_snapshot {
+            let report = self.context_breakdown_for(request);
+            *snapshot.write().unwrap_or_else(|e| e.into_inner()) = report;
+        }
     }
 
     /// Set how to build models for profiles that name one explicitly.
@@ -1217,6 +1258,7 @@ impl<M: Model + 'static> ReactLoop<M> {
         // THINK: Get model completion
         self.emit_run_meta_once();
         let model_messages = self.build_model_messages();
+        self.refresh_context_snapshot_for(&model_messages);
         let call_span = tracing::info_span!(
             "model_call",
             model = %self.model.model_id(),
@@ -1820,6 +1862,7 @@ impl<M: Model + 'static> ReactLoop<M> {
                 Ok(Some(_))
             ) {
                 *messages = self.build_model_messages();
+                self.refresh_context_snapshot_for(messages);
                 return Ok(true);
             }
             return Ok(false);
