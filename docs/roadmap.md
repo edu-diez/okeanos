@@ -2,7 +2,7 @@
 
 Where okeanos is, how work is organized, and what is next. For the full release history see [CHANGELOG.md](../CHANGELOG.md); for requirements see [design/product-spec.md](design/product-spec.md).
 
-**Current version:** `0.42.0` (pre-1.0: any minor release may contain breaking changes).
+**Current version:** `0.43.0` (pre-1.0: any minor release may contain breaking changes).
 
 ## How we work
 
@@ -69,6 +69,7 @@ Where okeanos is, how work is organized, and what is next. For the full release 
 | 0.40.0 | M48 | `read` outlines declarations/headings with line numbers before file contents for common languages; cached, read-only and available to every tier |
 | 0.41.0 | M49 | Trusted-project stop-time checks, permission-gated through the normal `run` process path |
 | 0.42.0 | M50 | Policy-gated `web_fetch` for mid/frontier models, with checked redirects, DNS/address filtering, bounded readable responses and untrusted-content labeling |
+| 0.43.0 | — | Distribution: npm installs the prebuilt binary for the host OS and architecture without install scripts |
 
 ## Next
 
@@ -172,6 +173,6 @@ If several milestones land in one release cycle they can share one minor bump.
 ## Release process
 
 1. All tests pass and CI is green.
-2. Bump the version in `Cargo.toml`.
+2. Bump the version in `Cargo.toml`, `Cargo.lock` and `package.json`, including its platform `optionalDependencies`.
 3. Add an entry to [CHANGELOG.md](../CHANGELOG.md).
-4. Tag the commit `vX.Y.Z`.
+4. Tag the commit `vX.Y.Z`. CI checks the npm, Cargo and tag versions match, publishes the GitHub Release, then publishes the platform packages and `okeanos` to npm using the `NPM_TOKEN` repository secret. The token must have permission to publish all six packages and bypass 2FA for automated publishing if required.

@@ -393,6 +393,10 @@ okeanos/
 - **Layering rule:** `src/lib` (harness) depends only on model/tool/perm/context/session/snapshot/events — never on `ui`, `headless`, or `cli`. UI and headless depend on the harness, not vice versa. Sub-agent delegation (`src/harness/subagent.rs`) is part of the harness lib; it uses `ReactLoop`, `ToolRegistry`, `Policy`, `CostTracker`, `Conversation`, `SnapshotStore` — all harness-internal.
 - **No circular dependencies** between subsystems.
 
+## Distribution
+
+The npm package is a dependency-free Node.js launcher plus version-pinned optional platform packages; it does not change the Rust binary or its dependency tree. npm installs only the package matching the host OS and architecture, with no install script. `npm/cli.js` inherits streams, forwards arguments and termination, and mirrors the native exit status. The release workflow checks that Cargo, npm and tag versions agree, publishes the GitHub Release, then packages the same build artifacts for npm. Platform packages publish before the main package using the `NPM_TOKEN` Actions secret; retries skip an already-published version only if its package integrity matches.
+
 ## Testing strategy
 
 | Layer | Tooling | Scope |

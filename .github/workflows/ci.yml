@@ -54,6 +54,27 @@ jobs:
       - name: Run tests
         run: cargo test --all-features
 
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Test npm package
+        run: node --test npm/test.js
+
+      - name: Check npm package
+        run: npm pack --dry-run --ignore-scripts
+
+      - name: Check release tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          if [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
+            echo "::error::Release tag $GITHUB_REF_NAME does not match package version $VERSION"
+            exit 1
+          fi
+
   build-matrix:
     name: Build ${{ matrix.os }} (${{ matrix.target }})
     needs: [check, test]
@@ -162,3 +183,37 @@ jobs:
           generate_release_notes: true
           draft: false
           prerelease: false
+
+  publish-npm:
+    name: Publish npm package
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          registry-url: https://registry.npmjs.org
+
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          pattern: okeanos-*
+          merge-multiple: true
+
+      - name: Prepare platform packages
+        run: node npm/prepare.js release-assets "$RUNNER_TEMP/okeanos-npm"
+
+      - name: Publish to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          for package in "$RUNNER_TEMP"/okeanos-npm/*; do
+            sh npm/publish.sh "$package"
+          done
+          sh npm/publish.sh .

@@ -1,0 +1,31 @@
+{
+  "name": "okeanos",
+  "version": "0.43.0",
+  "description": "Autonomous coding agent harness",
+  "license": "AGPL-3.0-or-later",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/edu-diez/okeanos.git"
+  },
+  "homepage": "https://github.com/edu-diez/okeanos#readme",
+  "bugs": {
+    "url": "https://github.com/edu-diez/okeanos/issues"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "okeanos": "npm/cli.js"
+  },
+  "optionalDependencies": {
+    "okeanos-darwin-arm64": "0.43.0",
+    "okeanos-darwin-x64": "0.43.0",
+    "okeanos-linux-arm64": "0.43.0",
+    "okeanos-linux-x64": "0.43.0",
+    "okeanos-win32-x64": "0.43.0"
+  },
+  "files": [
+    "npm/cli.js",
+    "npm/targets.js"
+  ]
+}

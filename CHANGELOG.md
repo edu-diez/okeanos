@@ -4,6 +4,10 @@ All notable changes to okeanos are documented here. The format follows [Keep a C
 
 Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](docs/roadmap.md).
 
+## [0.43.0]
+### Added
+- Install with `npm install -g okeanos`: npm selects the matching prebuilt platform package, without a compiler or install script. Tagged releases publish the packages to npm after the GitHub Release succeeds.
+
 ## [0.42.0]
 ### Added
 - M50: mid/frontier models can use the `web_fetch` Network tool to retrieve readable HTTP(S) pages. Redirects require policy permission for every destination; DNS results are pinned, private/special-use addresses are blocked unless explicitly allowed, and proxy environment settings are ignored. Responses have a 1 MiB cap and 20-second total timeout, HTML is converted to readable text, and fetched content is labelled untrusted. No cache or new TUI/RPC surface.

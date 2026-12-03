@@ -21,6 +21,17 @@
 
 ## Install
 
+### npm
+
+Requires 64-bit Node.js 20 or later. npm installs the matching release binary for Linux x86_64/ARM64, macOS x86_64/ARM64 or Windows x86_64:
+
+```sh
+npm install -g okeanos
+okeanos --version
+```
+
+npm installs the matching prebuilt binary as a platform-specific dependency; no compiler or install script is needed. npm's global bin directory must be on your `PATH`. To update, run `npm install -g okeanos@latest`; use `npm install -g okeanos@<version>` to pin a version. Optional dependencies must be enabled.
+
 ### Install script
 
 The script downloads the latest release for your platform, verifies it against `SHA256SUMS.txt` and installs it. Linux and macOS (installs to `~/.local/bin`):
