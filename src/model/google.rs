@@ -1232,6 +1232,7 @@ mod tests {
         let pricing = Some(ModelPricing {
             input_per_million: 1.25,
             output_per_million: 5.00,
+            ..Default::default()
         });
         let model = GoogleModel::new(
             client,

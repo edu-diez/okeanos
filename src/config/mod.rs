@@ -491,6 +491,14 @@ pub struct ModelOverride {
     pub edit_format: Option<String>,
     pub temperature: Option<f64>,
     pub tool_output_cap: Option<usize>,
+    /// Estimated USD per million uncached input tokens.
+    pub input_per_million: Option<f64>,
+    /// Estimated USD per million output tokens.
+    pub output_per_million: Option<f64>,
+    /// Estimated USD per million cached input tokens read from the cache.
+    pub cache_read_per_million: Option<f64>,
+    /// Estimated USD per million input tokens written to the cache.
+    pub cache_write_per_million: Option<f64>,
     /// `false` forces text-tool mode even if the model supports native calls.
     pub native_tools: Option<bool>,
     pub max_parallel_tools: Option<usize>,
@@ -823,6 +831,23 @@ impl Config {
                 return Err(ConfigError::Validation {
                     message: "cost.expensive_call_confirmation_usd must be >= 0".to_string(),
                 });
+            }
+        }
+
+        for (model_name, model) in &self.models {
+            for (field, rate) in [
+                ("input_per_million", model.input_per_million),
+                ("output_per_million", model.output_per_million),
+                ("cache_read_per_million", model.cache_read_per_million),
+                ("cache_write_per_million", model.cache_write_per_million),
+            ] {
+                if rate.is_some_and(|rate| !rate.is_finite() || rate < 0.0) {
+                    return Err(ConfigError::Validation {
+                        message: format!(
+                            "models.{model_name}.{field} must be a finite number >= 0"
+                        ),
+                    });
+                }
             }
         }
 

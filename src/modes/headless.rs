@@ -154,23 +154,7 @@ pub(crate) async fn run_headless(
 
     // Create cost tracker from config (opt-in, disabled by default) - must be before
     // moving model_capabilities into Conversation
-    let cost_tracker = if let Some(cost_section) = &config.cost {
-        let cost_config = CostBudgetConfig::from_config_section(cost_section);
-        if cost_config.is_enabled() {
-            // Use default pricing table for known models
-            let pricing = Arc::new(default_pricing_table());
-            Some(CostTracker::new(
-                cost_config,
-                model_name.clone(),
-                pricing,
-                model_capabilities.clone(),
-            ))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    let cost_tracker = build_cost_tracker(config, &model_name, &model_capabilities);
 
     // Extract edit_format before model_capabilities is moved into Conversation
     let edit_format = model_capabilities.edit_format;

@@ -256,6 +256,7 @@ impl OpenRouterModel {
         let pricing = Some(ModelPricing {
             input_per_million: discovered.pricing.prompt.parse::<f64>().unwrap_or(0.0),
             output_per_million: discovered.pricing.completion.parse::<f64>().unwrap_or(0.0),
+            ..Default::default()
         });
 
         Self::new(
@@ -942,6 +943,7 @@ mod tests {
         let pricing = Some(ModelPricing {
             input_per_million: 2.50,
             output_per_million: 10.00,
+            ..Default::default()
         });
         let model = OpenRouterModel::new(
             client,

@@ -21,7 +21,7 @@ How okeanos is structured: subsystems, data flow, boundaries and dependency rule
 | **Steering** (`src/harness/steering.rs`, `src/harness/react/steer.rs`) | M45. Messages the user sends to a running turn. `SteerInbox` is a small shared, bounded (5) inbox that accepts messages only while a turn runs (`ReactLoop` opens it at turn start and closes it at the end); the TUI composer and the RPC `steer` method are its senders. `ReactLoop::with_steering` makes the top-level loop read it in `prepare_iteration`, between iterations only, so a message is never inserted between a tool call and its result. Each message goes through the prompt hooks and `@file` expansion, is added with `Conversation::add_steering_message` (counts against the cap, one compaction tried) and announced as a session-logged `message` event with `extras.steered`. Sub-agents get no inbox. | `SteerInbox`, `SteerError`, `SteerParams` |
 | **OS sandbox** (`src/tool/sandbox.rs`) | Optional (M30), independent of approvals. `permissions.sandbox = none \| read-only \| workspace-write` (default `none`), `permissions.sandbox_network` (default `false`). `Sandbox` trait rewrites the `run` command line to spawn through an external helper — Linux: `bwrap`; macOS: `sandbox-exec` (Seatbelt); Windows: unsupported, so an enabled sandbox fails closed. Nothing is linked (no C deps; musl-safe). | `Sandbox`, `SandboxMode`, `SandboxPolicy`, `set_policy` |
 | **Edit format** (`src/tool/edit/`) | Diff/patch default for frontier; whole-file/str_replace fallback for small models; per-model edit-format hint; preflight-validate patches before applying; never silently truncate or partially apply. | `EditFormat`, `PatchValidator`, `PatchApplier` |
-| **Cost budget** (`src/cost/`) | Opt-in hard session cost cap (USD); per-turn soft warning threshold; fail closed on unknown pricing; refuse new tool calls exceeding cap; let in-flight work finish. | `CostBudget`, `CostTracker` |
+| **Cost budget** (`src/cost/`) | Opt-in hard session cost cap (USD); per-turn soft warning threshold; cache-aware input pricing from the model catalog or user per-model config; missing cache rates fall back to plain input pricing with a warning. | `CostBudget`, `CostTracker` |
 | **Conversation & context** (`src/context/`) | Message history, tiered system prompt + `skills/` concatenation, hard context cap, context-cap error, approximate token counting, cost estimation, selective file inclusion, history-turn capping per tier, context window warnings before cap, and M46's live next-request breakdown (`/context`, RPC `context`) from the assembled prompt, history and tool specs. | `Conversation`, `ContextCap`, `TokenCounter`, `ContextBreakdown`, `CostEstimate`, `Tier`, `SelectiveContext`, `ContextWarnings` |
 | **Durable memory** (`src/context/memory.rs`, `src/tool/builtin/remember.rs`) | Cross-session context (M28): hierarchical `AGENTS.md`/`CLAUDE.md` instruction loading (user dir → project root → CWD), size-capped with explicit truncation notices; file-based memory store (`MEMORY.md` index + topic files, project and user scope) with the index injected into the system prompt; `remember` tool writes through the permission layer. All loading happens once at startup, synchronously, from a handful of small files; no embeddings, no index service. | `MemoryConfig`, `InstructionFile`, `MemoryIndex`, `ProjectContext`, `RememberTool` |
 | **Session resume** (`src/session/`) | Append-only JSONL log, session header (id, cwd, version), resume by session ID, project-scoped session directory, corrupted-line tolerance. | `SessionLog`, `SessionHeader`, `ResumeStore` |
@@ -58,7 +58,7 @@ How okeanos is structured: subsystems, data flow, boundaries and dependency rule
 - `ApprovalRequest` / `Approval` (id, tool, args, decision)
 - `Question` / `Answer` (id, question, options, allow_free_text / status, answer, option) — the `ask` tool's pause/resume pair, mirroring approvals
 - `Todo` (id, title, done)
-- `Status` (model, tokens_in/out, cost, elapsed, retries, mode)
+- `Status` (model, tokens_in, cache_read_tokens, tokens_out, cost, elapsed, retries, mode)
 - `Config` (model, provider, context_cap, max_iterations, max_elapsed_sec (per turn, no limit unless set), allow_list)
 - `ModelCapabilities` (tool_calling, structured_output, thinking, max_context, max_output, temperature_supported, tier)
 - `Tier` (small / frontier) — selects prompt template, tool subset, generation params
@@ -256,7 +256,7 @@ okeanos/
 │   │   ├── openai_responses.rs  # OpenAI Responses API (stateless, encrypted reasoning replay)
 │   │   ├── anthropic.rs / google.rs  # Messages / Generative AI adapters
 │   │   ├── registry.rs    # ProviderKind/WireApi; the only place config becomes a model
-│   │   ├── catalog.rs     # models.dev-derived catalog: bundled assets/models.json + 24h user cache (context, output, vision, reasoning, price; tier derived from capabilities)
+│   │   ├── catalog.rs     # models.dev-derived catalog: bundled assets/models.json + 24h user cache (context, output, vision, reasoning, input/output/cache prices; tier derived from capabilities)
 │   │   ├── metadata.rs    # per-model context window + cost table + tier defaults
 │   │   ├── text_tool.rs   # lenient text-based tool call parsing for non-native FC models
 │   │   └── mock.rs        # MockModel (test-only, cfg(test) or test feature)
@@ -339,6 +339,10 @@ okeanos/
 ### Context breakdown (M46)
 
 `Conversation::estimate_request` counts the assembled `ModelMessage`s with `TokenCounter`, includes native schemas from the live `ToolRegistry::specs`, and reports a shared `ContextBreakdown` snapshot immediately before each model request. The snapshot includes per-tool schema costs and the prompt-source detail (instruction files, memory index and skills index); those source rows are included in the system-prompt total and are not added again. `/context` renders the snapshot through the existing `log` event; JSON-RPC and WebSocket RPC `context` return the same structured estimate. Small-tier prompt/schema regression ceilings live with the context-report tests and their measured values are recorded in the roadmap.
+
+### Cache-aware cost (M47)
+
+`model/catalog.rs` maps models.dev `cost.cache_read` and `cost.cache_write` into `ModelPricing`; `[models."<id>"]` user config can override input, output and cache rates for custom or catalogued models. `CostTracker` prices uncached input separately from the reported cache-read/write subsets. If a cache rate is absent, cached tokens use the plain input rate and a warning is logged; unknown base model pricing remains fail-closed. Session spending and the once-per-turn warning use the resulting estimate. `ReactLoop` accumulates provider-reported cache reads and includes `cache_read_tokens` in the shared `Status`, so TUI and headless/RPC stay in parity.
 ## Weak-model support (M38)
 
 - **Tier source of truth:** `tool::builtin_registry(tier, …)` decides tools; `context::tier::TierConfig` only carries generation params, selective-context limits, thinking replay and the per-tier tool output cap. Prompts under `assets/prompts/` are style/rules only (no tool lists).

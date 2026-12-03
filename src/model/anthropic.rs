@@ -1463,6 +1463,7 @@ mod tests {
         let pricing = Some(ModelPricing {
             input_per_million: 3.00,
             output_per_million: 15.00,
+            ..Default::default()
         });
         let model = AnthropicModel::new(
             client,

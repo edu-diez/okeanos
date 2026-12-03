@@ -67,6 +67,10 @@ pub struct CatalogEntry {
     pub input_per_million: f64,
     #[serde(default)]
     pub output_per_million: f64,
+    #[serde(default)]
+    pub cache_read_per_million: Option<f64>,
+    #[serde(default)]
+    pub cache_write_per_million: Option<f64>,
 }
 
 impl CatalogEntry {
@@ -75,6 +79,8 @@ impl CatalogEntry {
         (self.input_per_million > 0.0 || self.output_per_million > 0.0).then_some(ModelPricing {
             input_per_million: self.input_per_million,
             output_per_million: self.output_per_million,
+            cache_read_per_million: self.cache_read_per_million,
+            cache_write_per_million: self.cache_write_per_million,
         })
     }
 
@@ -133,6 +139,11 @@ pub fn from_models_dev(root: &Value) -> Vec<CatalogEntry> {
                 .map_or(context.min(8192), |n| n as usize);
             let flag = |k: &str| m.get(k).and_then(Value::as_bool).unwrap_or(false);
             let price = |k: &str| m.pointer(k).and_then(Value::as_f64).unwrap_or(0.0);
+            let cache_price = |k: &str| {
+                m.pointer(k)
+                    .and_then(Value::as_f64)
+                    .filter(|rate| rate.is_finite() && *rate >= 0.0)
+            };
             out.push(CatalogEntry {
                 id,
                 context,
@@ -145,6 +156,8 @@ pub fn from_models_dev(root: &Value) -> Vec<CatalogEntry> {
                 reasoning: flag("reasoning"),
                 input_per_million: price("/cost/input"),
                 output_per_million: price("/cost/output"),
+                cache_read_per_million: cache_price("/cost/cache_read"),
+                cache_write_per_million: cache_price("/cost/cache_write"),
             });
         }
     }
@@ -278,6 +291,8 @@ mod tests {
             reasoning: false,
             input_per_million: 1.0,
             output_per_million: 5.0,
+            cache_read_per_million: None,
+            cache_write_per_million: None,
         }
     }
 
@@ -318,7 +333,7 @@ mod tests {
                 "claude-x": {"id":"claude-x","tool_call":true,"reasoning":true,
                   "modalities":{"input":["text","image"],"output":["text"]},
                   "limit":{"context":1000000,"output":64000},
-                  "cost":{"input":3,"output":15}},
+                  "cost":{"input":3,"output":15,"cache_read":0.3,"cache_write":3.75}},
                 "embed": {"id":"embed","limit":{"context":8000},"modalities":{"output":["vector"]}}}},
               "reseller": {"models": {"claude-x": {"id":"claude-x","limit":{"context":5}}}},
               "openai": {"models": {"Gpt-5.1": {"limit":{"context":400000}}}}
@@ -330,6 +345,9 @@ mod tests {
         let c = lookup_in(&es, "claude-x").unwrap();
         assert!(c.vision && c.reasoning && c.tool_calling);
         assert_eq!((c.context, c.max_output), (1_000_000, 64_000));
+        let pricing = c.pricing().unwrap();
+        assert_eq!(pricing.cache_read_per_million, Some(0.3));
+        assert_eq!(pricing.cache_write_per_million, Some(3.75));
         assert_eq!(c.tier(), ModelTier::Frontier);
         let g = lookup_in(&es, "gpt-5.1").unwrap();
         assert_eq!(g.max_output, 8192);

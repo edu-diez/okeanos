@@ -1083,6 +1083,7 @@ mod tests {
         let pricing = Some(ModelPricing {
             input_per_million: 2.50,
             output_per_million: 10.00,
+            ..Default::default()
         });
         let model = OpenAIModel::new(
             client,

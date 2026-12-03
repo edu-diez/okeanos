@@ -105,16 +105,33 @@ impl StatusBar {
             Span::raw("  "),
             Span::styled("tokens: ", muted),
             Span::styled(
-                format!("{}/{}", status.tokens_in, status.tokens_out),
+                status.tokens_in.to_string(),
+                self.theme.style(SemanticRole::CanvasFg),
+            ),
+        ];
+        if status.cache_read_tokens > 0 {
+            spans.extend([
+                Span::raw(" ("),
+                Span::styled(
+                    format!("{} cached", status.cache_read_tokens),
+                    self.theme.style(SemanticRole::CanvasFg),
+                ),
+                Span::raw(")"),
+            ]);
+        }
+        spans.extend([
+            Span::raw("/"),
+            Span::styled(
+                status.tokens_out.to_string(),
                 self.theme.style(SemanticRole::CanvasFg),
             ),
             Span::raw("  "),
-            Span::styled("cost: ", muted),
+            Span::styled("cost est: ", muted),
             Span::styled(
                 format!("${:.4}", status.cost_usd),
                 self.cost_style(status.cost_usd),
             ),
-        ];
+        ]);
         if status.retries > 0 {
             spans.extend([
                 Span::raw("  "),
@@ -195,6 +212,7 @@ mod tests {
             model: "m".into(),
             provider_configured: true,
             tokens_in: 10,
+            cache_read_tokens: 0,
             tokens_out: 2,
             cost_usd: 0.0,
             elapsed_ms: 65_000,
@@ -212,9 +230,20 @@ mod tests {
     fn line_has_no_elapsed_or_mode_and_shows_retries_only_when_any() {
         let bar = StatusBar::default();
         let mut s = status();
-        assert_eq!(text(&bar.build_line(&s)), "m  tokens: 10/2  cost: $0.0000");
+        assert_eq!(
+            text(&bar.build_line(&s)),
+            "m  tokens: 10/2  cost est: $0.0000"
+        );
         s.retries = 2;
         assert!(text(&bar.build_line(&s)).ends_with("  retries: 2"));
+    }
+
+    #[test]
+    fn line_shows_cached_input_tokens_next_to_input_and_output() {
+        let bar = StatusBar::default();
+        let mut s = status();
+        s.cache_read_tokens = 3;
+        assert!(text(&bar.build_line(&s)).starts_with("m  tokens: 10 (3 cached)/2"));
     }
 
     #[test]

@@ -24,11 +24,6 @@ impl<M: Model + 'static> ReactLoop<M> {
             .check_session_cap(estimated_cost.total_cost_usd())
             .map_err(ReactError::CostBudget)?;
 
-        // Check per-turn warning (soft warning, doesn't block)
-        tracker
-            .check_per_turn_warning(estimated_cost.total_cost_usd(), &self.event_tx)
-            .await;
-
         Ok(())
     }
 
@@ -122,5 +117,9 @@ impl<M: Model + 'static> ReactLoop<M> {
             return; // Cost tracking not enabled
         };
         tracker.record_usage(usage);
+        let turn_spent = tracker.turn_spent_usd();
+        tracker
+            .check_per_turn_warning(turn_spent, &self.event_tx)
+            .await;
     }
 }

@@ -4,6 +4,10 @@ All notable changes to okeanos are documented here. The format follows [Keep a C
 
 Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](docs/roadmap.md).
 
+## [0.39.0]
+### Added
+- M47: cache-aware cost estimates price cached reads and writes at catalog rates or user `[models."<id>"]` overrides. Missing cache rates use the plain input rate with a warning. Session caps and per-turn warnings include cache-aware estimates; the TUI status line shows cumulative cached input tokens, and headless/RPC `status` includes `cache_read_tokens`.
+
 ## [0.38.0]
 ### Added
 - M46: `/context` reports the estimated next model request in the TUI log tail: total/cap share, system prompt, conversation history, total and per-tool schemas, and per-file instructions (including truncation), memory index and skills index. JSON-RPC and WebSocket RPC expose the same live breakdown through `context`. Component rows are included in the system-prompt total; text-tool schemas aren't double-counted. Counts are estimates.

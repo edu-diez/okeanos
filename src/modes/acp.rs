@@ -126,17 +126,7 @@ pub(crate) async fn acp_new_session(
     let system_prompt = build_system_prompt_with_context(model_tier, skills_dir, &project_ctx)
         .context("failed to build system prompt")?;
 
-    let cost_tracker = config.cost.as_ref().and_then(|c| {
-        let cfg = CostBudgetConfig::from_config_section(c);
-        cfg.is_enabled().then(|| {
-            CostTracker::new(
-                cfg,
-                model_name.clone(),
-                Arc::new(default_pricing_table()),
-                model_capabilities.clone(),
-            )
-        })
-    });
+    let cost_tracker = build_cost_tracker(config, &model_name, &model_capabilities);
 
     let edit_format = model_capabilities.edit_format;
     let conversation =

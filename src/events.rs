@@ -258,6 +258,9 @@ pub struct Status {
     pub model: String,
     pub provider_configured: bool,
     pub tokens_in: u64,
+    /// Prompt tokens served from the provider cache.
+    #[serde(default)]
+    pub cache_read_tokens: u64,
     pub tokens_out: u64,
     pub cost_usd: f64,
     pub elapsed_ms: u64,

@@ -77,6 +77,81 @@ impl Model for ActiveModel {
     }
 }
 
+/// Build cost tracking with bundled prices, catalog pricing and user per-model
+/// overrides in that order. Cache rates absent from the source remain unknown
+/// so the tracker can conservatively fall back to the plain input rate.
+pub(crate) fn build_cost_tracker(
+    config: &Config,
+    model_name: &str,
+    capabilities: &ModelCapabilities,
+) -> Option<CostTracker> {
+    let cost_config = CostBudgetConfig::from_config_section(config.cost.as_ref()?);
+    if !cost_config.is_enabled() {
+        return None;
+    }
+
+    Some(CostTracker::new(
+        cost_config,
+        model_name.to_string(),
+        Arc::new(ConfiguredPricingProvider {
+            defaults: default_pricing_table(),
+            overrides: config.models.clone(),
+        }),
+        capabilities.clone(),
+    ))
+}
+
+struct ConfiguredPricingProvider {
+    defaults: std::collections::HashMap<String, okeanos::context::ModelPricing>,
+    overrides: std::collections::BTreeMap<String, okeanos::config::ModelOverride>,
+}
+
+impl ConfiguredPricingProvider {
+    fn model_override(&self, model_id: &str) -> Option<&okeanos::config::ModelOverride> {
+        let bare = model_id.rsplit_once('/').map(|(_, model)| model);
+        let candidates = [Some(model_id), bare];
+        for candidate in candidates.into_iter().flatten() {
+            if let Some(override_) = self.overrides.get(candidate) {
+                return Some(override_);
+            }
+        }
+        self.overrides
+            .iter()
+            .filter(|(pattern, _)| {
+                candidates.iter().flatten().any(|candidate| {
+                    okeanos::harness::rules::wildcard_match(pattern, candidate, true)
+                })
+            })
+            .max_by_key(|(pattern, _)| pattern.chars().filter(|c| *c != '*' && *c != '?').count())
+            .map(|(_, override_)| override_)
+    }
+}
+
+impl okeanos::context::tokens::PricingProvider for ConfiguredPricingProvider {
+    fn pricing(&self, model_id: &str) -> okeanos::context::ModelPricing {
+        let bare = model_id.rsplit_once('/').map(|(_, model)| model);
+        let mut pricing = okeanos::model::catalog::pricing(model_id)
+            .or_else(|| self.defaults.get(model_id).cloned())
+            .or_else(|| bare.and_then(|model| self.defaults.get(model).cloned()))
+            .unwrap_or_default();
+        if let Some(override_) = self.model_override(model_id) {
+            if let Some(rate) = override_.input_per_million {
+                pricing.input_per_million = rate;
+            }
+            if let Some(rate) = override_.output_per_million {
+                pricing.output_per_million = rate;
+            }
+            if let Some(rate) = override_.cache_read_per_million {
+                pricing.cache_read_per_million = Some(rate);
+            }
+            if let Some(rate) = override_.cache_write_per_million {
+                pricing.cache_write_per_million = Some(rate);
+            }
+        }
+        pricing
+    }
+}
+
 /// Build the dedicated compaction-summary model when `compaction.summarizer_model`
 /// names a model other than the main one. Requires a configured provider key.
 pub(crate) fn build_summarizer(config: &Config) -> Option<Arc<dyn Model>> {
@@ -480,4 +555,42 @@ pub(crate) fn current_timestamp() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn model_pricing_overrides_cover_custom_cache_rates() {
+        let mut config = Config {
+            cost: Some(okeanos::config::CostSection {
+                session_cap_usd: Some(1.0),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        config.models.insert(
+            "custom-model".into(),
+            okeanos::config::ModelOverride {
+                input_per_million: Some(2.0),
+                output_per_million: Some(3.0),
+                cache_read_per_million: Some(0.5),
+                cache_write_per_million: Some(1.0),
+                ..Default::default()
+            },
+        );
+        let tracker =
+            build_cost_tracker(&config, "custom-model", &ModelCapabilities::default()).unwrap();
+        let estimate = tracker
+            .estimate_usage_cost(&okeanos::model::Usage {
+                prompt_tokens: 100,
+                cache_read_tokens: 50,
+                cache_write_tokens: 25,
+                ..Default::default()
+            })
+            .unwrap();
+
+        assert!((estimate.input_cost_usd - 0.0001).abs() < 1e-12);
+    }
 }

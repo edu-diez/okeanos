@@ -14,7 +14,9 @@ use thiserror::Error;
 /// Errors from cost budget enforcement.
 #[derive(Debug, Error)]
 pub enum CostBudgetError {
-    #[error("session cost cap exceeded: ${spent:.4} / ${cap:.4} (projected: ${projected:.4})")]
+    #[error(
+        "estimated session cost cap exceeded: ${spent:.4} / ${cap:.4} (projected: ${projected:.4})"
+    )]
     CapExceeded {
         spent: f64,
         cap: f64,
@@ -22,7 +24,7 @@ pub enum CostBudgetError {
     },
     #[error("unknown pricing for model '{model_id}': refusing to execute (fail closed)")]
     UnknownPricing { model_id: String },
-    #[error("per-turn cost warning: ${cost:.4} exceeds threshold ${threshold:.4}")]
+    #[error("estimated per-turn cost warning: ${cost:.4} exceeds threshold ${threshold:.4}")]
     PerTurnWarning { cost: f64, threshold: f64 },
 }
 
@@ -80,6 +82,10 @@ impl<T: ?Sized + PricingProvider> PricingProviderExt for T {}
 pub struct CostTracker {
     /// Total spent so far in USD.
     spent_usd: f64,
+    /// Spend accumulated in the current user turn.
+    turn_spent_usd: f64,
+    /// A per-turn warning is emitted at most once.
+    turn_warning_emitted: bool,
     /// Total tokens reported by model responses.
     tokens_used: u64,
     /// Configuration for the budget.
@@ -96,6 +102,7 @@ impl fmt::Debug for CostTracker {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CostTracker")
             .field("spent_usd", &self.spent_usd)
+            .field("turn_spent_usd", &self.turn_spent_usd)
             .field("config", &self.config)
             .field("model_id", &self.model_id)
             .field("capabilities", &self.capabilities)
@@ -108,6 +115,8 @@ impl Clone for CostTracker {
     fn clone(&self) -> Self {
         Self {
             spent_usd: self.spent_usd,
+            turn_spent_usd: self.turn_spent_usd,
+            turn_warning_emitted: self.turn_warning_emitted,
             tokens_used: self.tokens_used,
             config: self.config,
             model_id: self.model_id.clone(),
@@ -127,6 +136,8 @@ impl CostTracker {
     ) -> Self {
         Self {
             spent_usd: 0.0,
+            turn_spent_usd: 0.0,
+            turn_warning_emitted: false,
             tokens_used: 0,
             config,
             model_id,
@@ -138,6 +149,17 @@ impl CostTracker {
     /// Get the current total spent.
     pub fn spent_usd(&self) -> f64 {
         self.spent_usd
+    }
+
+    /// Spend accumulated from model usage in the current user turn.
+    pub fn turn_spent_usd(&self) -> f64 {
+        self.turn_spent_usd
+    }
+
+    /// Start a new user turn and reset its soft-warning state.
+    pub fn start_turn(&mut self) {
+        self.turn_spent_usd = 0.0;
+        self.turn_warning_emitted = false;
     }
 
     /// Get the session cap if configured.
@@ -209,6 +231,27 @@ impl CostTracker {
         })
     }
 
+    /// Estimate a provider-reported model usage, pricing cache reads and writes
+    /// separately when those rates are known.
+    pub fn estimate_usage_cost(
+        &self,
+        usage: &crate::model::Usage,
+    ) -> Result<CostEstimate, CostBudgetError> {
+        let pricing = self.pricing.try_pricing(&self.model_id).ok_or_else(|| {
+            CostBudgetError::UnknownPricing {
+                model_id: self.model_id.clone(),
+            }
+        })?;
+        Ok(crate::context::tokens::estimate_cost_with_rates(
+            &self.model_id,
+            usage.prompt_tokens,
+            usage.completion_tokens,
+            usage.cache_read_tokens,
+            usage.cache_write_tokens,
+            &pricing,
+        ))
+    }
+
     /// Check if a projected cost would exceed the session cap.
     ///
     /// Returns an error if the cap would be exceeded.
@@ -229,10 +272,12 @@ impl CostTracker {
     /// Check if a projected per-turn cost exceeds the warning threshold.
     ///
     /// Emits a warning event if threshold is exceeded. Does not block execution.
-    pub async fn check_per_turn_warning(&self, projected_cost: f64, event_tx: &EventSender) {
+    pub async fn check_per_turn_warning(&mut self, projected_cost: f64, event_tx: &EventSender) {
         if let Some(threshold) = self.config.per_turn_warning_usd
+            && !self.turn_warning_emitted
             && projected_cost > threshold
         {
+            self.turn_warning_emitted = true;
             let warning = CostBudgetError::PerTurnWarning {
                 cost: projected_cost,
                 threshold,
@@ -266,10 +311,17 @@ impl CostTracker {
     /// Record cost from a model response usage.
     pub fn record_usage(&mut self, usage: &crate::model::Usage) -> f64 {
         self.tokens_used += (usage.prompt_tokens + usage.completion_tokens) as u64;
-        let cost = self
-            .estimate_tool_call_cost(usage.prompt_tokens, usage.completion_tokens)
-            .unwrap_or_else(|_| CostEstimate::default());
-        self.record_cost(&cost)
+        let cost = match self.estimate_usage_cost(usage) {
+            Ok(cost) => cost,
+            Err(error) => {
+                tracing::warn!("{error}");
+                CostEstimate::default()
+            }
+        };
+        let total = cost.total_cost_usd();
+        self.spent_usd += total;
+        self.turn_spent_usd += total;
+        self.spent_usd
     }
 
     /// Get a summary of the current budget state.
@@ -407,6 +459,116 @@ mod tests {
             }
             _ => panic!("expected UnknownPricing error"),
         }
+    }
+
+    #[test]
+    fn model_usage_uses_cache_rates_for_cost_and_session_cap() {
+        let pricing = Arc::new(TestPricingProvider {
+            table: HashMap::from([(
+                "m".into(),
+                ModelPricing {
+                    input_per_million: 1.0,
+                    output_per_million: 4.0,
+                    cache_read_per_million: Some(0.1),
+                    cache_write_per_million: Some(0.5),
+                },
+            )]),
+        });
+        let mut tracker = CostTracker::new(
+            CostBudgetConfig {
+                session_cap_usd: Some(0.9),
+                ..Default::default()
+            },
+            "m".into(),
+            pricing,
+            ModelCapabilities::default(),
+        );
+        let usage = crate::model::Usage {
+            prompt_tokens: 1_000_000,
+            completion_tokens: 100_000,
+            cache_read_tokens: 600_000,
+            cache_write_tokens: 100_000,
+            ..Default::default()
+        };
+
+        let cost = tracker.estimate_usage_cost(&usage).unwrap();
+        assert!((cost.input_cost_usd - 0.41).abs() < 1e-9);
+        assert!((cost.output_cost_usd - 0.4).abs() < 1e-9);
+        tracker.record_usage(&usage);
+        assert!(tracker.check_session_cap(0.08).is_ok());
+        assert!(tracker.check_session_cap(0.10).is_err());
+    }
+
+    #[test]
+    fn missing_cache_rates_fall_back_to_plain_input_pricing() {
+        let pricing = Arc::new(TestPricingProvider {
+            table: HashMap::from([(
+                "m".into(),
+                ModelPricing {
+                    input_per_million: 1.0,
+                    output_per_million: 4.0,
+                    ..Default::default()
+                },
+            )]),
+        });
+        let tracker = CostTracker::new(
+            CostBudgetConfig::default(),
+            "m".into(),
+            pricing,
+            ModelCapabilities::default(),
+        );
+        let usage = crate::model::Usage {
+            prompt_tokens: 1_000_000,
+            completion_tokens: 100_000,
+            cache_read_tokens: 600_000,
+            cache_write_tokens: 100_000,
+            ..Default::default()
+        };
+
+        let cost = tracker.estimate_usage_cost(&usage).unwrap();
+        assert!((cost.input_cost_usd - 1.0).abs() < 1e-9);
+        assert!((cost.total_cost_usd() - 1.4).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn per_turn_warning_uses_cached_usage_and_emits_only_once() {
+        let pricing = Arc::new(TestPricingProvider {
+            table: HashMap::from([(
+                "m".into(),
+                ModelPricing {
+                    input_per_million: 1.0,
+                    output_per_million: 1.0,
+                    cache_read_per_million: Some(0.1),
+                    ..Default::default()
+                },
+            )]),
+        });
+        let mut tracker = CostTracker::new(
+            CostBudgetConfig {
+                per_turn_warning_usd: Some(0.05),
+                ..Default::default()
+            },
+            "m".into(),
+            pricing,
+            ModelCapabilities::default(),
+        );
+        let (event_tx, mut event_rx) = tokio::sync::broadcast::channel(8);
+        let usage = crate::model::Usage {
+            prompt_tokens: 1_000_000,
+            cache_read_tokens: 1_000_000,
+            ..Default::default()
+        };
+
+        tracker.record_usage(&usage);
+        let turn_spent = tracker.turn_spent_usd();
+        assert!((turn_spent - 0.1).abs() < 1e-9);
+        tracker.check_per_turn_warning(turn_spent, &event_tx).await;
+        tracker.check_per_turn_warning(turn_spent, &event_tx).await;
+        assert!(matches!(
+            event_rx.try_recv().unwrap(),
+            crate::events::Event::Log(_)
+        ));
+        assert!(event_rx.try_recv().is_err());
     }
 
     #[test]

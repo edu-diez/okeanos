@@ -239,6 +239,8 @@ pub struct ReactLoop<M: Model> {
     last_truncated: bool,
     /// Provider-reported prompt/completion tokens summed over the loop's calls.
     tokens_in_total: u64,
+    /// Prompt tokens served from the provider cache over the loop's calls.
+    cache_read_tokens_total: u64,
     tokens_out_total: u64,
     /// Whether `RunMeta` was logged.
     meta_emitted: bool,
@@ -399,6 +401,7 @@ impl<M: Model + 'static> ReactLoop<M> {
             recovery: recovery::Recovery::default(),
             last_truncated: false,
             tokens_in_total: 0,
+            cache_read_tokens_total: 0,
             tokens_out_total: 0,
             meta_emitted: false,
             last_call: None,
@@ -962,6 +965,9 @@ impl<M: Model + 'static> ReactLoop<M> {
     }
 
     async fn run_inner(&mut self, initial_prompt: String) -> Result<String, ReactError> {
+        if let Some(tracker) = &mut self.cost_tracker {
+            tracker.start_turn();
+        }
         let initial_prompt = match self.begin_prompt(initial_prompt).await {
             Ok(prompt) => prompt,
             Err(reason) => {
@@ -1117,6 +1123,9 @@ impl<M: Model + 'static> ReactLoop<M> {
         images: Vec<crate::model::ImagePart>,
         shutdown_rx: mpsc::Receiver<()>,
     ) -> Result<LoopDecision, ReactError> {
+        if let Some(tracker) = &mut self.cost_tracker {
+            tracker.start_turn();
+        }
         let prompt = match self.begin_prompt(prompt).await {
             Ok(prompt) => prompt,
             Err(reason) => {
@@ -1278,6 +1287,9 @@ impl<M: Model + 'static> ReactLoop<M> {
         if let Some(usage) = &response.usage {
             self.record_model_usage(usage).await;
             self.tokens_in_total += usage.prompt_tokens as u64;
+            self.cache_read_tokens_total = self
+                .cache_read_tokens_total
+                .saturating_add(usage.cache_read_tokens as u64);
             self.tokens_out_total += usage.completion_tokens as u64;
         }
         let call_cost = match (cost_before, self.cost_tracker.as_ref()) {
@@ -1307,6 +1319,7 @@ impl<M: Model + 'static> ReactLoop<M> {
                 ts: current_timestamp(),
             }));
         }
+        self.emit_status().await;
 
         // Add assistant message to conversation
         self.conversation
@@ -2087,6 +2100,7 @@ impl<M: Model + 'static> ReactLoop<M> {
             model: self.model.model_id().to_string(),
             provider_configured: !self.model.model_id().is_empty(),
             tokens_in,
+            cache_read_tokens: self.cache_read_tokens_total,
             tokens_out: self.tokens_out_total,
             cost_usd,
             elapsed_ms: self.start_time.elapsed().as_millis() as u64,
@@ -2681,6 +2695,64 @@ mod tests {
             LoopDecision::Complete("here is the answer".into())
         );
         assert_eq!(tool_messages(&loop_), vec!["a ok".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn second_mock_model_call_reports_cached_tokens_in_status() {
+        let model = MockModel::frontier("m");
+        let mut second = MockModel::text_response("done");
+        second.usage = Some(crate::model::Usage {
+            prompt_tokens: 120,
+            completion_tokens: 2,
+            total_tokens: 122,
+            cache_read_tokens: 40,
+            ..Default::default()
+        });
+        model.push_responses(vec![
+            MockModel::tool_call_response("", vec![call("1", "a")]),
+            second,
+        ]);
+        let mut tools = ToolRegistry::new();
+        tools.register(TestTool::new("a"));
+        let mut loop_ = make_loop(model, tools);
+        let pricing = std::collections::HashMap::from([(
+            "m".to_string(),
+            crate::context::ModelPricing {
+                input_per_million: 1.0,
+                output_per_million: 2.0,
+                cache_read_per_million: Some(0.1),
+                ..Default::default()
+            },
+        )]);
+        let capabilities = loop_.model_capabilities().clone();
+        loop_ = loop_.with_cost_tracker(crate::cost::CostTracker::new(
+            crate::cost::CostBudgetConfig::default(),
+            "m".into(),
+            Arc::new(pricing),
+            capabilities,
+        ));
+        let mut events = loop_.event_tx().subscribe();
+
+        assert_eq!(
+            run_one(&mut loop_, "go").await.unwrap(),
+            LoopDecision::Complete("done".into())
+        );
+
+        let received: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        let status = received.iter().rev().find_map(|event| match event {
+            Event::Status(status) => Some(status),
+            _ => None,
+        });
+        assert_eq!(status.unwrap().cache_read_tokens, 40);
+        let calls: Vec<_> = received
+            .iter()
+            .filter_map(|event| match event {
+                Event::ModelCall(call) => call.usage.as_ref(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].cache_read_tokens, 40);
     }
 
     #[tokio::test]

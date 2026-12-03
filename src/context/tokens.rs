@@ -77,6 +77,8 @@ impl CostEstimate {
 pub struct ModelPricing {
     pub input_per_million: f64,
     pub output_per_million: f64,
+    pub cache_read_per_million: Option<f64>,
+    pub cache_write_per_million: Option<f64>,
 }
 
 impl Default for ModelPricing {
@@ -84,6 +86,8 @@ impl Default for ModelPricing {
         Self {
             input_per_million: 0.0,
             output_per_million: 0.0,
+            cache_read_per_million: None,
+            cache_write_per_million: None,
         }
     }
 }
@@ -97,6 +101,7 @@ pub fn default_pricing_table() -> HashMap<String, ModelPricing> {
         ModelPricing {
             input_per_million: 2.50,
             output_per_million: 10.00,
+            ..Default::default()
         },
     );
     table.insert(
@@ -104,6 +109,7 @@ pub fn default_pricing_table() -> HashMap<String, ModelPricing> {
         ModelPricing {
             input_per_million: 0.15,
             output_per_million: 0.60,
+            ..Default::default()
         },
     );
     table.insert(
@@ -111,6 +117,7 @@ pub fn default_pricing_table() -> HashMap<String, ModelPricing> {
         ModelPricing {
             input_per_million: 10.00,
             output_per_million: 30.00,
+            ..Default::default()
         },
     );
     table.insert(
@@ -118,6 +125,7 @@ pub fn default_pricing_table() -> HashMap<String, ModelPricing> {
         ModelPricing {
             input_per_million: 0.50,
             output_per_million: 1.50,
+            ..Default::default()
         },
     );
     // Anthropic models (approximate)
@@ -126,6 +134,7 @@ pub fn default_pricing_table() -> HashMap<String, ModelPricing> {
         ModelPricing {
             input_per_million: 3.00,
             output_per_million: 15.00,
+            ..Default::default()
         },
     );
     table.insert(
@@ -133,6 +142,7 @@ pub fn default_pricing_table() -> HashMap<String, ModelPricing> {
         ModelPricing {
             input_per_million: 0.25,
             output_per_million: 1.25,
+            ..Default::default()
         },
     );
     table
@@ -146,8 +156,64 @@ pub fn estimate_cost(
     pricing_table: &HashMap<String, ModelPricing>,
 ) -> CostEstimate {
     let pricing = pricing_table.get(model_id).cloned().unwrap_or_default();
+    estimate_cost_with_rates(model_id, input_tokens, output_tokens, 0, 0, &pricing)
+}
 
-    let input_cost_usd = (input_tokens as f64 / 1_000_000.0) * pricing.input_per_million;
+/// Estimate model usage with cache-read and cache-write prompt token subsets.
+pub fn estimate_cost_with_cache(
+    model_id: &str,
+    input_tokens: usize,
+    output_tokens: usize,
+    cache_read_tokens: usize,
+    cache_write_tokens: usize,
+    pricing_table: &HashMap<String, ModelPricing>,
+) -> CostEstimate {
+    let pricing = pricing_table.get(model_id).cloned().unwrap_or_default();
+    estimate_cost_with_rates(
+        model_id,
+        input_tokens,
+        output_tokens,
+        cache_read_tokens,
+        cache_write_tokens,
+        &pricing,
+    )
+}
+
+/// Estimate cost using an already-resolved model price.
+pub fn estimate_cost_with_rates(
+    model_id: &str,
+    input_tokens: usize,
+    output_tokens: usize,
+    cache_read_tokens: usize,
+    cache_write_tokens: usize,
+    pricing: &ModelPricing,
+) -> CostEstimate {
+    let cache_read_tokens = cache_read_tokens.min(input_tokens);
+    let cache_write_tokens = cache_write_tokens.min(input_tokens.saturating_sub(cache_read_tokens));
+    let uncached_tokens = input_tokens.saturating_sub(cache_read_tokens + cache_write_tokens);
+
+    let cache_read_rate = pricing.cache_read_per_million.unwrap_or_else(|| {
+        if cache_read_tokens > 0 {
+            tracing::warn!(
+                model = %model_id,
+                "cache-read pricing is unavailable; estimating cached input at the plain input rate"
+            );
+        }
+        pricing.input_per_million
+    });
+    let cache_write_rate = pricing.cache_write_per_million.unwrap_or_else(|| {
+        if cache_write_tokens > 0 {
+            tracing::warn!(
+                model = %model_id,
+                "cache-write pricing is unavailable; estimating cached input at the plain input rate"
+            );
+        }
+        pricing.input_per_million
+    });
+
+    let input_cost_usd = (uncached_tokens as f64 / 1_000_000.0) * pricing.input_per_million
+        + (cache_read_tokens as f64 / 1_000_000.0) * cache_read_rate
+        + (cache_write_tokens as f64 / 1_000_000.0) * cache_write_rate;
     let output_cost_usd = (output_tokens as f64 / 1_000_000.0) * pricing.output_per_million;
 
     CostEstimate {
