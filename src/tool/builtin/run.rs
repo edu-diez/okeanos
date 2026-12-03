@@ -40,14 +40,20 @@ const LIVE_CAP: usize = 256 * 1024; // Max bytes streamed per call
 
 /// Built-in tool for executing local commands.
 #[derive(Debug, Default)]
-pub struct RunTool;
+pub struct RunTool {
+    cwd: Option<std::path::PathBuf>,
+}
 
 impl RunTool {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    pub fn with_working_dir(mut self, cwd: std::path::PathBuf) -> Self {
+        self.cwd = Some(cwd);
+        self
     }
 }
-
 #[async_trait]
 impl Tool for RunTool {
     fn spec(&self) -> ToolSpec {
@@ -132,7 +138,8 @@ impl Tool for RunTool {
             )));
         }
 
-        let (mut child, mut guard, mut rx, readers) = spawn_piped(command, &args_vec)?;
+        let (mut child, mut guard, mut rx, readers) =
+            spawn_piped_in_dir(command, &args_vec, self.cwd.as_deref())?;
 
         let mut capture = Capture::default();
         let mut live = LiveOutput::new(sink);
@@ -214,10 +221,21 @@ pub(super) type Spawned = (
 
 /// Spawn `command` with piped, merged-order output.
 pub(super) fn spawn_piped(command: &str, args: &[String]) -> Result<Spawned, ToolError> {
+    spawn_piped_in_dir(command, args, None)
+}
+
+fn spawn_piped_in_dir(
+    command: &str,
+    args: &[String],
+    cwd: Option<&std::path::Path>,
+) -> Result<Spawned, ToolError> {
     crate::tool::workspace::guard_run(command, args)?;
     let wrapped = crate::tool::sandbox::apply(command, args)?;
     let mut cmd = Command::new(&wrapped.program);
     cmd.args(&wrapped.args);
+    if let Some(cwd) = cwd {
+        cmd.current_dir(cwd);
+    }
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());

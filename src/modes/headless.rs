@@ -250,6 +250,7 @@ pub(crate) async fn run_headless(
             config.compaction.as_ref(),
         ))
         .with_verify(config.verify.as_ref())
+        .with_checks(&config.checks)
         .with_model_overrides(config, &model_name)
         .with_mcp_summary(mcp_summary)
         .with_agent_registry(agent_registry.clone());

@@ -1,5 +1,6 @@
 //! Harness core (ReAct loop, context, ...).
 
+pub mod checks;
 pub mod error;
 pub mod exec_policy;
 pub mod gate;

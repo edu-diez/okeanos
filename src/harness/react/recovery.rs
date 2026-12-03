@@ -25,6 +25,7 @@ pub(super) enum FailAction {
 #[derive(Debug, Default)]
 pub(super) struct Recovery {
     pub changed: BTreeSet<PathBuf>,
+    pub changed_files: BTreeSet<PathBuf>,
     /// Snapshot index of the last state that passed verification.
     pub good: Option<usize>,
     pub failures: u32,
@@ -44,6 +45,7 @@ pub(super) struct Recovery {
 impl Recovery {
     pub fn reset_turn(&mut self) {
         self.changed.clear();
+        self.changed_files.clear();
         self.failures = 0;
         self.rollbacks = 0;
         self.pending = None;
@@ -125,7 +127,7 @@ impl<M: Model + 'static> ReactLoop<M> {
         self
     }
 
-    fn project_dir(&self) -> PathBuf {
+    pub(super) fn project_dir(&self) -> PathBuf {
         self.project_root
             .clone()
             .unwrap_or_else(|| PathBuf::from("."))
@@ -162,6 +164,22 @@ impl<M: Model + 'static> ReactLoop<M> {
             self.project_dir().join(path)
         };
         self.recovery.changed.insert(path);
+    }
+
+    pub(super) fn note_successful_file_change(&mut self, name: &str, args: &serde_json::Value) {
+        if !matches!(name, "write" | "edit" | "delete") {
+            return;
+        }
+        let Some(path) = args.get("path").and_then(|v| v.as_str()) else {
+            return;
+        };
+        let path = PathBuf::from(path);
+        let path = if path.is_absolute() {
+            path
+        } else {
+            self.project_dir().join(path)
+        };
+        self.recovery.changed_files.insert(path);
     }
 
     /// Whether a call names a real tool with arguments that pass its schema.

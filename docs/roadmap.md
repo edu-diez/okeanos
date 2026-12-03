@@ -2,7 +2,7 @@
 
 Where okeanos is, how work is organized, and what is next. For the full release history see [CHANGELOG.md](../CHANGELOG.md); for requirements see [design/product-spec.md](design/product-spec.md).
 
-**Current version:** `0.40.0` (pre-1.0: any minor release may contain breaking changes).
+**Current version:** `0.41.0` (pre-1.0: any minor release may contain breaking changes).
 
 ## How we work
 
@@ -67,10 +67,11 @@ Where okeanos is, how work is organized, and what is next. For the full release 
 | 0.38.0 | M46 | `/context` next-request token breakdown (system prompt, tool schemas per tool, instruction files, memory/skills indexes and history), matching RPC/WebSocket `context`, and per-tier prompt/schema regression budgets |
 | 0.39.0 | M47 | Cache-aware cost estimates from catalog/TOML input and cache-read/write rates; cached input token totals in TUI and status events; cache-aware session caps and per-turn warnings |
 | 0.40.0 | M48 | `read` outlines declarations/headings with line numbers before file contents for common languages; cached, read-only and available to every tier |
+| 0.41.0 | M49 | Trusted-project stop-time checks, permission-gated through the normal `run` process path |
 
 ## Next
 
-The conversation-pane milestones (M40, M41, M42, M43) have all shipped, and so have M44–M48. The pane now renders user and assistant messages, thinking, diffs, notices, questions, queued prompts, tool calls and results. The remaining planned work is M49–M50 ("quality at low token cost"), below; other work starts from the ideas further down or from a fresh roadmap entry, following the usual rules: update `tui-design.md` (and `product-spec.md` with new `FR-*`, each mapped to a test) in the same change, keep headless/RPC event parity (tui-design §7), and finish with `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings` and `cargo test`. Visual changes need design review (AGENTS.md).
+The conversation-pane milestones (M40, M41, M42, M43) have all shipped, and so have M44–M49. The pane now renders user and assistant messages, thinking, diffs, notices, questions, queued prompts, tool calls and results. The remaining planned work is M50 ("quality at low token cost"), below; other work starts from the ideas further down or from a fresh roadmap entry, following the usual rules: update `tui-design.md` (and `product-spec.md` with new `FR-*`, each mapped to a test) in the same change, keep headless/RPC event parity (tui-design §7), and finish with `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings` and `cargo test`. Visual changes need design review (AGENTS.md).
 
 ### Shipped: input while the agent works (M44 in 0.36.0, M45 in 0.37.0)
 
@@ -129,13 +130,9 @@ Rules for M48–M50:
 
 `read` now accepts `outline: true` and returns line-numbered declarations for Rust, Python, JavaScript/TypeScript, Go, Java, Kotlin, C#, C/C++, or Markdown headings, without returning file bodies. The line-based extractor uses the existing pure-Rust `regex` dependency; no tree-sitter or new dependency is needed. The option remains part of `read` rather than a new tool: this keeps it available to the small tier and costs 24 estimated schema tokens, versus adding another tool schema. The M46 regression budgets are now 809 tokens (small) and 1,590 (mid/frontier); prompt budgets are unchanged. Output respects the file-size and byte caps, read's secret protection, TTL cache and write invalidation. Unsupported extensions, binary and invalid UTF-8 files produce clear errors. There is no new TUI or RPC/event surface.
 
-#### M49: checks on stop
-- Goal: the model finds out about build, type and lint errors without spending turns exploring or re-running commands itself, and the feedback stays small.
-- A `[checks]` config (name, command, optional file globs, timeout) runs after a turn that changed files, once at stop rather than after every edit, reusing the `Stop` hook mechanism (a blocking stop makes the model continue, at most 3 rounds). Only failures are fed back, as the tail of the output capped at a small byte limit, with the exit code and a truncation marker; a passing run adds nothing to the context.
-- Every command goes through `Policy::check` and the sandbox like any `run` call (process category, approval rules, env scrubbing, interruptible with `exit_code`, `timed_out` and `cancelled` in the result). Like hooks, `[checks]` only load from trusted project config; untrusted projects ignore them.
-- Ship with documented recipes (Rust: `cargo check`; TypeScript: `tsc --noEmit`; Python: `ruff`/`mypy`) and an `okeanos init` comment block, not on by default.
-- Decision to take: build this on the existing hook machinery with a thinner `[checks]` front end, or document a plain `Stop` hook recipe only and skip the new config if that already gives the same result.
-- Tests: no run when nothing changed, a failing check makes the model continue, the round cap, output truncation, a timed-out and a cancelled check, and the untrusted-project case.
+#### Shipped: checks on stop (M49 in 0.41.0)
+
+Trusted-project `[[checks]]` commands run once at a stop after successful file changes, with optional `files` globs and a timeout. They use the normal `run` Process category, permission/approval gate, sandbox, environment scrubbing and interruptible process-tree execution. Only bounded failure tails with an exit status are added to the conversation; passing checks add no context. Stop hook and check feedback share the existing three-continuation cap. `okeanos init` documents optional Rust (`cargo check`), TypeScript (`tsc --noEmit`) and Python (`ruff check .`, `mypy .`) examples; checks are off by default and ignored from untrusted project config. The M46 prompt/schema budgets are unchanged.
 
 #### M50: web fetch (search as a follow-up)
 - A `web_fetch` tool (mid and frontier tiers) that takes a URL and returns readable text, using the existing `reqwest`/rustls client. Network category, so every call goes through `Policy::check`; `[permissions]` rules can allow domains (`web_fetch:docs.rs`). HTML is converted to plain text or Markdown in pure Rust (a new dependency means updating the rules in `architecture.md`).

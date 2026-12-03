@@ -160,6 +160,29 @@ allow_list = ["todo", "read", "grep"]
 # Enable git snapshots for undo/redo (default: false)
 # enabled = false
 
+# Stop-time checks (opt-in; commands use the normal `run` permissions/sandbox)
+# [[checks]]
+# name = "Rust"
+# command = "cargo check"
+# files = ["src/**/*.rs", "Cargo.toml"]
+# timeout_secs = 120
+#
+# TypeScript:
+# [[checks]]
+# name = "TypeScript"
+# command = "tsc --noEmit"
+# files = ["src/**/*.ts", "src/**/*.tsx", "tsconfig.json"]
+#
+# Python:
+# [[checks]]
+# name = "Python lint"
+# command = "ruff check ."
+# files = ["**/*.py", "pyproject.toml"]
+# [[checks]]
+# name = "Python types"
+# command = "mypy ."
+# files = ["**/*.py", "pyproject.toml"]
+
 # MCP (Model Context Protocol) client configuration (requires 'mcp' feature)
 # [mcp]
 # Startup policy: "eager", "defer_cached", or "defer_explicit" (default: "eager")

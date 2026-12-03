@@ -288,6 +288,9 @@ impl<M: Model + 'static> ReactLoop<M> {
             Ok(result) => result,
             Err(e) => return Err(e),
         };
+        if result.ok {
+            self.note_successful_file_change(&result.name, &result.args);
+        }
         match self
             .stall
             .observe_result(&result.name, result.ok, &result.output)

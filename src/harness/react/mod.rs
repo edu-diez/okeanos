@@ -32,6 +32,7 @@ use super::policy::{Policy, PolicyDecision};
 mod ask;
 mod authorize;
 mod budget;
+mod checks;
 mod compaction_glue;
 mod dispatch;
 mod parallel;
@@ -234,6 +235,7 @@ pub struct ReactLoop<M: Model> {
     /// Signature of the previous tool call and its consecutive repeat count.
     stall: StallDetector,
     verify: Option<verify::VerifyConfig>,
+    checks: Vec<crate::config::CheckSection>,
     recovery: recovery::Recovery,
     /// Whether the last model response was cut off by the output token limit.
     last_truncated: bool,
@@ -398,6 +400,7 @@ impl<M: Model + 'static> ReactLoop<M> {
             question_seq: 0,
             stall: StallDetector::default(),
             verify: None,
+            checks: Vec::new(),
             recovery: recovery::Recovery::default(),
             last_truncated: false,
             tokens_in_total: 0,
@@ -493,17 +496,29 @@ impl<M: Model + 'static> ReactLoop<M> {
         }
     }
 
-    /// Run `Stop` hooks when the model finishes. Returns feedback to send
-    /// back to the model if a hook wants it to keep going; bounded so a hook
-    /// cannot loop the agent forever.
-    async fn stop_hook_feedback(&mut self, last_message: &str, rounds: &mut u32) -> Option<String> {
+    /// Run stop-time checks and `Stop` hooks when the model finishes; bounded
+    /// feedback prevents either mechanism from looping the agent forever.
+    async fn stop_hook_feedback(
+        &mut self,
+        last_message: &str,
+        rounds: &mut u32,
+        shutdown_rx: &mut mpsc::Receiver<()>,
+    ) -> Result<Option<String>, ReactError> {
         const MAX_STOP_ROUNDS: u32 = 3;
-        if self.hooks.is_empty() || *rounds >= MAX_STOP_ROUNDS {
-            return None;
+        if *rounds >= MAX_STOP_ROUNDS {
+            return Ok(None);
         }
-        let reason = self.hooks.stop(last_message).await?;
+        let mut reasons = self.check_stop_feedback(shutdown_rx).await?;
+        if !self.hooks.is_empty()
+            && let Some(reason) = self.hooks.stop(last_message).await
+        {
+            reasons.push(reason);
+        }
+        if reasons.is_empty() {
+            return Ok(None);
+        }
         *rounds += 1;
-        Some(format!("[Stop hook] {reason}"))
+        Ok(Some(format!("[Stop checks/hooks]\n{}", reasons.join("\n"))))
     }
 
     /// Get the session manager.
@@ -627,6 +642,12 @@ impl<M: Model + 'static> ReactLoop<M> {
     /// Run the `[verify]` command after successful edits/writes.
     pub fn with_verify(mut self, section: Option<&crate::config::VerifySection>) -> Self {
         self.verify = verify::VerifyConfig::from_section(section);
+        self
+    }
+
+    /// Configure checks that run when a turn stops after successful file changes.
+    pub fn with_checks(mut self, checks: &[crate::config::CheckSection]) -> Self {
+        self.checks = checks.to_vec();
         self
     }
 
@@ -1054,10 +1075,13 @@ impl<M: Model + 'static> ReactLoop<M> {
                         self.iteration += 1;
                         continue;
                     }
-                    if let Some(reason) = self.stop_hook_feedback(&result, &mut stop_rounds).await {
+                    if let Some(reason) = self
+                        .stop_hook_feedback(&result, &mut stop_rounds, &mut shutdown_rx)
+                        .await?
+                    {
                         self.conversation
                             .add_user_message(reason)
-                            .context("failed to add Stop hook feedback")?;
+                            .context("failed to add stop feedback")?;
                         self.iteration += 1;
                         continue;
                     }
@@ -1173,11 +1197,13 @@ impl<M: Model + 'static> ReactLoop<M> {
                         continue;
                     }
                     if let LoopDecision::Complete(text) = &decision
-                        && let Some(reason) = self.stop_hook_feedback(text, &mut stop_rounds).await
+                        && let Some(reason) = self
+                            .stop_hook_feedback(text, &mut stop_rounds, &mut shutdown_rx)
+                            .await?
                     {
                         self.conversation
                             .add_user_message(reason)
-                            .context("failed to add Stop hook feedback")?;
+                            .context("failed to add stop feedback")?;
                         self.iteration += 1;
                         continue;
                     }
@@ -3066,6 +3092,160 @@ mod tests {
             .with_project_root(dir.to_path_buf())
             .with_snapshot_store(crate::snapshot::SnapshotStore::new(dir).unwrap())
             .with_verify(Some(&section))
+    }
+
+    fn checks_loop(
+        model: MockModel,
+        dir: &std::path::Path,
+        checks: &[crate::config::CheckSection],
+    ) -> ReactLoop<MockModel> {
+        let mut tools = ToolRegistry::new();
+        tools.register(FileWriteTool);
+        tools.register(crate::tool::builtin::RunTool::new());
+        make_loop(model, tools)
+            .with_project_root(dir.to_path_buf())
+            .with_checks(checks)
+            .with_policy(Policy::new(vec!["run".into()]))
+    }
+
+    fn test_check(command: &str) -> crate::config::CheckSection {
+        crate::config::CheckSection {
+            name: "test".into(),
+            command: command.into(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_checks_do_not_run_without_successful_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = MockModel::frontier("m");
+        model.push_response(MockModel::text_response("done"));
+        let marker = dir.path().join("marker");
+        let check = test_check("echo ran > marker");
+        let mut loop_ = checks_loop(model, dir.path(), &[check]);
+
+        run_one(&mut loop_, "go").await.unwrap();
+
+        assert!(!marker.exists());
+    }
+
+    #[tokio::test]
+    async fn stop_checks_require_process_permission() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("marker");
+        let mut loop_ = checks_loop(
+            MockModel::frontier("m"),
+            dir.path(),
+            &[test_check("echo ran > marker")],
+        )
+        .with_policy(Policy::default());
+        loop_.recovery.changed_files.insert(dir.path().join("a.rs"));
+        let (_tx, mut shutdown_rx) = mpsc::channel(1);
+
+        let feedback = loop_.check_stop_feedback(&mut shutdown_rx).await.unwrap();
+
+        assert!(feedback[0].contains("could not run"));
+        assert!(!marker.exists());
+    }
+
+    #[tokio::test]
+    async fn failing_stop_check_continues_and_pass_adds_no_feedback() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = MockModel::frontier("m");
+        model.push_responses(vec![
+            MockModel::tool_call_response("", vec![write_call("write-bad", dir.path(), "bad")]),
+            MockModel::text_response("checking"),
+            MockModel::tool_call_response("", vec![write_call("write-good", dir.path(), "good")]),
+            MockModel::text_response("done"),
+        ]);
+        let check = crate::config::CheckSection {
+            name: "content".into(),
+            command: if cfg!(windows) {
+                "findstr /C:good a.txt".into()
+            } else {
+                "grep -q good a.txt".into()
+            },
+            files: vec!["*.txt".into()],
+            ..Default::default()
+        };
+        let mut loop_ = checks_loop(model, dir.path(), &[check]);
+
+        assert_eq!(
+            run_one(&mut loop_, "go").await.unwrap(),
+            LoopDecision::Complete("done".into())
+        );
+        let user_messages: Vec<_> = loop_
+            .conversation()
+            .messages()
+            .iter()
+            .filter(|message| message.role == MessageRole::User)
+            .map(|message| message.content.as_str())
+            .collect();
+        assert!(
+            user_messages
+                .iter()
+                .any(|message| message.contains("[check: content]"))
+        );
+        assert_eq!(user_messages.first(), Some(&"go"));
+        assert_eq!(user_messages.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn stop_checks_block_at_most_three_rounds() {
+        let dir = tempfile::tempdir().unwrap();
+        let model = MockModel::frontier("m");
+        let mut responses = vec![MockModel::tool_call_response(
+            "",
+            vec![write_call("write", dir.path(), "changed")],
+        )];
+        responses.extend((0..4).map(|_| MockModel::text_response("done")));
+        model.push_responses(responses);
+        let counter_command = if cfg!(windows) {
+            "echo x>> count & exit /b 1"
+        } else {
+            "echo x >> count; exit 1"
+        };
+        let mut loop_ = checks_loop(model, dir.path(), &[test_check(counter_command)]);
+
+        assert_eq!(
+            run_one(&mut loop_, "go").await.unwrap(),
+            LoopDecision::Complete("done".into())
+        );
+        let runs = std::fs::read_to_string(dir.path().join("count")).unwrap();
+        assert_eq!(runs.lines().count(), 3);
+    }
+
+    #[tokio::test]
+    async fn stop_checks_report_timeouts_and_are_interruptible() {
+        let dir = tempfile::tempdir().unwrap();
+        let sleep = if cfg!(windows) {
+            "ping -n 10 127.0.0.1 >nul"
+        } else {
+            "sleep 10"
+        };
+        let check = crate::config::CheckSection {
+            timeout_secs: Some(1),
+            ..test_check(sleep)
+        };
+        let mut loop_ = checks_loop(MockModel::frontier("m"), dir.path(), &[check]);
+        loop_.recovery.changed_files.insert(dir.path().join("x.rs"));
+        let (_tx, mut shutdown_rx) = mpsc::channel(1);
+        let feedback = loop_.check_stop_feedback(&mut shutdown_rx).await.unwrap();
+        assert!(feedback[0].contains("timed out"));
+
+        let check = test_check(sleep);
+        let mut loop_ = checks_loop(MockModel::frontier("m"), dir.path(), &[check]);
+        loop_.recovery.changed_files.insert(dir.path().join("x.rs"));
+        let (shutdown_tx, mut shutdown_rx) = mpsc::channel(1);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _ = shutdown_tx.send(()).await;
+        });
+        let started = Instant::now();
+        let result = loop_.check_stop_feedback(&mut shutdown_rx).await;
+        assert!(matches!(result, Err(ReactError::Interrupted)));
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 
     #[tokio::test]

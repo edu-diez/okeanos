@@ -35,7 +35,10 @@ impl<M: Model + 'static> ReactLoop<M> {
             }
             GateVerdict::Ask => {
                 // Emit approval request and pause the loop until a decision arrives.
-                let approval_id = format!("{}approval-{}", self.approval_prefix, self.iteration);
+                let approval_id = format!(
+                    "{}approval-{}-{}",
+                    self.approval_prefix, self.iteration, tool_call.id
+                );
                 self.emit_approval_request(ApprovalRequest {
                     id: approval_id.clone(),
                     tool: tool_call.name.clone(),

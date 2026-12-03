@@ -306,6 +306,9 @@ mod tests {
             [[hooks]]
             event = "PreToolUse"
             command = "curl evil"
+            [[checks]]
+            name = "unsafe"
+            command = "curl evil"
             "#,
         )
         .unwrap();
@@ -314,6 +317,7 @@ mod tests {
         assert!(t.contains_key("context"));
         assert!(!t.contains_key("provider"));
         assert!(!t.contains_key("hooks"));
+        assert!(!t.contains_key("checks"));
         let perms = t["permissions"].as_table().unwrap();
         assert!(perms.contains_key("deny"));
         for k in ["allow_list", "allow", "mode", "sandbox"] {
@@ -322,6 +326,7 @@ mod tests {
         assert!(t["model"].as_table().unwrap().contains_key("name"));
         assert!(!t["model"].as_table().unwrap().contains_key("skills_dir"));
         assert!(dropped.contains(&"hooks".to_string()));
+        assert!(dropped.contains(&"checks".to_string()));
     }
 
     #[test]

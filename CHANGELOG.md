@@ -4,6 +4,10 @@ All notable changes to okeanos are documented here. The format follows [Keep a C
 
 Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](docs/roadmap.md).
 
+## [0.41.0]
+### Added
+- M49: trusted-project `[[checks]]` commands run after a turn changes matching files and stops. Checks use the regular `run` permission, approval, sandbox, environment-scrubbing and interruptible process path; passing runs add nothing to context, while bounded failure tails make the model continue for up to three rounds. Rust, TypeScript and Python recipes are included as commented `okeanos init` examples; checks are off by default.
+
 ## [0.40.0]
 ### Added
 - M48: `read` accepts `outline: true` to list line-numbered declarations and Markdown headings before reading large files. Supports Rust, Python, JavaScript/TypeScript, Go, Java, Kotlin, C#, C/C++ and Markdown using pure-Rust, line-based extraction. The outline shares `read`'s secret-file protection, cache invalidation and output cap; unsupported, binary, invalid UTF-8 and oversized files return clear errors.

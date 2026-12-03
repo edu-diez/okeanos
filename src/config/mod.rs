@@ -272,6 +272,9 @@ pub struct Config {
     /// Post-edit verification command (user-trusted; ignored in untrusted project config).
     #[serde(default)]
     pub verify: Option<VerifySection>,
+    /// Trusted-project checks run when the agent stops after changing files.
+    #[serde(default)]
+    pub checks: Vec<CheckSection>,
     /// Per-model overrides keyed by model id or glob (user-level config only).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub models: std::collections::BTreeMap<String, ModelOverride>,
@@ -320,6 +323,7 @@ impl std::fmt::Debug for Config {
             .field("snapshots", &self.snapshots)
             .field("compaction", &self.compaction)
             .field("verify", &self.verify)
+            .field("checks", &self.checks)
             .field("models", &self.models)
             .field("mcp", &self.mcp)
             .field("rotation", &self.rotation)
@@ -480,6 +484,20 @@ pub struct VerifySection {
     pub max_rollbacks: Option<u32>,
     /// Alternative edits tried after a failed verification (1 = off, max 5).
     pub candidates: Option<u32>,
+}
+
+/// One optional stop-time check command.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct CheckSection {
+    /// Stable, human-readable name shown in failure feedback.
+    pub name: String,
+    /// Shell command; runs through the `run` tool's process boundary.
+    pub command: String,
+    /// Relative file globs that trigger this check; empty means any changed file.
+    #[serde(default)]
+    pub files: Vec<String>,
+    /// Timeout in seconds (default: 120; max: 3600).
+    pub timeout_secs: Option<u64>,
 }
 
 /// Per-model overrides (`[models."<id>"]`). Keys are an exact model id or a
@@ -1029,6 +1047,11 @@ impl Config {
                     message: format!("verify.candidates must be between 1 and 5, got {k}"),
                 });
             }
+        }
+
+        for (index, check) in self.checks.iter().enumerate() {
+            crate::harness::checks::validate(check, index)
+                .map_err(|message| ConfigError::Validation { message })?;
         }
 
         for (id, o) in &self.models {
