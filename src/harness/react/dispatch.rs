@@ -125,7 +125,28 @@ impl<M: Model + 'static> ReactLoop<M> {
 
         // Execute the tool, streaming its output as events; interruptible by shutdown signal.
         let (sink, mut output_rx) = crate::tool::tool_trait::ToolOutputSink::channel();
-        let exec = tool.execute_streaming(tool_call.args.clone(), sink);
+        let exec = if tool_call.name == crate::tool::builtin::web_fetch::WEB_FETCH_TOOL {
+            let redirect_policy = self.policy.clone();
+            let redirect_spec = spec.clone();
+            let redirect_authorizer: crate::tool::tool_trait::RedirectAuthorizer =
+                std::sync::Arc::new(move |url| {
+                    matches!(
+                        redirect_policy.check_call(
+                            crate::tool::builtin::web_fetch::WEB_FETCH_TOOL,
+                            &redirect_spec,
+                            &serde_json::json!({"url": url})
+                        ),
+                        PolicyDecision::Allow
+                    )
+                });
+            tool.execute_streaming_with_redirect_authorizer(
+                tool_call.args.clone(),
+                sink,
+                redirect_authorizer,
+            )
+        } else {
+            tool.execute_streaming(tool_call.args.clone(), sink)
+        };
         tokio::pin!(exec);
         let mut seq = 0u64;
         let mut exec_result = loop {

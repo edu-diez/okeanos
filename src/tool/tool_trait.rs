@@ -117,6 +117,9 @@ impl ToolExecutionResult {
 #[derive(Debug, Clone, Default)]
 pub struct ToolOutputSink(Option<tokio::sync::mpsc::UnboundedSender<String>>);
 
+/// Policy check for a URL reached through a redirect.
+pub type RedirectAuthorizer = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 impl ToolOutputSink {
     /// A sink that drops everything.
     pub fn discard() -> Self {
@@ -153,6 +156,19 @@ pub trait Tool: Send + Sync {
     /// Returns a [`ToolExecutionResult`] containing the output plus
     /// metadata (exit code, timeout, cancellation, truncation).
     async fn execute(&self, args: Value) -> Result<ToolExecutionResult, ToolError>;
+
+    /// Execute with a policy callback for tools that follow network redirects.
+    ///
+    /// The default ignores the callback and delegates to [`Tool::execute_streaming`].
+    async fn execute_streaming_with_redirect_authorizer(
+        &self,
+        args: Value,
+        output: ToolOutputSink,
+        authorizer: RedirectAuthorizer,
+    ) -> Result<ToolExecutionResult, ToolError> {
+        let _ = authorizer;
+        self.execute_streaming(args, output).await
+    }
 
     /// Execute the tool, sending incremental output to `output` while it runs.
     ///

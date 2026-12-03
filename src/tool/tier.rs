@@ -7,7 +7,7 @@ use crate::model::ModelTier;
 use crate::tool::ask::AskTool;
 use crate::tool::builtin::{
     DeleteTool, EditFormat, EditTool, GlobTool, GrepTool, JobKillTool, JobOutputTool, ReadTool,
-    RunTool, WriteTool,
+    RunTool, WebFetchTool, WriteTool,
 };
 use crate::tool::todo::{TodoList, TodoTool};
 use crate::tool::tool_trait::ToolRegistry;
@@ -41,6 +41,7 @@ pub fn builtin_registry(
         tools.register(DeleteTool::new());
         tools.register(JobOutputTool::new());
         tools.register(JobKillTool::new());
+        tools.register(WebFetchTool::new());
     }
     tools
 }
@@ -52,7 +53,15 @@ pub fn downgrade_registry(tools: &mut ToolRegistry, tier: ModelTier, edit_format
     if tier != ModelTier::Small {
         return;
     }
-    for name in ["todo", "ask", "write", "delete", "job_output", "job_kill"] {
+    for name in [
+        "todo",
+        "ask",
+        "write",
+        "delete",
+        "job_output",
+        "job_kill",
+        "web_fetch",
+    ] {
         tools.remove(name);
     }
     tools.register(EditTool::with_format(edit_format).simplified());
@@ -109,6 +118,7 @@ mod tests {
                 "ask",
                 "job_output",
                 "job_kill",
+                "web_fetch",
             ] {
                 assert!(n.iter().any(|x| x == t), "{tier:?} missing {t}");
             }

@@ -312,6 +312,7 @@ mod tests {
         assert!(!config.is_cacheable("delete"));
         assert!(!config.is_cacheable("run"));
         assert!(!config.is_cacheable("todo"));
+        assert!(!config.is_cacheable("web_fetch"));
 
         let config_disabled = CacheConfig {
             enabled: false,

@@ -4,6 +4,10 @@ All notable changes to okeanos are documented here. The format follows [Keep a C
 
 Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](docs/roadmap.md).
 
+## [0.42.0]
+### Added
+- M50: mid/frontier models can use the `web_fetch` Network tool to retrieve readable HTTP(S) pages. Redirects require policy permission for every destination; DNS results are pinned, private/special-use addresses are blocked unless explicitly allowed, and proxy environment settings are ignored. Responses have a 1 MiB cap and 20-second total timeout, HTML is converted to readable text, and fetched content is labelled untrusted. No cache or new TUI/RPC surface.
+
 ## [0.41.0]
 ### Added
 - M49: trusted-project `[[checks]]` commands run after a turn changes matching files and stops. Checks use the regular `run` permission, approval, sandbox, environment-scrubbing and interruptible process path; passing runs add nothing to context, while bounded failure tails make the model continue for up to three rounds. Rust, TypeScript and Python recipes are included as commented `okeanos init` examples; checks are off by default.

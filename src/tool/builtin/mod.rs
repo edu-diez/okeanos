@@ -16,6 +16,7 @@ pub mod remember;
 pub mod run;
 pub mod skill;
 pub mod tool_search;
+pub mod web_fetch;
 pub mod write;
 
 pub use delete::DeleteTool;
@@ -28,6 +29,7 @@ pub use remember::RememberTool;
 pub use run::RunTool;
 pub use skill::SkillTool;
 pub use tool_search::ToolSearchTool;
+pub use web_fetch::WebFetchTool;
 pub use write::WriteTool;
 
 /// Maximum output bytes per tool result before truncation.

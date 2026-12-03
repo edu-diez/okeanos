@@ -2,7 +2,7 @@
 
 Where okeanos is, how work is organized, and what is next. For the full release history see [CHANGELOG.md](../CHANGELOG.md); for requirements see [design/product-spec.md](design/product-spec.md).
 
-**Current version:** `0.41.0` (pre-1.0: any minor release may contain breaking changes).
+**Current version:** `0.42.0` (pre-1.0: any minor release may contain breaking changes).
 
 ## How we work
 
@@ -68,10 +68,11 @@ Where okeanos is, how work is organized, and what is next. For the full release 
 | 0.39.0 | M47 | Cache-aware cost estimates from catalog/TOML input and cache-read/write rates; cached input token totals in TUI and status events; cache-aware session caps and per-turn warnings |
 | 0.40.0 | M48 | `read` outlines declarations/headings with line numbers before file contents for common languages; cached, read-only and available to every tier |
 | 0.41.0 | M49 | Trusted-project stop-time checks, permission-gated through the normal `run` process path |
+| 0.42.0 | M50 | Policy-gated `web_fetch` for mid/frontier models, with checked redirects, DNS/address filtering, bounded readable responses and untrusted-content labeling |
 
 ## Next
 
-The conversation-pane milestones (M40, M41, M42, M43) have all shipped, and so have M44–M49. The pane now renders user and assistant messages, thinking, diffs, notices, questions, queued prompts, tool calls and results. The remaining planned work is M50 ("quality at low token cost"), below; other work starts from the ideas further down or from a fresh roadmap entry, following the usual rules: update `tui-design.md` (and `product-spec.md` with new `FR-*`, each mapped to a test) in the same change, keep headless/RPC event parity (tui-design §7), and finish with `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings` and `cargo test`. Visual changes need design review (AGENTS.md).
+The conversation-pane milestones (M40, M41, M42, M43) have all shipped, and so have M44–M50. The pane now renders user and assistant messages, thinking, diffs, notices, questions, queued prompts, tool calls and results. Other work starts from the ideas further down or from a fresh roadmap entry, following the usual rules: update `tui-design.md` (and `product-spec.md` with new `FR-*`, each mapped to a test) in the same change, keep headless/RPC event parity (tui-design §7), and finish with `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings` and `cargo test`. Visual changes need design review (AGENTS.md).
 
 ### Shipped: input while the agent works (M44 in 0.36.0, M45 in 0.37.0)
 
@@ -108,8 +109,8 @@ The tier budget test uses the default built-in registry (`StrReplace` edit for s
 | Tier | Prompt tokens (max 1,000) | Built-in schema tokens (ceiling) |
 |---|---:|---:|
 | Small | 233 | 809 |
-| Mid | 230 | 1,590 |
-| Frontier | 239 | 1,590 |
+| Mid | 230 | 1,692 |
+| Frontier | 239 | 1,692 |
 
 No single schema dominates enough to trim: the largest is `grep` at 221 estimated tokens on small and `ask` at 259 on mid/frontier. `/context` reports omitted instruction bytes per file; no separate `doctor` output was added.
 
@@ -128,18 +129,15 @@ Rules for M48–M50:
 
 #### Shipped: outline for large files (M48 in 0.40.0)
 
-`read` now accepts `outline: true` and returns line-numbered declarations for Rust, Python, JavaScript/TypeScript, Go, Java, Kotlin, C#, C/C++, or Markdown headings, without returning file bodies. The line-based extractor uses the existing pure-Rust `regex` dependency; no tree-sitter or new dependency is needed. The option remains part of `read` rather than a new tool: this keeps it available to the small tier and costs 24 estimated schema tokens, versus adding another tool schema. The M46 regression budgets are now 809 tokens (small) and 1,590 (mid/frontier); prompt budgets are unchanged. Output respects the file-size and byte caps, read's secret protection, TTL cache and write invalidation. Unsupported extensions, binary and invalid UTF-8 files produce clear errors. There is no new TUI or RPC/event surface.
+`read` now accepts `outline: true` and returns line-numbered declarations for Rust, Python, JavaScript/TypeScript, Go, Java, Kotlin, C#, C/C++, or Markdown headings, without returning file bodies. The line-based extractor uses the existing pure-Rust `regex` dependency; no tree-sitter or new dependency is needed. The option remains part of `read` rather than a new tool: this keeps it available to the small tier and costs 24 estimated schema tokens, versus adding another tool schema. The M46 regression budgets are now 809 tokens (small) and 1,692 (mid/frontier); prompt budgets are unchanged. Output respects the file-size and byte caps, read's secret protection, TTL cache and write invalidation. Unsupported extensions, binary and invalid UTF-8 files produce clear errors. There is no new TUI or RPC/event surface.
 
 #### Shipped: checks on stop (M49 in 0.41.0)
 
 Trusted-project `[[checks]]` commands run once at a stop after successful file changes, with optional `files` globs and a timeout. They use the normal `run` Process category, permission/approval gate, sandbox, environment scrubbing and interruptible process-tree execution. Only bounded failure tails with an exit status are added to the conversation; passing checks add no context. Stop hook and check feedback share the existing three-continuation cap. `okeanos init` documents optional Rust (`cargo check`), TypeScript (`tsc --noEmit`) and Python (`ruff check .`, `mypy .`) examples; checks are off by default and ignored from untrusted project config. The M46 prompt/schema budgets are unchanged.
 
-#### M50: web fetch (search as a follow-up)
-- A `web_fetch` tool (mid and frontier tiers) that takes a URL and returns readable text, using the existing `reqwest`/rustls client. Network category, so every call goes through `Policy::check`; `[permissions]` rules can allow domains (`web_fetch:docs.rs`). HTML is converted to plain text or Markdown in pure Rust (a new dependency means updating the rules in `architecture.md`).
-- Safety: http(s) only, a redirect limit that re-checks each hop against the policy, a response size and time cap, and blocking of loopback, private and link-local addresses (including cloud metadata endpoints) unless explicitly allowed. Fetched text is untrusted input and is returned wrapped and labelled as such, so it cannot widen permissions or be mistaken for instructions.
-- Output follows the usual byte cap with head/tail truncation; truncated output counts against the context cap. No TTL cache, since a network call is not a read-only tool in the sense of FR-35.
-- Follow-up, not in this milestone: `web_search` through a configured provider. It needs an API key through `{env:VAR}` or `{file:path}` (never committed) and fails closed when the key is missing, so it is a separate decision.
-- Tests (mock HTTP server, no real network): policy deny and ask, redirect to a blocked address, oversize body, non-text content type, timeout and cancellation, and prompt-injection text staying inside the labelled wrapper.
+#### Shipped: web fetch (M50 in 0.42.0)
+
+`web_fetch` is a Network-category built-in for mid/frontier models. It fetches HTTP(S) pages with the existing `reqwest`/rustls client, returns readable HTML/plain text/JSON/XML under a 1 MiB body cap and 20-second total timeout, and applies ordinary tool-output truncation. It manually follows up to five redirects only when the destination passes the configured policy; DNS answers are pinned per request, proxies are disabled, and private, loopback, link-local, special-use and known metadata addresses fail closed unless explicitly allowed by policy. Returned page content is labelled untrusted. No cache or UI/RPC/event surface was added; the M46 prompt budget is unchanged and the mid/frontier schema ceiling is 1,692 tokens. Tests use a loopback mock HTTP server and no external network. A future `web_search` provider integration remains a separate decision because it requires a user-configured API key.
 
 Decisions taken in M42: no multi-select (a question has one answer; the model can ask again), the composer is not usable while a question is open (the card takes every key, which stays true after M44 and M45), and `Esc`/`Ctrl+C` dismiss the question rather than the turn (a second `Esc` after the card closes cancels the turn).
 

@@ -583,6 +583,24 @@ impl Subjects {
 
     /// Build the subjects of a call.
     pub fn of(tool: &str, args: &Value) -> Self {
+        if tool == "web_fetch" {
+            let Some(url) = args
+                .get("url")
+                .and_then(|v| v.as_str())
+                .and_then(|value| reqwest::Url::parse(value).ok())
+            else {
+                return Self::default();
+            };
+            let Some(host) = url.host_str() else {
+                return Self::default();
+            };
+            let host = host.to_ascii_lowercase();
+            return Self {
+                all: vec![host.clone()],
+                strict: vec![host],
+                is_path: false,
+            };
+        }
         if tool == RUN_TOOL {
             return RunCall::parse(args).map_or_else(Self::default, |c| Self::from_run_call(&c));
         }
@@ -796,6 +814,32 @@ mod tests {
         let s = Subjects::of("run", &run("git", &["--mystery", "push"]));
         assert!(deny.matches("run", &s, false));
         assert!(!allow.matches("run", &s, true));
+    }
+
+    #[test]
+    fn web_fetch_rules_match_the_url_hostname() {
+        let args = json!({"url": "https://docs.rs/reqwest/latest"});
+        let exact = Subjects::of("web_fetch", &args);
+        assert!(
+            Rule::parse("web_fetch:docs.rs")
+                .unwrap()
+                .matches("web_fetch", &exact, true)
+        );
+
+        let subdomain = Subjects::of(
+            "web_fetch",
+            &json!({"url": "https://api.docs.rs/reference"}),
+        );
+        assert!(
+            Rule::parse("web_fetch:*.docs.rs")
+                .unwrap()
+                .matches("web_fetch", &subdomain, true)
+        );
+        assert!(
+            !Rule::parse("web_fetch:docs.rs")
+                .unwrap()
+                .matches("web_fetch", &subdomain, true)
+        );
     }
 
     #[test]

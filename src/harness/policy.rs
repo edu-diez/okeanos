@@ -440,6 +440,40 @@ mod tests {
     }
 
     #[test]
+    fn web_fetch_domain_rules_support_deny_ask_and_allow() {
+        let spec =
+            ToolSpec::new("web_fetch", "fetch", json!({})).with_category(ToolCategory::Network);
+        let call = json!({"url": "https://docs.rs/reqwest/latest"});
+        let rules = |deny: &[&str], ask: &[&str], allow: &[&str]| {
+            let strings = |values: &[&str]| {
+                values
+                    .iter()
+                    .map(|value| value.to_string())
+                    .collect::<Vec<_>>()
+            };
+            Rules::parse(&strings(deny), &strings(ask), &strings(allow)).unwrap()
+        };
+
+        let denied = Policy::new(vec![]).with_rules(rules(&["web_fetch:docs.rs"], &[], &[]));
+        assert!(matches!(
+            denied.check_call("web_fetch", &spec, &call),
+            PolicyDecision::Deny(_)
+        ));
+
+        let asked = Policy::new(vec![]).with_rules(rules(&[], &["web_fetch:docs.rs"], &[]));
+        assert_eq!(
+            asked.check_call("web_fetch", &spec, &call),
+            PolicyDecision::AlwaysAsk
+        );
+
+        let allowed = Policy::new(vec![]).with_rules(rules(&[], &[], &["web_fetch:docs.rs"]));
+        assert_eq!(
+            allowed.check_call("web_fetch", &spec, &call),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
     fn process_category_is_gated_like_network() {
         let spec = ToolSpec::new("run", "d", json!({})).with_category(ToolCategory::Process);
         let call = json!({"command": "ls"});
