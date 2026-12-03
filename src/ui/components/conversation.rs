@@ -252,6 +252,9 @@ pub struct ConversationPane {
     /// Prompts waiting for the running turn to end (M44), oldest first. Drawn after every
     /// message, so output that arrives meanwhile stays above them.
     queued: Vec<String>,
+    /// Steering messages the running turn has not picked up yet (M45), oldest first. Drawn
+    /// after every message and before the queued prompts.
+    steering: Vec<String>,
     auto_scroll: bool,
     typing_indicator: bool,
     typing_frame: usize,
@@ -285,6 +288,7 @@ impl ConversationPane {
             live_output: std::collections::HashMap::new(),
             open_questions: std::collections::HashMap::new(),
             queued: Vec::new(),
+            steering: Vec::new(),
             auto_scroll: true,
             typing_indicator: false,
             typing_frame: 0,
@@ -307,8 +311,21 @@ impl ConversationPane {
         }
     }
 
-    /// The row of a queued prompt: a muted `user` chip, `queued ·` and the text.
-    fn queued_rows(&self, text: &str, width: usize) -> Vec<Line<'static>> {
+    /// Show the steering messages the running turn has not picked up yet as muted
+    /// `steering` rows after the output (and before the queued prompts).
+    pub fn set_steering(&mut self, messages: Vec<String>) {
+        if self.steering == messages {
+            return;
+        }
+        self.steering = messages;
+        if self.auto_scroll {
+            self.scroll_to_bottom();
+        }
+    }
+
+    /// The row of a prompt that has not been sent yet: a muted `user` chip, the `label`
+    /// (`queued`, `steering`) and the text.
+    fn waiting_rows(&self, label: &str, text: &str, width: usize) -> Vec<Line<'static>> {
         let muted = self.theme.style(SemanticRole::CanvasMuted);
         let chip = Style::default()
             .fg(self.theme.color(SemanticRole::CanvasBg))
@@ -317,7 +334,7 @@ impl ConversationPane {
         let line = Line::from(vec![
             Span::styled(" user ", chip),
             Span::raw(" "),
-            Span::styled(format!("queued · {}", diff_view::clean(text)), muted),
+            Span::styled(format!("{label} · {}", diff_view::clean(text)), muted),
         ]);
         wrap_block(vec![line], width, true)
     }
@@ -967,9 +984,11 @@ impl ConversationPane {
             .enumerate()
             .map(|(idx, msg)| self.render_message(idx, msg, wrap_width))
             .unzip();
-        for text in &self.queued {
-            items.push(self.queued_rows(text, wrap_width));
-            headers.push(Vec::new());
+        for (label, texts) in [("steering", &self.steering), ("queued", &self.queued)] {
+            for text in texts {
+                items.push(self.waiting_rows(label, text, wrap_width));
+                headers.push(Vec::new());
+            }
         }
         let heights: Vec<usize> = items.iter().map(|lines| lines.len().max(1)).collect();
         let starts: Vec<usize> = heights
@@ -1126,14 +1145,21 @@ impl ConversationPane {
         // Role chip + content
         match msg.message.role {
             MessageRole::User => {
-                lines.push(Line::from(vec![
+                let mut spans = vec![
                     Span::styled(" user ", self.chip_style(SemanticRole::User)),
                     Span::raw(" "),
-                    Span::styled(
-                        msg.message.content.clone(),
-                        self.theme.style(SemanticRole::User),
-                    ),
-                ]));
+                ];
+                if msg.message.extras.steered {
+                    spans.push(Span::styled(
+                        "steered · ",
+                        self.theme.style(SemanticRole::CanvasMuted),
+                    ));
+                }
+                spans.push(Span::styled(
+                    msg.message.content.clone(),
+                    self.theme.style(SemanticRole::User),
+                ));
+                lines.push(Line::from(spans));
             }
             MessageRole::Assistant => {
                 let chip_spans = vec![
@@ -3234,6 +3260,39 @@ mod tests {
 
             pane.set_queued(Vec::new());
             assert!(!screen(&mut pane, 40, 12).contains("queued"));
+        }
+
+        #[test]
+        fn steering_rows_come_before_queued_rows_and_delivered_ones_are_marked() {
+            for (w, h) in [(80, 24), (120, 40)] {
+                let mut pane = ConversationPane::new(Theme::default_dark());
+                pane.handle_event(&user("build the api"));
+                pane.set_queued(vec!["then docs".into()]);
+                pane.set_steering(vec!["use sqlite".into()]);
+                let shown = screen(&mut pane, w, h);
+                let at = |needle: &str| shown.find(needle).unwrap_or_else(|| panic!("{needle}"));
+                assert!(at("steering · use sqlite") > at("build the api"), "{shown}");
+                assert!(at("queued · then docs") > at("steering · use sqlite"));
+                assert_eq!(pane.len(), 1, "pending rows are not messages");
+
+                // The loop took it: the pending row goes and the message shows as steered.
+                pane.set_steering(Vec::new());
+                pane.handle_event(&Event::Message(Message {
+                    role: MessageRole::User,
+                    content: "use sqlite".to_string(),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    ts: 2,
+                    thinking: None,
+                    extras: crate::model::MessageExtras {
+                        steered: true,
+                        ..Default::default()
+                    },
+                }));
+                let shown = screen(&mut pane, w, h);
+                assert!(!shown.contains("steering ·"), "{shown}");
+                assert!(shown.contains("steered · use sqlite"), "{shown}");
+            }
         }
     }
 }

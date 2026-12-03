@@ -37,6 +37,7 @@ mod dispatch;
 mod parallel;
 mod recovery;
 mod stall;
+mod steer;
 mod verify;
 use stall::{StallDetector, Verdict};
 
@@ -184,6 +185,8 @@ pub struct ReactLoop<M: Model> {
     approval_rx: Option<mpsc::Receiver<Approval>>,
     /// Answers to `ask` questions; without it a question resolves as `unavailable`.
     answer_rx: Option<mpsc::Receiver<Answer>>,
+    /// Messages the user sends to the running turn; without it the turn cannot be steered.
+    steer: Option<crate::harness::steering::SteerInbox>,
     /// Optional session manager for logging events to session log.
     session: Option<Arc<Mutex<SessionManager>>>,
     /// Optional cost tracker for budget enforcement.
@@ -265,7 +268,20 @@ fn goal_reminder(messages: &[ModelMessage]) -> Option<String> {
     if messages.last()?.role != ModelRole::Tool || messages.len() - last_user <= GOAL_REMINDER_GAP {
         return None;
     }
-    let task: String = messages[last_user].content.chars().take(600).collect();
+    // Steering messages refine the request they follow, so the reminder carries both.
+    let request = messages[..=last_user]
+        .iter()
+        .rposition(|m| m.role == ModelRole::User && !m.extras.steered)
+        .unwrap_or(last_user);
+    let task: String = messages[request..=last_user]
+        .iter()
+        .filter(|m| m.role == ModelRole::User)
+        .map(|m| m.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+        .chars()
+        .take(600)
+        .collect();
     Some(format!(
         "[Reminder] The task you are working on: {task}\n\
          Keep going until it is done, then reply with a short summary. Do not repeat steps you already finished."
@@ -348,6 +364,7 @@ impl<M: Model + 'static> ReactLoop<M> {
             session_started: false,
             approval_rx: None,
             answer_rx: None,
+            steer: None,
             session: None,
             cost_tracker: None,
             snapshot_store: None,
@@ -543,6 +560,17 @@ impl<M: Model + 'static> ReactLoop<M> {
     /// question resolves as `unavailable` and the model proceeds on its best assumption.
     pub fn with_answer_receiver(mut self, rx: mpsc::Receiver<Answer>) -> Self {
         self.answer_rx = Some(rx);
+        self
+    }
+
+    /// Let the user steer a running turn (M45).
+    ///
+    /// Messages sent through the inbox while a turn runs are appended to the conversation
+    /// as user messages at the next iteration boundary (never between a tool call and its
+    /// result) and announced as `message` events with `extras.steered`. Only the top-level
+    /// loop is steerable; sub-agents never get an inbox.
+    pub fn with_steering(mut self, inbox: crate::harness::steering::SteerInbox) -> Self {
+        self.steer = Some(inbox);
         self
     }
 
@@ -869,7 +897,10 @@ impl<M: Model + 'static> ReactLoop<M> {
     /// Run the ReAct loop until completion or termination.
     pub async fn run(&mut self, initial_prompt: String) -> Result<String, ReactError> {
         let span = tracing::info_span!("run", model = %self.model.model_id());
+        self.open_steering();
         let result = self.run_inner(initial_prompt).instrument(span).await;
+        self.close_steering();
+        self.drop_unsent_steering().await;
         if let Err(e) = &result {
             self.report_failure(e);
             // Dropping the handles aborts any sub-agent still running.
@@ -972,6 +1003,10 @@ impl<M: Model + 'static> ReactLoop<M> {
                         self.iteration += 1;
                         continue;
                     }
+                    if self.steering_pending() {
+                        self.iteration += 1;
+                        continue;
+                    }
                     if let Some(reason) = self.stop_hook_feedback(&result, &mut stop_rounds).await {
                         self.conversation
                             .add_user_message(reason)
@@ -1017,10 +1052,14 @@ impl<M: Model + 'static> ReactLoop<M> {
         shutdown_rx: mpsc::Receiver<()>,
     ) -> Result<LoopDecision, ReactError> {
         let span = tracing::info_span!("turn", model = %self.model.model_id());
+        // Open before anything awaits, so a message sent right after the turn starts is kept.
+        self.open_steering();
         let result = self
             .run_turn_inner(prompt, images, shutdown_rx)
             .instrument(span)
             .await;
+        // Messages still in the inbox stay there for the caller (`SteerInbox::take_unsent`).
+        self.close_steering();
         if let Err(e) = &result {
             self.report_failure(e);
         }
@@ -1079,6 +1118,10 @@ impl<M: Model + 'static> ReactLoop<M> {
                         self.iteration += 1;
                         continue;
                     }
+                    if self.steering_pending() {
+                        self.iteration += 1;
+                        continue;
+                    }
                     if let LoopDecision::Complete(text) = &decision
                         && let Some(reason) = self.stop_hook_feedback(text, &mut stop_rounds).await
                     {
@@ -1110,6 +1153,10 @@ impl<M: Model + 'static> ReactLoop<M> {
         {
             return Err(ReactError::MaxElapsed { max_elapsed_sec });
         }
+
+        // Steering lands here, between iterations: never inside a tool call/result pair,
+        // and before the context is measured, so the warning and compaction count it.
+        self.inject_steering().await?;
 
         self.announce_context_level();
         if self.conversation.warning_level() != crate::context::WarningLevel::Ok {
@@ -3065,5 +3112,342 @@ mod tests {
 
         run_one(&mut loop_, "go").await.unwrap();
         assert_eq!(max_active.load(Ordering::SeqCst), 1);
+    }
+
+    /// Sends a steering message while it runs, like a user typing during a tool call.
+    struct SteeringTool {
+        inbox: crate::harness::steering::SteerInbox,
+        message: &'static str,
+        sent: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl Tool for SteeringTool {
+        fn spec(&self) -> ToolSpec {
+            ToolSpec::new("work", "does work", json!({"type": "object"}))
+        }
+
+        async fn execute(&self, _args: Value) -> Result<ToolExecutionResult, ToolError> {
+            if !self.sent.swap(true, Ordering::SeqCst) {
+                self.inbox.send(self.message).unwrap();
+            }
+            tokio::task::yield_now().await;
+            Ok(ToolExecutionResult::output("work done"))
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    fn steerable_loop(
+        model: MockModel,
+        tools: ToolRegistry,
+    ) -> (ReactLoop<MockModel>, crate::harness::steering::SteerInbox) {
+        let inbox = crate::harness::steering::SteerInbox::default();
+        (make_loop(model, tools).with_steering(inbox.clone()), inbox)
+    }
+
+    fn roles(loop_: &ReactLoop<MockModel>) -> Vec<(MessageRole, String)> {
+        loop_
+            .conversation()
+            .messages()
+            .iter()
+            .map(|m| (m.role.clone(), m.content.clone()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_steering_message_lands_after_the_tool_result_never_inside_the_pair() {
+        let inbox = crate::harness::steering::SteerInbox::default();
+        let model = MockModel::frontier("m");
+        model.push_responses(vec![
+            MockModel::tool_call_response("", vec![call("1", "work"), call("2", "work")]),
+            MockModel::text_response("switching to sqlite"),
+        ]);
+        let mut tools = ToolRegistry::new();
+        tools.register(SteeringTool {
+            inbox: inbox.clone(),
+            message: "use sqlite instead",
+            sent: Default::default(),
+        });
+        let mut loop_ = make_loop(model, tools).with_steering(inbox);
+        let mut events = loop_.event_tx().subscribe();
+
+        let decision = run_one(&mut loop_, "set up storage").await.unwrap();
+        assert_eq!(
+            decision,
+            LoopDecision::Complete("switching to sqlite".into())
+        );
+
+        let history = roles(&loop_);
+        let kinds: Vec<MessageRole> = history.iter().map(|(r, _)| r.clone()).collect();
+        assert_eq!(
+            kinds,
+            [
+                MessageRole::User,
+                MessageRole::Assistant,
+                MessageRole::Tool,
+                MessageRole::Tool,
+                MessageRole::User,
+                MessageRole::Assistant,
+            ],
+            "both results come before the steering message"
+        );
+        assert_eq!(history[4].1, "use sqlite instead");
+        assert!(loop_.conversation().messages()[4].extras.steered);
+        assert!(!loop_.conversation().messages()[0].extras.steered);
+
+        let steered: Vec<Message> = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|e| match e {
+                Event::Message(m) if m.extras.steered => Some(m),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(steered.len(), 1);
+        assert_eq!(steered[0].role, MessageRole::User);
+        assert_eq!(steered[0].content, "use sqlite instead");
+        assert!(!loop_.steer.as_ref().unwrap().has_pending());
+    }
+
+    #[tokio::test]
+    async fn a_reply_does_not_end_the_turn_while_a_steering_message_waits() {
+        let mut model = MockModel::frontier("m");
+        model.set_streaming(true);
+        model.push_responses(vec![
+            MockModel::text_response("all done, nothing else to do here"),
+            MockModel::text_response("ok, doing the other thing"),
+        ]);
+        let (mut loop_, inbox) = steerable_loop(model, ToolRegistry::new());
+        // Sent while the first reply streams: the turn is open from the start.
+        let sender = inbox.clone();
+        let mut events = loop_.event_tx().subscribe();
+        let watcher = tokio::spawn(async move {
+            while let Ok(event) = events.recv().await {
+                if matches!(event, Event::Token(_)) {
+                    sender.send("actually, do the other thing").unwrap();
+                    return;
+                }
+            }
+        });
+
+        let decision = run_one(&mut loop_, "go").await.unwrap();
+        watcher.await.unwrap();
+        assert_eq!(
+            decision,
+            LoopDecision::Complete("ok, doing the other thing".into())
+        );
+        let history = roles(&loop_);
+        assert_eq!(history[0].1, "go");
+        assert_eq!(history[1].1, "all done, nothing else to do here");
+        assert_eq!(history[2].1, "actually, do the other thing");
+        assert_eq!(history[3].1, "ok, doing the other thing");
+    }
+
+    #[tokio::test]
+    async fn steering_is_refused_outside_a_turn() {
+        let (mut loop_, inbox) = steerable_loop(MockModel::frontier("m"), ToolRegistry::new());
+        loop_.model.push_response(MockModel::text_response("hi"));
+        let not_running = Err(crate::harness::steering::SteerError::NotRunning);
+        assert_eq!(inbox.send("too early"), not_running);
+
+        run_one(&mut loop_, "go").await.unwrap();
+        assert!(!inbox.is_open(), "closed once the turn ended");
+        assert_eq!(inbox.send("late"), not_running);
+    }
+
+    #[tokio::test]
+    async fn undelivered_steering_stays_in_the_inbox_when_the_turn_fails() {
+        let inbox = crate::harness::steering::SteerInbox::default();
+        let model = MockModel::frontier("m");
+        model.push_responses(vec![
+            MockModel::tool_call_response("", vec![call("1", "work")]),
+            MockModel::text_response("never reached"),
+        ]);
+        let mut tools = ToolRegistry::new();
+        tools.register(SteeringTool {
+            inbox: inbox.clone(),
+            message: "too late to matter",
+            sent: Default::default(),
+        });
+        let mut loop_ = make_loop(model, tools).with_steering(inbox.clone());
+        // The turn hits its iteration limit right after the tool call, before the boundary
+        // where steering is delivered.
+        loop_.config.max_iterations = 1;
+
+        let err = run_one(&mut loop_, "go").await.unwrap_err();
+
+        assert!(matches!(err, ReactError::MaxIterations { .. }), "{err:?}");
+        assert!(!inbox.is_open());
+        assert_eq!(inbox.take_unsent(), vec!["too late to matter".to_string()]);
+        assert_eq!(
+            loop_
+                .conversation()
+                .messages()
+                .iter()
+                .filter(|m| m.extras.steered)
+                .count(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn steering_survives_a_provider_retry() {
+        let mut model = MockModel::frontier("m");
+        model.set_streaming(true);
+        model.push_responses(vec![
+            MockModel::rate_limit_error(0),
+            MockModel::text_response("first answer, long enough to stream"),
+            MockModel::text_response("steered answer"),
+        ]);
+        let (mut loop_, inbox) = steerable_loop(model, ToolRegistry::new());
+        let sender = inbox.clone();
+        let mut events = loop_.event_tx().subscribe();
+        let watcher = tokio::spawn(async move {
+            while let Ok(event) = events.recv().await {
+                if let Event::ModelCall(call) = &event
+                    && call.retried
+                {
+                    sender.send("keep it short").unwrap();
+                    return;
+                }
+            }
+        });
+
+        let decision = run_one(&mut loop_, "go").await.unwrap();
+        watcher.await.unwrap();
+        assert_eq!(decision, LoopDecision::Complete("steered answer".into()));
+        let history = roles(&loop_);
+        assert_eq!(
+            history.iter().map(|(_, c)| c.as_str()).collect::<Vec<_>>(),
+            [
+                "go",
+                "first answer, long enough to stream",
+                "keep it short",
+                "steered answer"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_oversized_steering_message_compacts_once_instead_of_failing() {
+        let model = MockModel::frontier("m");
+        let capabilities = model.capabilities().clone();
+        model.push_response(MockModel::text_response("## Goal\nbig task"));
+        let (mut loop_, inbox) = steerable_loop(model, ToolRegistry::new());
+        loop_.conversation = Conversation::new("s".into(), ContextCap::new(2000), capabilities);
+        loop_ = loop_.with_compaction(crate::context::compaction::CompactionConfig {
+            preserve_recent_tokens: 100,
+            ..Default::default()
+        });
+        for i in 0..6 {
+            let text = format!("older request {i} {}", "x".repeat(400));
+            loop_.conversation.add_user_message(text).unwrap();
+            loop_
+                .conversation
+                .add_assistant_message("ok".into(), None, None)
+                .unwrap();
+        }
+        let mut events = loop_.event_tx().subscribe();
+        inbox.open();
+        // Fits once the history is summarized, not before.
+        inbox.send(&"z".repeat(6000)).unwrap();
+
+        loop_.inject_steering().await.unwrap();
+
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok())
+                .any(|e| matches!(e, Event::Compaction(_))),
+            "the cap forced a compaction"
+        );
+        let last = loop_.conversation.messages().last().unwrap();
+        assert!(last.extras.steered && last.content.starts_with("zzz"));
+        assert!(!inbox.has_pending());
+    }
+
+    #[tokio::test]
+    async fn a_steering_message_that_cannot_fit_ends_the_turn_with_the_cap_error() {
+        let model = MockModel::frontier("m");
+        let capabilities = model.capabilities().clone();
+        let (mut loop_, inbox) = steerable_loop(model, ToolRegistry::new());
+        loop_.conversation = Conversation::new("s".into(), ContextCap::new(300), capabilities);
+        inbox.open();
+        inbox.send(&"w".repeat(4000)).unwrap();
+        let err = loop_.inject_steering().await.unwrap_err();
+        assert_eq!(err.code(), "context_cap_exceeded");
+        assert!(inbox.has_pending(), "kept for the caller, not lost");
+        assert_eq!(loop_.conversation.message_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn steering_restarts_stall_detection() {
+        let (mut loop_, inbox) = steerable_loop(MockModel::frontier("m"), ToolRegistry::new());
+        for _ in 0..4 {
+            loop_.stall.observe_call("a", &json!({}));
+        }
+        assert!(matches!(
+            loop_.stall.observe_call("a", &json!({})),
+            stall::Verdict::Stop(_)
+        ));
+        inbox.open();
+        inbox.send("try something else").unwrap();
+        loop_.inject_steering().await.unwrap();
+        assert_eq!(
+            loop_.stall.observe_call("a", &json!({})),
+            stall::Verdict::Continue
+        );
+    }
+
+    #[tokio::test]
+    async fn a_steering_message_a_prompt_hook_blocks_is_dropped_with_a_warning() {
+        let (mut loop_, inbox) = steerable_loop(MockModel::frontier("m"), ToolRegistry::new());
+        let hook = crate::harness::hooks::HookConfig {
+            event: crate::harness::hooks::HookEvent::UserPromptSubmit,
+            matcher: None,
+            command: "echo no 1>&2 && exit 2".into(),
+            timeout_secs: None,
+            fail_closed: false,
+        };
+        loop_ = loop_.with_hooks(Arc::new(
+            crate::harness::hooks::Hooks::new(&[hook], None).unwrap(),
+        ));
+        let mut events = loop_.event_tx().subscribe();
+        inbox.open();
+        inbox.send("blocked please").unwrap();
+
+        loop_.inject_steering().await.unwrap();
+
+        assert_eq!(loop_.conversation.message_count(), 0);
+        assert!(!inbox.has_pending());
+        assert!(
+            std::iter::from_fn(|| events.try_recv().ok())
+                .any(|e| matches!(e, Event::Log(l) if l.message.contains("blocked by hook")))
+        );
+    }
+
+    #[test]
+    fn the_goal_reminder_carries_the_original_request_and_the_steering() {
+        let msg = |role, content: &str, steered| ModelMessage {
+            role,
+            content: content.to_string(),
+            extras: crate::model::MessageExtras {
+                steered,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut msgs = vec![
+            msg(ModelRole::System, "sys", false),
+            msg(ModelRole::User, "build the api", false),
+            msg(ModelRole::Assistant, "a", false),
+            msg(ModelRole::Tool, "t", false),
+            msg(ModelRole::User, "use sqlite", true),
+        ];
+        for _ in 0..5 {
+            msgs.push(msg(ModelRole::Assistant, "a", false));
+            msgs.push(msg(ModelRole::Tool, "t", false));
+        }
+        let reminder = goal_reminder(&msgs).expect("reminder");
+        assert!(reminder.contains("build the api") && reminder.contains("use sqlite"));
     }
 }

@@ -52,6 +52,9 @@ const MAX_ROWS: usize = 10;
 /// Most prompts that can wait for the running turn to end.
 pub const MAX_QUEUED: usize = 5;
 
+/// Most steering messages that can wait for the running turn to pick them up.
+pub const MAX_STEERING: usize = crate::harness::steering::MAX_PENDING;
+
 /// Split `line` into visual rows of at most `width` cells, as contiguous char ranges
 /// `(start, end)`. Rows break after a space where possible, else inside a long word.
 /// An empty line is one empty row.
@@ -133,6 +136,8 @@ pub struct InputComposer {
     /// Prompts waiting for the turn to end, as last reported by the app (plus the ones
     /// queued since, so the cap holds within a frame).
     queued: usize,
+    /// Steering messages sent to the running turn that it has not picked up yet.
+    steering: usize,
     /// Cells per row that text wraps at (the text width minus one for the cursor).
     wrap_width: usize,
     /// First visual row shown, so the cursor stays visible past [`MAX_ROWS`].
@@ -141,6 +146,9 @@ pub struct InputComposer {
     on_submit: Option<mpsc::Sender<String>>,
     /// Receives prompts submitted while a turn runs (falls back to `on_submit` when unset).
     on_queue: Option<mpsc::Sender<String>>,
+    /// Receives messages for the running turn (`Enter` while busy, M45). Without it `Enter`
+    /// queues, as before.
+    on_steer: Option<mpsc::Sender<String>>,
     on_command: Option<mpsc::Sender<CommandAction>>,
     /// Submitted prompts and commands, oldest first (this session).
     history: Vec<String>,
@@ -178,11 +186,13 @@ impl InputComposer {
             busy: false,
             busy_since: None,
             queued: 0,
+            steering: 0,
             wrap_width: 77,
             scroll: 0,
             status: ComposerStatus::Ready,
             on_submit: None,
             on_queue: None,
+            on_steer: None,
             on_command: None,
             history: Vec::new(),
             history_pos: None,
@@ -213,9 +223,21 @@ impl InputComposer {
         self.on_queue = Some(tx);
     }
 
+    /// Set the channel that receives messages for the running turn (steering). With it,
+    /// `Enter` during a turn steers and `Alt+Enter` queues; without it `Enter` queues.
+    pub fn on_steer(&mut self, tx: mpsc::Sender<String>) {
+        self.on_steer = Some(tx);
+    }
+
     /// Set how many prompts are queued, for the hint row and the queue cap.
     pub fn set_queued(&mut self, queued: usize) {
         self.queued = queued;
+    }
+
+    /// Set how many steering messages the turn has not picked up yet, for the hint row and
+    /// the cap.
+    pub fn set_steering(&mut self, steering: usize) {
+        self.steering = steering;
     }
 
     /// Replace the input with `text` (the user takes a queued prompt back to edit it).
@@ -393,12 +415,14 @@ impl InputComposer {
                 if key.modifiers.contains(KeyModifiers::SHIFT) || in_paste_burst {
                     // Shift+Enter (or a pasted line break): newline
                     self.insert_newline();
-                    true
+                } else if key.modifiers.contains(KeyModifiers::ALT) {
+                    // Alt+Enter: during a turn, queue for after it instead of steering
+                    self.submit_as(false);
                 } else {
-                    // Enter: submit
+                    // Enter: submit (during a turn: steer it)
                     self.submit();
-                    true
                 }
+                true
             }
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 // Ctrl+C: cancel in-flight turn or clear input
@@ -780,6 +804,12 @@ impl InputComposer {
     }
 
     fn submit(&mut self) {
+        self.submit_as(true);
+    }
+
+    /// Send the input. During a turn, `steer` sends it to the running turn (when a steering
+    /// channel is set); otherwise it waits in the queue for the turn to end.
+    fn submit_as(&mut self, steer: bool) {
         let input = self.get_input().trim().to_string();
         if !input.is_empty() {
             self.remember(&input);
@@ -805,7 +835,20 @@ impl InputComposer {
         if input.is_empty() {
             return;
         }
-        if self.busy {
+        if self.busy
+            && steer
+            && let Some(tx) = &self.on_steer
+        {
+            // Full: keep the text here instead of dropping it.
+            if self.steering >= MAX_STEERING {
+                self.set_error(format!(
+                    "{MAX_STEERING} steering messages are waiting: let the agent pick them up first"
+                ));
+                return;
+            }
+            let _ = tx.try_send(input);
+            self.steering += 1;
+        } else if self.busy {
             // The turn runs on: keep the prompt for when it ends. A full queue keeps the
             // text here instead of dropping it.
             if self.queued >= MAX_QUEUED {
@@ -892,14 +935,26 @@ impl InputComposer {
                 .map_or(0, |t| t.elapsed().as_millis() / SPINNER_MS);
             SPINNER[frame as usize % SPINNER.len()]
         };
+        let steering = match self.steering {
+            0 => String::new(),
+            n => format!(" · {n} steering"),
+        };
         let queued = match self.queued {
             0 => String::new(),
             n => format!(" · {n} queued"),
         };
-        format!(
-            " {spinner} Working… {}{queued} · Esc to cancel ",
+        let status = format!(
+            " {spinner} Working… {}{steering}{queued}",
             format_elapsed(secs)
-        )
+        );
+        // With a draft in the box, name the keys when the row is wide enough for them.
+        if self.on_steer.is_some() && !self.get_input().trim().is_empty() {
+            let keys = format!("{status} · Enter steers · Alt+Enter queues · Esc to cancel ");
+            if keys.chars().count() <= self.wrap_width + 1 {
+                return keys;
+            }
+        }
+        format!("{status} · Esc to cancel ")
     }
 
     /// The hint row: a message to the user, the working indicator while a turn runs, or
@@ -1134,6 +1189,97 @@ mod tests {
         composer.insert_text("now");
         composer.submit();
         assert_eq!(rx.try_recv().unwrap(), "now");
+    }
+
+    #[test]
+    fn enter_steers_the_running_turn_and_alt_enter_queues_for_after_it() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut composer = InputComposer::new(test_theme());
+        let (tx, mut rx) = mpsc::channel(8);
+        let (queue_tx, mut queue_rx) = mpsc::channel(8);
+        let (steer_tx, mut steer_rx) = mpsc::channel(8);
+        composer.on_submit(tx);
+        composer.on_queue(queue_tx);
+        composer.on_steer(steer_tx);
+        composer.set_busy(true);
+
+        composer.insert_text("use sqlite instead");
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        composer.handle_key_at(
+            enter,
+            std::time::Instant::now() + std::time::Duration::from_secs(1),
+        );
+        assert_eq!(steer_rx.try_recv().unwrap(), "use sqlite instead");
+        assert!(queue_rx.try_recv().is_err() && rx.try_recv().is_err());
+        assert_eq!((composer.steering, composer.queued), (1, 0));
+        assert_eq!(composer.get_input(), "");
+
+        composer.insert_text("then add a test");
+        let alt_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT);
+        composer.handle_key_at(
+            alt_enter,
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+        );
+        assert_eq!(queue_rx.try_recv().unwrap(), "then add a test");
+        assert!(steer_rx.try_recv().is_err());
+        assert_eq!((composer.steering, composer.queued), (1, 1));
+
+        // Idle: Enter sends as before, steering is not involved.
+        composer.set_busy(false);
+        composer.insert_text("next");
+        composer.submit();
+        assert_eq!(rx.try_recv().unwrap(), "next");
+        assert!(steer_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_full_steering_inbox_keeps_the_text_in_the_composer() {
+        let mut composer = InputComposer::new(test_theme());
+        let (steer_tx, mut steer_rx) = mpsc::channel(16);
+        composer.on_steer(steer_tx);
+        composer.set_busy(true);
+        composer.set_steering(MAX_STEERING);
+        composer.insert_text("one more");
+        composer.submit();
+        assert_eq!(composer.get_input(), "one more");
+        assert!(steer_rx.try_recv().is_err());
+        assert!(matches!(composer.status, ComposerStatus::Error(ref m) if m.contains("steering")));
+    }
+
+    #[test]
+    fn the_hint_row_names_the_steering_keys_when_there_is_a_draft_and_room() {
+        let mut composer = InputComposer::new(test_theme());
+        let (steer_tx, _steer_rx) = mpsc::channel(4);
+        composer.on_steer(steer_tx);
+        composer.set_busy(true);
+        composer.set_max_width(100);
+        assert!(
+            !composer.hint_text().contains("Enter steers"),
+            "no draft yet"
+        );
+        composer.insert_text("change course");
+        let hint = composer.hint_text();
+        assert!(
+            hint.contains("Enter steers · Alt+Enter queues · Esc to cancel"),
+            "{hint}"
+        );
+
+        composer.set_steering(1);
+        composer.set_queued(2);
+        composer.set_max_width(100);
+        assert!(
+            composer
+                .hint_text()
+                .contains("Working… 0s · 1 steering · 2 queued")
+        );
+
+        // Too narrow for the keys: the working indicator and Esc stay.
+        composer.set_max_width(60);
+        let hint = composer.hint_text();
+        assert!(
+            !hint.contains("Alt+Enter") && hint.contains("Esc to cancel"),
+            "{hint}"
+        );
     }
 
     #[test]

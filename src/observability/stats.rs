@@ -77,7 +77,11 @@ impl SessionStats {
 
         for entry in entries {
             match &entry.event {
-                Event::Message(m) if m.role == crate::events::MessageRole::User => s.turns += 1,
+                Event::Message(m)
+                    if m.role == crate::events::MessageRole::User && !m.extras.steered =>
+                {
+                    s.turns += 1
+                }
                 Event::RunMeta(meta) => {
                     s.model.get_or_insert_with(|| meta.model.clone());
                 }

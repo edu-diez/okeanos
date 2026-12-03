@@ -841,4 +841,38 @@ mod tests {
         };
         assert!(req.diff.is_none());
     }
+
+    #[test]
+    fn steered_messages_carry_a_marker_that_old_logs_lack() {
+        let steered = Message {
+            role: MessageRole::User,
+            content: "use sqlite".into(),
+            tool_calls: None,
+            tool_call_id: None,
+            ts: 1,
+            thinking: None,
+            extras: crate::model::MessageExtras {
+                steered: true,
+                ..Default::default()
+            },
+        };
+        let json = serde_json::to_value(Event::Message(steered.clone())).unwrap();
+        assert_eq!(json["type"], "message");
+        assert_eq!(json["extras"]["steered"], true);
+        assert_eq!(
+            serde_json::from_value::<Event>(json).unwrap(),
+            Event::Message(steered)
+        );
+
+        let plain = r#"{"type":"message","role":"user","content":"go","tool_calls":null,"tool_call_id":null,"ts":1}"#;
+        let Event::Message(m) = serde_json::from_str(plain).unwrap() else {
+            panic!("message expected");
+        };
+        assert!(!m.extras.steered);
+        let json = serde_json::to_value(Event::Message(m)).unwrap();
+        assert!(
+            json.get("extras").is_none(),
+            "unmarked messages are unchanged"
+        );
+    }
 }

@@ -18,6 +18,14 @@ impl PromptQueue {
         self.items.push_back(prompt);
     }
 
+    /// Put prompts that missed the running turn (steering, M45) in front of the others, in
+    /// their original order, so none is lost and they go first.
+    pub fn push_front_all(&mut self, prompts: Vec<String>) {
+        for prompt in prompts.into_iter().rev() {
+            self.items.push_front(prompt);
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.items.len()
     }
@@ -127,6 +135,16 @@ mod tests {
         q.turn_ended(false);
         assert_eq!(q.clear(), 2);
         assert!(q.is_empty() && !q.is_held());
+    }
+
+    #[test]
+    fn prompts_that_missed_the_turn_go_first_in_their_order() {
+        let mut q = queue(&["later"]);
+        q.push_front_all(vec!["s1".into(), "s2".into()]);
+        q.turn_ended(true);
+        assert_eq!(q.next(false).as_deref(), Some("s1"));
+        assert_eq!(q.next(false).as_deref(), Some("s2"));
+        assert_eq!(q.next(false).as_deref(), Some("later"));
     }
 
     #[test]

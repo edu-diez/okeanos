@@ -8,6 +8,7 @@ pub mod policy;
 pub mod react;
 pub mod retry;
 pub mod rules;
+pub mod steering;
 pub mod subagent;
 
 pub use crate::snapshot::undo_redo::{UndoRedo, UndoRedoError};
@@ -18,6 +19,7 @@ pub use policy::{ModeHandle, PermissionMode, Policy, PolicyDecision};
 pub use react::{LoopDecision, ReactConfig, ReactError, ReactLoop};
 pub use retry::{RetryDecision, RetryPolicy};
 pub use rules::{Rule, Rules};
+pub use steering::{SteerError, SteerInbox};
 pub use subagent::{
     ModelResolver, SpawnConfig, SpawnConfig as SubAgentSpawnConfig, SpawnRequest, SubAgentError,
     SubAgentError as SubAgentErrorType, SubAgentHandle, SubAgentHandle as SubAgentHandleType,

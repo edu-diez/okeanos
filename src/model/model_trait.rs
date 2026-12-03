@@ -225,11 +225,14 @@ pub struct MessageExtras {
     /// Tool result reported a failure.
     #[serde(default, skip_serializing_if = "is_false")]
     pub is_error: bool,
+    /// User message the user sent to a turn that was already running (steering, M45).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub steered: bool,
 }
 
 impl MessageExtras {
     pub fn is_empty(&self) -> bool {
-        self.reasoning.is_empty() && self.images.is_empty() && !self.is_error
+        self.reasoning.is_empty() && self.images.is_empty() && !self.is_error && !self.steered
     }
 }
 

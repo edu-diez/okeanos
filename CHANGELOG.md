@@ -4,6 +4,13 @@ All notable changes to okeanos are documented here. The format follows [Keep a C
 
 Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](docs/roadmap.md).
 
+## [0.37.0]
+### Added
+- Steering (M45): `Enter` while the agent works now sends your message to the running agent. It reads it at its next step (after the model call or tool calls in progress finish, never between a tool call and its result) and answers it; the turn is not interrupted and a reply never ends the turn while a message waits. Until it is read, the message shows as a muted `steering` row and `N steering` in the hint row; afterwards it is a `user` message marked `steered`, also after `--resume`. A message the turn did not pick up (it ended or was cancelled first) goes to the front of the queue instead of being lost.
+- New `extras.steered` marker on user `message` events and in the session log (old logs are unchanged), and an RPC/WebSocket `steer` method (`message`) that returns `{"steered": true}` or `{"steered": false, "error": …}`.
+### Changed
+- `Alt+Enter` during a turn queues the prompt for after the turn (what `Enter` did in 0.36.0). The hint row names both keys while you have a draft.
+- Statistics no longer count a steering message as a new turn.
 ## [0.36.0]
 ### Added
 - Draft and queue (M44): the prompt box stays editable while the agent works. `Enter` queues the prompt (up to 5) instead of sending it; queued prompts show in the conversation as muted `queued` rows and the hint row reads `Working… 1m 23s · 2 queued · Esc to cancel`. When the turn ends normally the oldest queued prompt is sent as a normal turn, one at a time. After a cancelled or failed turn the queue is kept but not sent: `Enter` on an empty box sends the next prompt, `↑` takes the newest back to edit it and `Esc` clears the queue.

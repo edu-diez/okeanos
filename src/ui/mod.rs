@@ -82,6 +82,10 @@ pub struct TerminalApp {
     /// Prompts submitted while a turn runs arrive here (M44) and wait in `queue`.
     queue_rx: mpsc::Receiver<String>,
     queue: prompt_queue::PromptQueue,
+    /// Messages for the running turn (M45) arrive here from the composer and go to `steer`.
+    steer_rx: mpsc::Receiver<String>,
+    /// Shared with the ReAct loop, which takes the messages at its next iteration boundary.
+    steer: crate::harness::steering::SteerInbox,
     /// Channel for command palette actions
     pub palette_tx: mpsc::Sender<CommandAction>,
     pub palette_rx: mpsc::Receiver<CommandAction>,
@@ -157,6 +161,7 @@ impl TerminalApp {
         let (answer_tx, answer_rx) = mpsc::channel(16);
         let (composer_tx, composer_rx) = mpsc::channel(16);
         let (queue_tx, queue_rx) = mpsc::channel(16);
+        let (steer_tx, steer_rx) = mpsc::channel(16);
         let (palette_tx, palette_rx) = mpsc::channel(16);
         let (undo_redo_tx, undo_redo_rx) = mpsc::channel(16);
         let (compaction_tx, compaction_rx) = mpsc::channel(16);
@@ -197,6 +202,7 @@ impl TerminalApp {
         let mut input_composer = input_composer;
         input_composer.on_submit(composer_tx.clone());
         input_composer.on_queue(queue_tx.clone());
+        input_composer.on_steer(steer_tx);
         input_composer.on_command(palette_tx.clone());
 
         Ok(Self {
@@ -230,6 +236,8 @@ impl TerminalApp {
             composer_rx: Some(composer_rx),
             queue_rx,
             queue: prompt_queue::PromptQueue::default(),
+            steer_rx,
+            steer: crate::harness::steering::SteerInbox::default(),
             palette_tx,
             palette_rx,
             undo_redo_tx,
@@ -287,6 +295,11 @@ impl TerminalApp {
         self.input_composer.set_busy(in_progress);
     }
 
+    /// The inbox the ReAct loop reads steering messages from (`ReactLoop::with_steering`).
+    pub fn steer_inbox(&self) -> crate::harness::steering::SteerInbox {
+        self.steer.clone()
+    }
+
     /// Move prompts submitted during the turn from the composer's channel into the queue
     /// and show them.
     fn drain_queue_input(&mut self) {
@@ -297,6 +310,42 @@ impl TerminalApp {
         if self.queue.len() != before {
             self.sync_queue();
         }
+    }
+
+    /// Hand messages typed for the running turn to the loop's inbox. One the inbox refuses
+    /// (the turn just ended, or too many are waiting) is not lost: it goes to the front of
+    /// the queue and is sent as the next prompt.
+    fn drain_steer_input(&mut self) {
+        let mut missed = Vec::new();
+        while let Ok(message) = self.steer_rx.try_recv() {
+            if self.steer.send(&message).is_err() {
+                missed.push(message);
+            }
+        }
+        if !missed.is_empty() {
+            self.queue.push_front_all(missed);
+            self.sync_queue();
+        }
+        self.sync_steering();
+    }
+
+    /// Show the steering messages the turn has not picked up yet.
+    fn sync_steering(&mut self) {
+        let pending = self.steer.pending();
+        self.input_composer.set_steering(pending.len());
+        self.conversation.set_steering(pending);
+    }
+
+    /// After a turn: steering messages it never picked up (it ended or was cancelled first)
+    /// wait at the front of the queue, so they are neither lost nor sent out of order.
+    fn reclaim_unsent_steering(&mut self) {
+        self.drain_steer_input();
+        let unsent = self.steer.take_unsent();
+        if !unsent.is_empty() {
+            self.queue.push_front_all(unsent);
+            self.sync_queue();
+        }
+        self.sync_steering();
     }
 
     /// Show the queue in the conversation and the composer's hint row.
@@ -511,7 +560,10 @@ impl TerminalApp {
         self.config_modal.poll_models();
         self.model_picker.poll();
         self.drain_queue_input();
+        self.drain_steer_input();
         self.handle_events().await;
+        // A message the loop just took is now a `user` row; drop its pending row.
+        self.sync_steering();
         while let Ok(action) = self.palette_rx.try_recv() {
             self.handle_command_action(action).await;
         }
@@ -523,6 +575,7 @@ impl TerminalApp {
             self.set_turn_in_progress(false);
             self.question_card.dismiss_all();
             self.drain_queue_input();
+            self.reclaim_unsent_steering();
 
             match decision {
                 // The final answer is already in the conversation; nothing to add. The

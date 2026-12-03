@@ -221,6 +221,9 @@ pub(crate) async fn run_rpc_ws(
         headless_config.approval_policy,
     );
 
+    // Messages for the running turn (the `steer` method); the loop takes them between iterations.
+    let steer_inbox = okeanos::harness::SteerInbox::default();
+
     // Channel for RPC approval responses
     let (rpc_approval_tx, mut rpc_approval_rx) = mpsc::channel::<Approval>(16);
 
@@ -315,6 +318,7 @@ pub(crate) async fn run_rpc_ws(
         .with_hooks(build_hooks(config, &project_root))
         .with_approval_receiver(approval_rx)
         .with_answer_receiver(answer_rx)
+        .with_steering(steer_inbox.clone())
         .with_project_root(project_root.clone())
         .with_compaction(okeanos::context::CompactionConfig::from_section(
             config.compaction.as_ref(),
@@ -669,6 +673,31 @@ pub(crate) async fn run_rpc_ws(
                     }
                     Err(error) => Ok(serde_json::json!({"answered": false, "error": error})),
                 }
+            }
+        },
+    )?;
+
+    // RPC method: steer (send a message to the running turn)
+    let connections_for_steer = connections.clone();
+    rpc_module.register_async_method(
+        "steer",
+        move |params: Params, _ctx: Arc<()>, ext: jsonrpsee::server::Extensions| {
+            let inbox = steer_inbox.clone();
+            let connections = connections_for_steer.clone();
+            async move {
+                let conn_id = ext.get::<usize>().copied().unwrap_or(0);
+                let conns = connections.read().await;
+                if let Some(state) = conns.get(&conn_id)
+                    && (!state.initialized || !state.authenticated)
+                {
+                    return Ok::<serde_json::Value, ErrorObject<'static>>(serde_json::json!({"steered": false, "error": "not initialized or authenticated"}));
+                }
+                drop(conns);
+
+                let params: okeanos::headless::SteerParams = params
+                    .parse()
+                    .map_err(|_| ErrorObject::owned(-32600, "invalid steer params", None::<()>))?;
+                Ok(params.apply(&inbox))
             }
         },
     )?;

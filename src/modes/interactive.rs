@@ -316,6 +316,7 @@ pub(crate) async fn run_interactive_tui(
     .with_hooks(build_hooks(config, &project_root))
     .with_approval_receiver(approval_rx)
     .with_answer_receiver(answer_rx)
+    .with_steering(tui_app.steer_inbox())
     .with_project_root(project_root.clone())
     .with_compaction(okeanos::context::CompactionConfig::from_section(
         config.compaction.as_ref(),

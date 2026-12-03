@@ -300,6 +300,26 @@ pub struct AnswerParams {
     pub status: crate::events::AnswerStatus,
 }
 
+/// What an RPC client sends to steer the running turn (`steer` method).
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+pub struct SteerParams {
+    /// The message, delivered to the model as a user message at the next iteration boundary.
+    #[serde(default)]
+    pub message: String,
+}
+
+impl SteerParams {
+    /// Hand the message to the running turn. The reply is `{"steered": true}` or
+    /// `{"steered": false, "error": …}` (empty message, no turn running, inbox full); like
+    /// `answer`, a refusal is a result, not a transport error.
+    pub fn apply(&self, inbox: &crate::harness::SteerInbox) -> serde_json::Value {
+        match inbox.send(&self.message) {
+            Ok(()) => serde_json::json!({"steered": true}),
+            Err(error) => serde_json::json!({"steered": false, "error": error.to_string()}),
+        }
+    }
+}
+
 /// Questions of an RPC session waiting for the client's `answer`. Cheap to clone.
 #[derive(Clone, Default)]
 pub struct PendingQuestions {
@@ -606,6 +626,26 @@ mod tests {
         open_questions(&pending, 0).await;
     }
 
+    #[test]
+    fn the_steer_method_reports_acceptance_and_refusals_as_results() {
+        let inbox = crate::harness::SteerInbox::default();
+        let steer = |message: &str| SteerParams {
+            message: message.into(),
+        };
+        let refused = steer("hello").apply(&inbox);
+        assert_eq!(refused["steered"], false);
+        assert!(refused["error"].as_str().unwrap().contains("no turn"));
+
+        inbox.open_for_test();
+        assert_eq!(steer("use sqlite").apply(&inbox)["steered"], true);
+        let empty = steer("  ").apply(&inbox);
+        assert_eq!(empty["steered"], false);
+        assert!(empty["error"].as_str().unwrap().contains("empty"));
+        assert_eq!(inbox.pending(), vec!["use sqlite".to_string()]);
+
+        let parsed: SteerParams = serde_json::from_str(r#"{"message":"x"}"#).unwrap();
+        assert_eq!(parsed.message, "x");
+    }
     #[tokio::test]
     async fn rpc_without_a_user_policy_answers_unavailable_immediately() {
         let (event_tx, _keep) = event_channel();

@@ -127,3 +127,52 @@ fn rebuild_todo_list(todos: &TodoList, items: &[TodoItem]) {
     // because the list result should be authoritative. In practice, the list
     // result should contain all items.
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Model as _;
+
+    #[test]
+    fn steering_messages_are_replayed_in_place_and_stay_marked() {
+        let user = |content: &str, steered: bool| {
+            Event::Message(Message {
+                role: crate::events::MessageRole::User,
+                content: content.into(),
+                tool_calls: None,
+                tool_call_id: None,
+                ts: 0,
+                thinking: None,
+                extras: crate::model::MessageExtras {
+                    steered,
+                    ..Default::default()
+                },
+            })
+        };
+        let events = [user("build it", false), user("use sqlite", true)];
+        let (messages, _) = replay_events(&events);
+        assert_eq!(messages.len(), 2);
+        assert!(!messages[0].extras.steered && messages[1].extras.steered);
+
+        let mut conversation = crate::context::Conversation::new(
+            "s".into(),
+            crate::context::cap::ContextCap::new(10_000),
+            crate::model::MockModel::frontier("m")
+                .capabilities()
+                .clone(),
+        );
+        for m in messages {
+            conversation.add_restored_message(m).unwrap();
+        }
+        assert!(conversation.messages()[1].extras.steered);
+        assert!(conversation.to_model_messages()[2].extras.steered);
+
+        #[cfg(feature = "tui")]
+        {
+            let mut pane =
+                crate::ui::components::ConversationPane::new(crate::ui::Theme::default_dark());
+            pane.load_events(&events);
+            assert_eq!(pane.len(), 2);
+        }
+    }
+}

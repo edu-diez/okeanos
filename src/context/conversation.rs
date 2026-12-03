@@ -255,6 +255,24 @@ impl Conversation {
         self.add_message(msg)
     }
 
+    /// Add a user message that was sent to a running turn (steering). It counts against the
+    /// context cap like any other message.
+    pub fn add_steering_message(&mut self, content: String) -> Result<(), ConversationError> {
+        let msg = Message {
+            role: MessageRole::User,
+            content,
+            tool_calls: None,
+            tool_call_id: None,
+            ts: current_timestamp(),
+            thinking: None,
+            extras: crate::model::MessageExtras {
+                steered: true,
+                ..Default::default()
+            },
+        };
+        self.add_message(msg)
+    }
+
     /// Add an assistant message.
     pub fn add_assistant_message(
         &mut self,
