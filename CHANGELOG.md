@@ -4,6 +4,10 @@ All notable changes to okeanos are documented here. The format follows [Keep a C
 
 Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](docs/roadmap.md).
 
+## [0.40.0]
+### Added
+- M48: `read` accepts `outline: true` to list line-numbered declarations and Markdown headings before reading large files. Supports Rust, Python, JavaScript/TypeScript, Go, Java, Kotlin, C#, C/C++ and Markdown using pure-Rust, line-based extraction. The outline shares `read`'s secret-file protection, cache invalidation and output cap; unsupported, binary, invalid UTF-8 and oversized files return clear errors.
+
 ## [0.39.0]
 ### Added
 - M47: cache-aware cost estimates price cached reads and writes at catalog rates or user `[models."<id>"]` overrides. Missing cache rates use the plain input rate with a warning. Session caps and per-turn warnings include cache-aware estimates; the TUI status line shows cumulative cached input tokens, and headless/RPC `status` includes `cache_read_tokens`.

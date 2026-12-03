@@ -466,6 +466,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_outline_cache_invalidates_when_source_changes() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("source.rs");
+        fs::write(&file_path, "fn first() {}\n").unwrap();
+        let config = CacheConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let mut cache = ToolResultCache::new(config);
+        let args = json!({"path": file_path.to_str().unwrap(), "outline": true});
+        let result = ToolExecutionResult::output("1 function first");
+
+        cache.put("read", &args, &result);
+        assert_eq!(cache.get("read", &args).unwrap().output, "1 function first");
+        fs::write(&file_path, "fn second() {}\n").unwrap();
+        assert!(cache.get("read", &args).is_none());
+    }
+
+    #[tokio::test]
     async fn test_cache_non_cacheable_tools() {
         let config = CacheConfig {
             enabled: true,

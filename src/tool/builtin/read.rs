@@ -47,6 +47,10 @@ impl Tool for ReadTool {
                     "limit": {
                         "type": "integer",
                         "description": "Maximum number of lines to read (default 2000)."
+                    },
+                    "outline": {
+                        "type": "boolean",
+                        "description": "Return declarations or headings with line numbers."
                     }
                 },
                 "required": ["path"]
@@ -69,10 +73,15 @@ impl Tool for ReadTool {
             .map_or(DEFAULT_LIMIT, |v| {
                 (v.max(1) as usize).min(DEFAULT_LIMIT * 5)
             });
+        let outline = args
+            .get("outline")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
         crate::tool::workspace::guard_read(std::path::Path::new(path))?;
         let path_buf = std::path::PathBuf::from(path);
-        let bytes = tokio::task::spawn_blocking(move || fsio::read_existing(&path_buf))
+        let read_path = path_buf.clone();
+        let bytes = tokio::task::spawn_blocking(move || fsio::read_existing(&read_path))
             .await
             .map_err(|e| ToolError::ExecutionFailed(format!("read task failed: {e}")))??
             .ok_or_else(|| {
@@ -83,6 +92,28 @@ impl Tool for ReadTool {
                 "'{path}' looks like a binary file ({} bytes)",
                 bytes.len()
             )));
+        }
+        if outline {
+            let content = std::str::from_utf8(&bytes).map_err(|_| {
+                ToolError::ExecutionFailed(format!(
+                    "'{path}' is not valid UTF-8; cannot generate an outline"
+                ))
+            })?;
+            let Some(output) = super::outline::format_outline(&path_buf, content) else {
+                return Err(ToolError::ExecutionFailed(format!(
+                    "no outline for this file type: '{path}'; use read without outline=true"
+                )));
+            };
+            fsio::record(std::path::Path::new(path), &bytes);
+            let (output, truncated) = super::truncate_output(&output, MAX_READ_BYTES);
+            return Ok(ToolExecutionResult {
+                output,
+                exit_code: None,
+                timed_out: false,
+                cancelled: false,
+                truncated,
+                images: Vec::new(),
+            });
         }
         fsio::record(std::path::Path::new(path), &bytes);
         let content = String::from_utf8_lossy(&bytes);
@@ -232,5 +263,77 @@ mod tests {
                 .to_string()
                 .contains("missing required argument 'path'")
         );
+    }
+
+    #[tokio::test]
+    async fn test_read_tool_outline_uses_line_numbers() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("source.rs");
+        fs::write(
+            &file_path,
+            "struct Store;\nimpl Store {\n    fn get() {}\n}\n",
+        )
+        .unwrap();
+
+        let result = ReadTool::new()
+            .execute(json!({"path": file_path.to_str().unwrap(), "outline": true}))
+            .await
+            .unwrap();
+
+        assert!(result.output.contains("1 type Store"));
+        assert!(result.output.contains("2 impl Store"));
+        assert!(result.output.contains("3 function get"));
+    }
+
+    #[tokio::test]
+    async fn test_read_tool_outline_rejects_unknown_and_non_text_files() {
+        let dir = tempdir().unwrap();
+        let unknown = dir.path().join("data.txt");
+        fs::write(&unknown, "plain text").unwrap();
+        let result = ReadTool::new()
+            .execute(json!({"path": unknown.to_str().unwrap(), "outline": true}))
+            .await
+            .unwrap_err();
+        assert!(result.to_string().contains("no outline for this file type"));
+        assert!(result.to_string().contains("use read without outline=true"));
+
+        let invalid_utf8 = dir.path().join("invalid.rs");
+        fs::write(&invalid_utf8, [0xff, 0xfe]).unwrap();
+        let result = ReadTool::new()
+            .execute(json!({"path": invalid_utf8.to_str().unwrap(), "outline": true}))
+            .await
+            .unwrap_err();
+        assert!(result.to_string().contains("not valid UTF-8"));
+    }
+
+    #[tokio::test]
+    async fn test_read_tool_outline_rejects_oversized_files() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("large.rs");
+        let file = fs::File::create(&file_path).unwrap();
+        file.set_len(fsio::MAX_FILE_BYTES + 1).unwrap();
+
+        let result = ReadTool::new()
+            .execute(json!({"path": file_path.to_str().unwrap(), "outline": true}))
+            .await
+            .unwrap_err();
+        assert!(result.to_string().contains("is too large"));
+    }
+
+    #[tokio::test]
+    async fn test_read_tool_outline_output_is_capped() {
+        let dir = tempdir().unwrap();
+        let file_path = dir.path().join("many.rs");
+        let content = "fn declaration() {}\n".repeat(10_000);
+        fs::write(&file_path, content).unwrap();
+
+        let result = ReadTool::new()
+            .execute(json!({"path": file_path.to_str().unwrap(), "outline": true}))
+            .await
+            .unwrap();
+
+        assert!(result.truncated);
+        assert!(result.output.contains("[output truncated:"));
+        assert!(result.output.len() < MAX_READ_BYTES + 100);
     }
 }

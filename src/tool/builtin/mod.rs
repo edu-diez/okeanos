@@ -10,6 +10,7 @@ pub mod fsio;
 pub mod glob;
 pub mod grep;
 pub mod jobs;
+mod outline;
 pub mod read;
 pub mod remember;
 pub mod run;

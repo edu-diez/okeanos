@@ -10,7 +10,7 @@ How okeanos is structured: subsystems, data flow, boundaries and dependency rule
 | **Config** (`src/config/`) | Global user config (`$XDG_CONFIG_HOME/okeanos/config.toml`, falling back to `~/.config/okeanos/`, resolved through the home directory on Windows) + project-local config walk-up, TOML parsing, env var / file secret substitution, defaults, validation. | `Config`, `ConfigLayer`, `SecretRef` |
 | **ReAct loop** (`src/harness/react/`) | Core control flow: think → call tool → observe → repeat; context-cap enforcement; bounded retries; error-in-context. | `Harness`, `ReactLoop`, `LoopDecision` |
 | **Model abstraction** (`src/model/`) | Provider-agnostic chat completions + streaming; capability negotiation; OpenAI-compatible/OpenRouter at launch; mock provider for tests. | `Model` trait, `ModelCapabilities`, `OpenAICompatible` provider, `MockModel` |
-| **Tool system** (`src/tool/`) | JSON-schema function calling; text-based tool calling for models without native FC; tool registry; execution with permission checks; lenient parse + validate-before-execute; edit format (diff/patch + whole-file fallback); interruptible tool execution. | `Tool` trait, `ToolSpec` (JSON schema), `ToolRegistry`, `TextToolParser`, `EditFormat`, `ToolExecutor` |
+| **Tool system** (`src/tool/`) | JSON-schema function calling; text-based tool calling for models without native FC; tool registry; execution with permission checks; lenient parse + validate-before-execute; edit format (diff/patch + whole-file fallback); interruptible tool execution. `read` can return a line-based source/Markdown outline before file contents (M48). | `Tool` trait, `ToolSpec` (JSON schema), `ToolRegistry`, `TextToolParser`, `EditFormat`, `ToolExecutor` |
 | **Permission layer** (`src/perm/`) | Safe-by-default boundary: allow-list, confirm-before-write/delete/network, argument-aware `run` rules and command-scoped session grants (M29). Optional OS sandbox for `run` (M30, see below). | `Policy`, `Permission`, `ApprovalDecision` |
 | **Tool execution** (`src/tool/execute/`) | Interruptible local process execution; default timeout; merged ordered output with bounded head/tail capture; process-tree kill (Unix process group / Windows Job Object); exit-based completion with bounded drain; scrubbed environment; closed stdin; head/tail output truncation counted vs cap. Currently implemented in `src/tool/builtin/run.rs`. Incremental output (M31): `Tool::execute_streaming(args, ToolOutputSink)` (default delegates to `execute`); the ReAct loop forwards sink chunks as ephemeral `ToolOutput` events (not session-logged, capped per call). | `ToolExecutor`, `ProcessHandle`, `StreamBuffer` |
 | **Workspace confinement** (`src/tool/workspace.rs`) | Process-wide writable roots (project root + `permissions.extra_write_roots`); canonicalizes through symlinks, rejects `..` escapes, protects `.git` and `.env*`; checked by `write`/`edit`/`delete` before any mutation (M29). | `set_roots`, `guard_write` |
@@ -270,6 +270,7 @@ okeanos/
 │   │   └── builtin/
 │   │       ├── todo.rs    # extended with Delegate action (M27)
 │   │       ├── read.rs
+│   │       ├── outline.rs  # line-based source/Markdown outlines (M48)
 │   │       ├── write.rs
 │   │       ├── delete.rs
 │   │       ├── run.rs     # local process at permission boundary (M29 hardened)
@@ -343,6 +344,10 @@ okeanos/
 ### Cache-aware cost (M47)
 
 `model/catalog.rs` maps models.dev `cost.cache_read` and `cost.cache_write` into `ModelPricing`; `[models."<id>"]` user config can override input, output and cache rates for custom or catalogued models. `CostTracker` prices uncached input separately from the reported cache-read/write subsets. If a cache rate is absent, cached tokens use the plain input rate and a warning is logged; unknown base model pricing remains fail-closed. Session spending and the once-per-turn warning use the resulting estimate. `ReactLoop` accumulates provider-reported cache reads and includes `cache_read_tokens` in the shared `Status`, so TUI and headless/RPC stay in parity.
+
+### Large-file outlines (M48)
+
+`read` accepts `outline: true` to list line-numbered declarations or Markdown headings without returning source bodies. `src/tool/builtin/outline.rs` uses lazily compiled, line-based Rust regex patterns for Rust, Python, JavaScript/TypeScript, Go, Java, Kotlin, C#, C/C++ and Markdown; it adds no dependency or native code. The option reuses `read`'s secret-file guard, 20 MiB file limit, read-result TTL cache and write invalidation, and applies the standard head/tail output cap. Unknown file types and non-UTF-8 files return clear errors. Since this extends the existing `read` schema rather than adding a tool, it is available to every tier, including small; the M46 schema budget test records the measured increase.
 ## Weak-model support (M38)
 
 - **Tier source of truth:** `tool::builtin_registry(tier, …)` decides tools; `context::tier::TierConfig` only carries generation params, selective-context limits, thinking replay and the per-tier tool output cap. Prompts under `assets/prompts/` are style/rules only (no tool lists).

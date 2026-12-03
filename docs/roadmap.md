@@ -2,7 +2,7 @@
 
 Where okeanos is, how work is organized, and what is next. For the full release history see [CHANGELOG.md](../CHANGELOG.md); for requirements see [design/product-spec.md](design/product-spec.md).
 
-**Current version:** `0.39.0` (pre-1.0: any minor release may contain breaking changes).
+**Current version:** `0.40.0` (pre-1.0: any minor release may contain breaking changes).
 
 ## How we work
 
@@ -66,10 +66,11 @@ Where okeanos is, how work is organized, and what is next. For the full release 
 | 0.37.0 | M45 | Steering: `Enter` during a turn sends the message to the running agent (read at its next step, never between a tool call and its result), `Alt+Enter` queues for after the turn; a `steered` user `message` in the event stream and session log, RPC/WebSocket `steer`, pending `steering` rows |
 | 0.38.0 | M46 | `/context` next-request token breakdown (system prompt, tool schemas per tool, instruction files, memory/skills indexes and history), matching RPC/WebSocket `context`, and per-tier prompt/schema regression budgets |
 | 0.39.0 | M47 | Cache-aware cost estimates from catalog/TOML input and cache-read/write rates; cached input token totals in TUI and status events; cache-aware session caps and per-turn warnings |
+| 0.40.0 | M48 | `read` outlines declarations/headings with line numbers before file contents for common languages; cached, read-only and available to every tier |
 
 ## Next
 
-The conversation-pane milestones (M40, M41, M42, M43) have all shipped, and so have M44–M47. The pane now renders user and assistant messages, thinking, diffs, notices, questions, queued prompts, tool calls and results. The remaining planned work is M48–M50 ("quality at low token cost"), below; other work starts from the ideas further down or from a fresh roadmap entry, following the usual rules: update `tui-design.md` (and `product-spec.md` with new `FR-*`, each mapped to a test) in the same change, keep headless/RPC event parity (tui-design §7), and finish with `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings` and `cargo test`. Visual changes need design review (AGENTS.md).
+The conversation-pane milestones (M40, M41, M42, M43) have all shipped, and so have M44–M48. The pane now renders user and assistant messages, thinking, diffs, notices, questions, queued prompts, tool calls and results. The remaining planned work is M49–M50 ("quality at low token cost"), below; other work starts from the ideas further down or from a fresh roadmap entry, following the usual rules: update `tui-design.md` (and `product-spec.md` with new `FR-*`, each mapped to a test) in the same change, keep headless/RPC event parity (tui-design §7), and finish with `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings` and `cargo test`. Visual changes need design review (AGENTS.md).
 
 ### Shipped: input while the agent works (M44 in 0.36.0, M45 in 0.37.0)
 
@@ -105,9 +106,9 @@ The tier budget test uses the default built-in registry (`StrReplace` edit for s
 
 | Tier | Prompt tokens (max 1,000) | Built-in schema tokens (ceiling) |
 |---|---:|---:|
-| Small | 233 | 785 |
-| Mid | 230 | 1,566 |
-| Frontier | 239 | 1,566 |
+| Small | 233 | 809 |
+| Mid | 230 | 1,590 |
+| Frontier | 239 | 1,590 |
 
 No single schema dominates enough to trim: the largest is `grep` at 221 estimated tokens on small and `ask` at 259 on mid/frontier. `/context` reports omitted instruction bytes per file; no separate `doctor` output was added.
 
@@ -115,7 +116,7 @@ No single schema dominates enough to trim: the largest is `grep` at 221 estimate
 
 M47 uses models.dev cache-read/cache-write rates in model-usage cost estimates, with user `[models."<id>"]` overrides for plain and cached input/output prices. When a cache-specific rate is missing, its tokens are conservatively priced at the plain input rate and a warning is logged. Session spending and the once-per-turn warning use cache-aware estimates. The `status` event includes cumulative cache-read tokens, shown beside input/output in the TUI and preserved for headless/RPC consumers.
 
-### Planned: quality at low token cost (M48–M50)
+### Quality at low token cost (M48–M50)
 
 Goal: close the quality gap with heavier agents without growing the fixed per-turn overhead (system prompt, tool schemas, instructions, memory), which is sent on every model call. Each milestone ships on its own as a minor version, after M46. M48–M50 are independent of each other.
 
@@ -124,12 +125,9 @@ Rules for M48–M50:
 - Token figures are estimates and are labelled as such.
 - Spec and docs per milestone: new `FR-*` in `product-spec.md` mapped to a test, `architecture.md` where a component or dependency is added, `tui-design.md` for anything visible, and headless/RPC parity for any new surface (tui-design §7).
 
-#### M48: outline for large files (pure Rust, no tree-sitter)
-- Goal: let the model see a file's structure (functions, types, headings, with line numbers) before reading any of it, so it reads the right window with `read`'s `offset`/`limit` instead of the whole file.
-- Regex/line-based extraction for Rust, Python, JavaScript/TypeScript, Go, Java/Kotlin/C#, C/C++ and Markdown headings, with no new C dependency (tree-sitter stays out, see M25). Unknown languages return a clear "no outline for this file type, use `read`" result, never an empty success.
-- Decision to take at design time: a new read-only `outline` tool or an `outline: true` parameter on `read`. Prefer the parameter if the M46 budget shows a new tool costs more than the parameter does; it also reaches the small tier without changing its tool set.
-- Read-only: no approval, covered by the TTL cache (src/tool/cache.rs) and invalidated by writes; output capped in bytes with the usual head/tail overflow marker; `read`/`grep` secret-file protection applies.
-- Tests: per-language fixtures (nested items, impl blocks, decorators, generics), a file that is not text or too large, cache invalidation after an edit, and the budget test from M46.
+#### Shipped: outline for large files (M48 in 0.40.0)
+
+`read` now accepts `outline: true` and returns line-numbered declarations for Rust, Python, JavaScript/TypeScript, Go, Java, Kotlin, C#, C/C++, or Markdown headings, without returning file bodies. The line-based extractor uses the existing pure-Rust `regex` dependency; no tree-sitter or new dependency is needed. The option remains part of `read` rather than a new tool: this keeps it available to the small tier and costs 24 estimated schema tokens, versus adding another tool schema. The M46 regression budgets are now 809 tokens (small) and 1,590 (mid/frontier); prompt budgets are unchanged. Output respects the file-size and byte caps, read's secret protection, TTL cache and write invalidation. Unsupported extensions, binary and invalid UTF-8 files produce clear errors. There is no new TUI or RPC/event surface.
 
 #### M49: checks on stop
 - Goal: the model finds out about build, type and lint errors without spending turns exploring or re-running commands itself, and the feedback stays small.
