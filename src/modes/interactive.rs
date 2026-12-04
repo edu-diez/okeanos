@@ -165,7 +165,7 @@ pub(crate) async fn run_interactive_tui(
     )
     .context("failed to build system prompt")?;
 
-    // Create cost tracker from config (opt-in, disabled by default)
+    // Create cost tracker (always on; `[cost]` only adds limits)
     let cost_tracker = build_cost_tracker(config, &model_name, &model_capabilities);
 
     // Extract edit_format before model_capabilities is moved into Conversation
@@ -324,9 +324,7 @@ pub(crate) async fn run_interactive_tui(
         loop_ = loop_.with_snapshot_store(store);
     }
 
-    if let Some(tracker) = cost_tracker {
-        loop_ = loop_.with_cost_tracker(tracker);
-    }
+    loop_ = loop_.with_cost_tracker(cost_tracker);
 
     let context_snapshot = Arc::new(std::sync::RwLock::new(loop_.context_breakdown()));
     loop_ = loop_.with_context_snapshot(context_snapshot.clone());

@@ -188,9 +188,7 @@ pub(crate) async fn acp_new_session(
             SnapshotStore::new(&project_root).context("failed to create snapshot store")?,
         );
     }
-    if let Some(tracker) = cost_tracker {
-        loop_ = loop_.with_cost_tracker(tracker);
-    }
+    loop_ = loop_.with_cost_tracker(cost_tracker);
 
     let ctx = AcpCtx {
         session_id: session_id.clone(),

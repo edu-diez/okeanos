@@ -1,7 +1,9 @@
 use super::*;
 
 impl<M: Model + 'static> ReactLoop<M> {
-    /// Check cost budget before executing a tool.
+    /// Check the session cap before executing a tool. Without a cap there is
+    /// nothing to enforce, so unknown pricing never blocks a call; with one,
+    /// unknown pricing fails closed.
     pub(super) async fn check_cost_budget(
         &mut self,
         tool_call: &ToolCall,
@@ -9,7 +11,9 @@ impl<M: Model + 'static> ReactLoop<M> {
         let Some(tracker) = &mut self.cost_tracker else {
             return Ok(()); // Cost tracking not enabled
         };
-
+        if tracker.session_cap_usd().is_none() {
+            return Ok(());
+        }
         // Estimate input tokens from tool call args
         let input_tokens = crate::context::tokens::TokenCounter.count(&tool_call.args.to_string());
         // Estimate output tokens (rough heuristic: 1000 tokens for tool result)
@@ -95,23 +99,11 @@ impl<M: Model + 'static> ReactLoop<M> {
         Ok(())
     }
 
-    /// Record actual cost after tool execution.
-    pub(super) async fn record_tool_cost(&mut self, result: &ToolResult) {
-        let Some(tracker) = &mut self.cost_tracker else {
-            return; // Cost tracking not enabled
-        };
-
-        // Estimate tokens from tool result output
-        let output_tokens = crate::context::tokens::TokenCounter.count(&result.output);
-        // Input tokens were the tool call args
-        let input_tokens = crate::context::tokens::TokenCounter.count(&result.args.to_string());
-
-        if let Ok(cost) = tracker.estimate_tool_call_cost(input_tokens, output_tokens) {
-            tracker.record_cost(&cost);
-        }
-    }
-
     /// Record model usage cost from a completion response.
+    ///
+    /// This is the only source of spend: the provider bills tool args and
+    /// results as prompt tokens of the next call, so pricing them again per tool
+    /// call would double-count.
     pub(super) async fn record_model_usage(&mut self, usage: &crate::model::Usage) {
         let Some(tracker) = &mut self.cost_tracker else {
             return; // Cost tracking not enabled
@@ -121,5 +113,8 @@ impl<M: Model + 'static> ReactLoop<M> {
         tracker
             .check_per_turn_warning(turn_spent, &self.event_tx)
             .await;
+        if let Some(notice) = tracker.take_unknown_pricing_notice() {
+            self.emit_log(crate::events::LogLevel::Warn, notice).await;
+        }
     }
 }

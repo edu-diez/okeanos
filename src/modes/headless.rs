@@ -152,7 +152,7 @@ pub(crate) async fn run_headless(
     )
     .context("failed to build system prompt")?;
 
-    // Create cost tracker from config (opt-in, disabled by default) - must be before
+    // Create cost tracker (always on; `[cost]` only adds limits) - must be before
     // moving model_capabilities into Conversation
     let cost_tracker = build_cost_tracker(config, &model_name, &model_capabilities);
 
@@ -263,9 +263,7 @@ pub(crate) async fn run_headless(
         loop_ = loop_.with_snapshot_store(store);
     }
 
-    if let Some(tracker) = cost_tracker {
-        loop_ = loop_.with_cost_tracker(tracker);
-    }
+    loop_ = loop_.with_cost_tracker(cost_tracker);
 
     // Run the loop in a separate task so we can process events in the main task
     let loop_handle = tokio::spawn(async move { loop_.run(prompt).await });
@@ -329,7 +327,7 @@ pub(crate) async fn run_headless(
                                             eprintln!("[DIFF] {} +{} -{}", diff.path, diff.added, diff.removed);
                                             let safe = diff.unified.replace(
                                                 |c: char| c.is_control() && c != '\n' && c != '\t',
-                                                "·",
+                                                "Â·",
                                             );
                                             eprint!("{safe}");
                                         }

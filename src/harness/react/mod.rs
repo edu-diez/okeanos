@@ -437,6 +437,9 @@ impl<M: Model + 'static> ReactLoop<M> {
     /// The conversation keeps its history, tier and context cap.
     pub fn set_model(&mut self, model: Arc<M>) {
         self.recovery.model_id = model.model_id().to_string();
+        if let Some(tracker) = &mut self.cost_tracker {
+            tracker.set_model(model.model_id().to_string(), model.capabilities().clone());
+        }
         self.model = model;
         self.refresh_tool_overhead();
         self.refresh_context_snapshot();
@@ -2779,6 +2782,115 @@ mod tests {
             .collect();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[1].cache_read_tokens, 40);
+    }
+
+    fn usage_response(text: &str) -> crate::model::mock::MockResponse {
+        let mut response = MockModel::text_response(text);
+        response.usage = Some(crate::model::Usage {
+            prompt_tokens: 1_000_000,
+            completion_tokens: 1_000_000,
+            total_tokens: 2_000_000,
+            ..Default::default()
+        });
+        response
+    }
+
+    fn limitless_tracker(
+        loop_: &ReactLoop<MockModel>,
+        priced: &[(&str, f64, f64)],
+    ) -> crate::cost::CostTracker {
+        let table = priced
+            .iter()
+            .map(|(id, input, output)| {
+                (
+                    id.to_string(),
+                    crate::context::ModelPricing {
+                        input_per_million: *input,
+                        output_per_million: *output,
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect::<std::collections::HashMap<_, _>>();
+        crate::cost::CostTracker::new(
+            crate::cost::CostBudgetConfig::default(),
+            "m".into(),
+            Arc::new(table),
+            loop_.model_capabilities().clone(),
+        )
+    }
+
+    #[tokio::test]
+    async fn status_reports_estimated_cost_without_any_limit() {
+        let model = MockModel::frontier("m");
+        let mut first = MockModel::tool_call_response("", vec![call("1", "a")]);
+        first.usage = Some(crate::model::Usage {
+            prompt_tokens: 100,
+            completion_tokens: 50,
+            total_tokens: 150,
+            ..Default::default()
+        });
+        model.push_responses(vec![first, usage_response("done")]);
+        let mut tools = ToolRegistry::new();
+        tools.register(TestTool::new("a"));
+        let mut loop_ = make_loop(model, tools);
+        let tracker = limitless_tracker(&loop_, &[("m", 2.0, 10.0)]);
+        assert!(!tracker.is_enabled());
+        loop_ = loop_.with_cost_tracker(tracker);
+        let mut events = loop_.event_tx().subscribe();
+
+        run_one(&mut loop_, "go").await.unwrap();
+
+        let received: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        let status = received.iter().rev().find_map(|event| match event {
+            Event::Status(status) => Some(status),
+            _ => None,
+        });
+        // Only provider-reported usage is priced, once per call (tool args and
+        // results are already inside the next call's prompt tokens):
+        // (1M + 100) in at $2 + (1M + 50) out at $10.
+        let expected = 1_000_100.0 * 2.0 / 1e6 + 1_000_050.0 * 10.0 / 1e6;
+        assert!(
+            (status.unwrap().cost_usd - expected).abs() < 1e-9,
+            "status cost was {}",
+            status.unwrap().cost_usd
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_pricing_warns_once_and_never_blocks_without_a_cap() {
+        let model = MockModel::frontier("m");
+        model.push_responses(vec![
+            MockModel::tool_call_response("", vec![call("1", "a")]),
+            usage_response("done"),
+        ]);
+        let mut tools = ToolRegistry::new();
+        tools.register(TestTool::new("a"));
+        let mut loop_ = make_loop(model, tools);
+        let tracker = limitless_tracker(&loop_, &[]);
+        loop_ = loop_.with_cost_tracker(tracker);
+        let mut events = loop_.event_tx().subscribe();
+
+        assert_eq!(
+            run_one(&mut loop_, "go").await.unwrap(),
+            LoopDecision::Complete("done".into())
+        );
+
+        let received: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        let notices = received
+            .iter()
+            .filter(|event| {
+                matches!(event, Event::Log(log)
+                    if log.level == crate::events::LogLevel::Warn
+                        && log.message.contains("No pricing known for model 'm'"))
+            })
+            .count();
+        assert_eq!(notices, 1);
+        let status = received.iter().rev().find_map(|event| match event {
+            Event::Status(status) => Some(status),
+            _ => None,
+        });
+        assert_eq!(status.unwrap().cost_usd, 0.0);
     }
 
     #[tokio::test]

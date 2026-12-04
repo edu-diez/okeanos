@@ -202,7 +202,6 @@ impl<M: Model + 'static> ReactLoop<M> {
         .await;
 
         let result = tool_result_from_exec(tool_call, cached, 0);
-        self.record_tool_cost(&result).await;
         self.emit_tool_call(ToolCall {
             id: result.id.clone(),
             name: result.name.clone(),
@@ -257,7 +256,6 @@ impl<M: Model + 'static> ReactLoop<M> {
             }
         }
 
-        self.record_tool_cost(&result).await;
         self.emit_tool_call(ToolCall {
             id: result.id.clone(),
             name: result.name.clone(),

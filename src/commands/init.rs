@@ -139,7 +139,9 @@ allow_list = ["todo", "read", "grep"]
 #   action = "deny"        # allow | ask | deny
 #   pattern = "git push*"
 
-# Cost budget configuration (opt-in)
+# Cost limits (opt-in). The status bar shows an estimated cost without this section;
+# it only adds limits. For models without a known price, set rates in
+# [models."<id>"] (input_per_million / output_per_million).
 # [cost]
 # Hard session cost cap (USD) - 0 means disabled
 # session_cap_usd = 0.0

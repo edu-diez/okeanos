@@ -1,8 +1,9 @@
 //! Cost budget enforcement for session-level spending caps.
 //!
-//! Provides opt-in hard session cost cap (USD) + per-turn soft warning threshold.
+//! The tracker always estimates spend for the status bar. Limits are opt-in: a hard
+//! session cost cap (USD) and a per-turn soft warning threshold.
 //! When cap reached, refuse new tool calls that would exceed it; let in-flight work finish.
-//! Fail closed ($0 + warning) on unknown pricing.
+//! Unknown pricing counts as $0 with a one-time warning, and fails closed when a cap is set.
 
 use crate::context::tokens::{CostEstimate, ModelPricing, PricingProvider};
 use crate::events::{EventSender, LogLevel};
@@ -86,6 +87,8 @@ pub struct CostTracker {
     turn_spent_usd: f64,
     /// A per-turn warning is emitted at most once.
     turn_warning_emitted: bool,
+    /// The unknown-pricing notice is surfaced at most once per model.
+    unknown_pricing_notified: bool,
     /// Total tokens reported by model responses.
     tokens_used: u64,
     /// Configuration for the budget.
@@ -117,6 +120,7 @@ impl Clone for CostTracker {
             spent_usd: self.spent_usd,
             turn_spent_usd: self.turn_spent_usd,
             turn_warning_emitted: self.turn_warning_emitted,
+            unknown_pricing_notified: self.unknown_pricing_notified,
             tokens_used: self.tokens_used,
             config: self.config,
             model_id: self.model_id.clone(),
@@ -138,12 +142,40 @@ impl CostTracker {
             spent_usd: 0.0,
             turn_spent_usd: 0.0,
             turn_warning_emitted: false,
+            unknown_pricing_notified: false,
             tokens_used: 0,
             config,
             model_id,
             pricing,
             capabilities,
         }
+    }
+
+    /// Price subsequent usage as `model_id` (e.g. after a `/model` switch).
+    /// Spend so far is kept; the unknown-pricing notice applies to the new model.
+    pub fn set_model(&mut self, model_id: String, capabilities: ModelCapabilities) {
+        self.model_id = model_id;
+        self.capabilities = capabilities;
+        self.unknown_pricing_notified = false;
+    }
+
+    /// Whether the active model has a known price (catalog, built-in or `[models]`).
+    pub fn pricing_known(&self) -> bool {
+        self.pricing.try_pricing(&self.model_id).is_some()
+    }
+
+    /// A one-time, actionable notice when usage can't be priced, so a `$0.0000`
+    /// estimate is never silently mistaken for "free". `None` once given or when priced.
+    pub fn take_unknown_pricing_notice(&mut self) -> Option<String> {
+        if self.unknown_pricing_notified || self.pricing_known() {
+            return None;
+        }
+        self.unknown_pricing_notified = true;
+        Some(format!(
+            "No pricing known for model '{id}': the cost estimate stays at $0. \
+             Set input_per_million and output_per_million under [models.\"{id}\"] in your config to estimate it.",
+            id = self.model_id
+        ))
     }
 
     /// Get the current total spent.
@@ -201,7 +233,8 @@ impl CostTracker {
         &self.pricing
     }
 
-    /// Check if the budget is enabled.
+    /// Whether any limit (cap, per-turn warning or confirmation threshold) is
+    /// configured. Spend is estimated either way; this only says if it is enforced.
     pub fn is_enabled(&self) -> bool {
         self.config.is_enabled()
     }
@@ -415,6 +448,34 @@ mod tests {
             ModelCapabilities::default(),
         );
         assert!(tracker.is_enabled());
+    }
+
+    #[test]
+    fn unknown_pricing_notice_is_given_once_per_model() {
+        let pricing = Arc::new(TestPricingProvider {
+            table: default_pricing_table(),
+        });
+        let mut tracker = CostTracker::new(
+            CostBudgetConfig::default(),
+            "gateway-model".to_string(),
+            pricing,
+            ModelCapabilities::default(),
+        );
+        assert!(!tracker.pricing_known());
+        let notice = tracker.take_unknown_pricing_notice().unwrap();
+        assert!(notice.contains("gateway-model") && notice.contains("input_per_million"));
+        assert!(tracker.take_unknown_pricing_notice().is_none());
+
+        // Switching to a priced model: no notice, spend so far is kept.
+        tracker.add_spent_usd(1.5);
+        tracker.set_model("gpt-4o".to_string(), ModelCapabilities::default());
+        assert!(tracker.pricing_known());
+        assert!(tracker.take_unknown_pricing_notice().is_none());
+        assert!((tracker.spent_usd() - 1.5).abs() < 1e-9);
+
+        // Switching to another unknown model warns again.
+        tracker.set_model("other".to_string(), ModelCapabilities::default());
+        assert!(tracker.take_unknown_pricing_notice().is_some());
     }
 
     #[test]

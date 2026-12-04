@@ -80,17 +80,21 @@ impl Model for ActiveModel {
 /// Build cost tracking with bundled prices, catalog pricing and user per-model
 /// overrides in that order. Cache rates absent from the source remain unknown
 /// so the tracker can conservatively fall back to the plain input rate.
+///
+/// Always on, so the status bar shows an estimate without any configuration;
+/// the `[cost]` section only adds limits (cap, per-turn warning, confirmation).
 pub(crate) fn build_cost_tracker(
     config: &Config,
     model_name: &str,
     capabilities: &ModelCapabilities,
-) -> Option<CostTracker> {
-    let cost_config = CostBudgetConfig::from_config_section(config.cost.as_ref()?);
-    if !cost_config.is_enabled() {
-        return None;
-    }
+) -> CostTracker {
+    let cost_config = config
+        .cost
+        .as_ref()
+        .map(CostBudgetConfig::from_config_section)
+        .unwrap_or_default();
 
-    Some(CostTracker::new(
+    CostTracker::new(
         cost_config,
         model_name.to_string(),
         Arc::new(ConfiguredPricingProvider {
@@ -98,7 +102,7 @@ pub(crate) fn build_cost_tracker(
             overrides: config.models.clone(),
         }),
         capabilities.clone(),
-    ))
+    )
 }
 
 struct ConfiguredPricingProvider {
@@ -580,8 +584,7 @@ mod tests {
                 ..Default::default()
             },
         );
-        let tracker =
-            build_cost_tracker(&config, "custom-model", &ModelCapabilities::default()).unwrap();
+        let tracker = build_cost_tracker(&config, "custom-model", &ModelCapabilities::default());
         let estimate = tracker
             .estimate_usage_cost(&okeanos::model::Usage {
                 prompt_tokens: 100,
@@ -592,5 +595,26 @@ mod tests {
             .unwrap();
 
         assert!((estimate.input_cost_usd - 0.0001).abs() < 1e-12);
+    }
+
+    #[test]
+    fn cost_estimate_needs_no_cost_section() {
+        // No `[cost]` at all, a dotted gateway-style name: the estimate still works.
+        let tracker = build_cost_tracker(
+            &Config::default(),
+            "claude-sonnet-5.5",
+            &ModelCapabilities::default(),
+        );
+        assert!(!tracker.is_enabled());
+        assert!(tracker.session_cap_usd().is_none());
+        assert!(tracker.pricing_known());
+        let estimate = tracker
+            .estimate_usage_cost(&okeanos::model::Usage {
+                prompt_tokens: 1_000_000,
+                completion_tokens: 1_000_000,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!((estimate.total_cost_usd() - 12.0).abs() < 1e-9);
     }
 }
