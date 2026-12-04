@@ -4,6 +4,10 @@ All notable changes to okeanos are documented here. The format follows [Keep a C
 
 Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](docs/roadmap.md).
 
+## [0.45.0]
+### Added
+- M54: model listings retain provider-reported capabilities and prices, with configurable field paths for OpenAI-compatible gateways. `/model` can switch to models described by their listing, and missing context/tool capabilities fail closed. Provider listings are cached per base URL with background refresh and a bounded startup fetch when required.
+
 ## [0.44.0]
 ### Added
 - M53: per-model reasoning levels are opaque strings declared per model/provider or supplied by the conservative built-in model-family table. Choose a level for the session with `--reasoning`, `/thinking`, or RPC/WebSocket `set_reasoning`; `default` sends no reasoning parameter. The current level appears in status events and the TUI status bar. OpenAI-compatible providers can configure `reasoning_body` with a `{level}` placeholder; otherwise requests use top-level `reasoning_effort`, except OpenRouter URLs, which retain `reasoning.effort`.

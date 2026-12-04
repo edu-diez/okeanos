@@ -16,7 +16,7 @@ use std::cell::Cell;
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
-type Listing = Result<Vec<String>, String>;
+type Listing = Result<Vec<crate::model::list::ListedModel>, String>;
 
 /// A configured provider whose models can be listed.
 #[derive(Debug, Clone)]
@@ -28,6 +28,7 @@ pub struct ModelSource {
     pub kind: ProviderKind,
     pub base_url: String,
     pub api_key: String,
+    pub listing_fields: Option<std::collections::BTreeMap<String, String>>,
     /// Prefixes that name another provider: a default-provider id starting with one of
     /// these would be routed to that provider, so it can't be selected by bare id.
     reserved: Vec<String>,
@@ -44,7 +45,13 @@ impl ModelSource {
             && let Some(spec) = ProviderSpec::from_section(section)
         {
             let label = section.kind.clone().unwrap_or_else(|| "default".into());
-            sources.push(Self::new(label, None, spec, reserved.clone()));
+            sources.push(Self::new(
+                label,
+                None,
+                spec,
+                section.listing_fields.clone(),
+                reserved.clone(),
+            ));
         }
         let mut named: Vec<_> = config.providers.iter().collect();
         named.sort_by_key(|(name, _)| name.as_str());
@@ -54,6 +61,7 @@ impl ModelSource {
                     name.clone(),
                     Some(name.clone()),
                     spec,
+                    section.listing_fields.clone(),
                     Vec::new(),
                 ));
             }
@@ -65,6 +73,7 @@ impl ModelSource {
         label: String,
         prefix: Option<String>,
         spec: ProviderSpec,
+        listing_fields: Option<std::collections::BTreeMap<String, String>>,
         reserved: Vec<String>,
     ) -> Self {
         Self {
@@ -73,6 +82,7 @@ impl ModelSource {
             kind: spec.kind,
             base_url: spec.base_url,
             api_key: spec.api_key,
+            listing_fields,
             reserved,
         }
     }
@@ -92,7 +102,7 @@ impl ModelSource {
 #[derive(Debug)]
 enum Fetch {
     Loading(oneshot::Receiver<Listing>),
-    Loaded(Vec<String>),
+    Loaded(Vec<crate::model::list::ListedModel>),
     Failed(String),
 }
 
@@ -179,11 +189,22 @@ impl ModelPicker {
                 let fetch = match &runtime {
                     Some(rt) => {
                         let (tx, rx) = oneshot::channel();
-                        let (kind, url, key) =
-                            (source.kind, source.base_url.clone(), source.api_key.clone());
+                        let (kind, url, key, fields) = (
+                            source.kind,
+                            source.base_url.clone(),
+                            source.api_key.clone(),
+                            source.listing_fields.clone(),
+                        );
                         rt.spawn(async move {
-                            let _ =
-                                tx.send(crate::model::list::list_models(kind, &url, &key).await);
+                            let _ = tx.send(
+                                crate::model::list::list_model_entries(
+                                    kind,
+                                    &url,
+                                    &key,
+                                    fields.as_ref(),
+                                )
+                                .await,
+                            );
                         });
                         Fetch::Loading(rx)
                     }
@@ -229,13 +250,13 @@ impl ModelPicker {
             .sources
             .iter()
             .flat_map(|s| match &s.fetch {
-                Fetch::Loaded(ids) => ids
+                Fetch::Loaded(entries) => entries
                     .iter()
-                    .filter_map(|id| {
+                    .filter_map(|entry| {
                         Some(Choice {
                             provider: s.source.label.clone(),
-                            id: id.clone(),
-                            name: s.source.model_name(id)?,
+                            id: entry.id.clone(),
+                            name: s.source.model_name(&entry.id)?,
                         })
                     })
                     .collect(),
@@ -459,9 +480,17 @@ mod tests {
                     kind: ProviderKind::OpenAICompatible,
                     base_url: String::new(),
                     api_key: String::new(),
+                    listing_fields: None,
                     reserved: reserved.iter().map(|r| r.to_string()).collect(),
                 },
-                fetch: Fetch::Loaded(ids.into_iter().map(str::to_string).collect()),
+                fetch: Fetch::Loaded(
+                    ids.into_iter()
+                        .map(|id| crate::model::list::ListedModel {
+                            id: id.to_string(),
+                            ..Default::default()
+                        })
+                        .collect(),
+                ),
             })
             .collect();
         picker.rebuild();

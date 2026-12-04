@@ -227,7 +227,7 @@ pub fn resolve_secret(value: &str) -> Result<String, String> {
 
 /// Whether `name` is a model whose capabilities okeanos already knows: a few built-in
 /// names or anything in the model catalog (bundled snapshot plus the refreshed cache).
-/// Other models must declare `[model.capabilities]`.
+/// Other models must have context size and tool support from a listing or config.
 pub fn is_known_model(name: &str) -> bool {
     matches!(
         name,
@@ -423,15 +423,14 @@ pub struct ModelSection {
     pub catalog_refresh: Option<bool>,
     pub edit_format: Option<String>,
     pub skills_dir: Option<PathBuf>,
-    /// Explicit model capabilities override (required for local/self-hosted models).
-    /// If not provided, capabilities are inferred from known model names.
+    /// Explicit model capability overrides. Required context and tool support can
+    /// also come from the provider listing or `[models."<id>"]`.
     #[serde(default)]
     pub capabilities: Option<ModelCapabilitiesSection>,
 }
 
-/// Explicit model capabilities declaration for local/self-hosted models.
-/// Required for models not in the known providers table.
-/// Fail closed if required capabilities are missing for self-hosted models.
+/// Explicit model capability declaration. Context size and tool support are required
+/// across all sources; other fields default conservatively when unknown.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ModelCapabilitiesSection {
     /// Model supports native JSON function calling.
@@ -470,6 +469,9 @@ pub struct ProviderSection {
     /// OpenAI-compatible request-body template; `{level}` is substituted at runtime.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_body: Option<toml::Value>,
+    /// Provider-specific field paths in its model-list response.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub listing_fields: Option<std::collections::BTreeMap<String, String>>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -571,6 +573,11 @@ pub struct ModelOverride {
     pub edit_format: Option<String>,
     pub temperature: Option<f64>,
     pub tool_output_cap: Option<usize>,
+    pub max_context: Option<usize>,
+    pub max_output: Option<usize>,
+    pub tool_calling: Option<bool>,
+    pub vision: Option<bool>,
+    pub thinking: Option<bool>,
     /// Estimated USD per million uncached input tokens.
     pub input_per_million: Option<f64>,
     /// Estimated USD per million output tokens.
@@ -917,6 +924,16 @@ impl Config {
         }
 
         for (model_name, model) in &self.models {
+            for (field, value) in [
+                ("max_context", model.max_context),
+                ("max_output", model.max_output),
+            ] {
+                if value == Some(0) {
+                    return Err(ConfigError::Validation {
+                        message: format!("models.{model_name}.{field} must be > 0"),
+                    });
+                }
+            }
             for (field, rate) in [
                 ("input_per_million", model.input_per_million),
                 ("output_per_million", model.output_per_million),
@@ -941,58 +958,11 @@ impl Config {
 
         // Validate model section
         if let Some(model) = &self.model {
-            // A model that isn't recognised needs explicit capabilities (never guessed).
-            let is_known_model = model.name.as_ref().is_some_and(|n| {
-                is_known_model(n) || is_known_model(&crate::model::registry::resolve(self, n).1)
-            });
-
-            if model.name.is_some() && !is_known_model {
-                // For unknown/local models (explicitly named but not recognized), require explicit capabilities
-                if model.capabilities.is_none() {
+            if let Some(caps) = &model.capabilities {
+                if caps.max_context == Some(0) || caps.max_output == Some(0) {
                     return Err(ConfigError::Validation {
-                        message:
-                            "model.capabilities must be explicitly set for local/self-hosted models"
-                                .to_string(),
-                    });
-                }
-
-                let caps = model.capabilities.as_ref().unwrap();
-
-                if caps.tool_calling.is_none() {
-                    return Err(ConfigError::Validation {
-                        message: "model.capabilities.tool_calling must be explicitly set for local/self-hosted models"
+                        message: "model.capabilities.max_context and max_output must be > 0"
                             .to_string(),
-                    });
-                }
-                if caps.structured_output.is_none() {
-                    return Err(ConfigError::Validation {
-                        message: "model.capabilities.structured_output must be explicitly set for local/self-hosted models"
-                            .to_string(),
-                    });
-                }
-                if caps.thinking.is_none() {
-                    return Err(ConfigError::Validation {
-                        message: "model.capabilities.thinking must be explicitly set for local/self-hosted models"
-                            .to_string(),
-                    });
-                }
-                // Check max_context from capabilities section or model section
-                let max_context = caps.max_context.or(model.max_context);
-                if max_context.is_none() || max_context.unwrap_or(0) == 0 {
-                    return Err(ConfigError::Validation {
-                        message: "model.capabilities.max_context (or model.max_context) must be explicitly set and > 0 for local/self-hosted models".to_string(),
-                    });
-                }
-                // Check max_output from capabilities section or model section
-                let max_output = caps.max_output.or(model.max_output);
-                if max_output.is_none() || max_output.unwrap_or(0) == 0 {
-                    return Err(ConfigError::Validation {
-                        message: "model.capabilities.max_output (or model.max_output) must be explicitly set and > 0 for local/self-hosted models".to_string(),
-                    });
-                }
-                if caps.temperature_supported.is_none() {
-                    return Err(ConfigError::Validation {
-                        message: "model.capabilities.temperature_supported must be explicitly set for local/self-hosted models".to_string(),
                     });
                 }
                 if let Some(t) = &caps.tier
@@ -1004,7 +974,6 @@ impl Config {
                         ),
                     });
                 }
-                // Validate edit_format in capabilities section
                 if let Some(ef) = &caps.edit_format
                     && !matches!(ef.as_str(), "diff" | "whole_file" | "str_replace")
                 {
@@ -1034,6 +1003,20 @@ impl Config {
                     ),
                 });
             }
+            if let Some(name) = model.name.as_deref() {
+                let missing = self.missing_required_model_capabilities(name);
+                if let Some(field) = missing.first() {
+                    let (key, example) = match *field {
+                        "context size" => ("max_context", "32768"),
+                        _ => ("tool_calling", "false"),
+                    };
+                    return Err(ConfigError::Validation {
+                        message: format!(
+                            "model '{name}' is missing {field}; declare it under [models.\"{name}\"] with {key} = {example}"
+                        ),
+                    });
+                }
+            }
         }
 
         // Validate provider section
@@ -1056,6 +1039,31 @@ impl Config {
                     return Err(ConfigError::Validation {
                         message: format!("{label}.reasoning_body must be a table"),
                     });
+                }
+            }
+            if let Some(fields) = &section.listing_fields {
+                for (field, path) in fields {
+                    if !matches!(
+                        field.as_str(),
+                        "context"
+                            | "max_context"
+                            | "max_output"
+                            | "tool_calling"
+                            | "vision"
+                            | "thinking"
+                            | "reasoning"
+                            | "input_per_million"
+                            | "output_per_million"
+                            | "cache_read_per_million"
+                            | "cache_write_per_million"
+                    ) || path.trim().is_empty()
+                    {
+                        return Err(ConfigError::Validation {
+                            message: format!(
+                                "{label}.listing_fields.{field} must name a supported field and a non-empty response path"
+                            ),
+                        });
+                    }
                 }
             }
             if let Some(kind) = &section.kind
@@ -1361,27 +1369,75 @@ impl Config {
         self.build_capabilities(classification)
     }
 
-    /// Layering: tier defaults < bundled catalog < explicit config overrides
-    /// < `[models."<id>"]` overrides. CLI flags are applied by the caller.
+    /// Layering: tier defaults < bundled catalog < provider listing <
+    /// `[model.capabilities]` < `[models."<id>"]`. CLI flags are applied by the caller.
     fn build_capabilities(
         &self,
         classification: Option<crate::model::ModelClassification>,
     ) -> ModelCapabilities {
         let mut caps = self.build_capabilities_base(classification);
-        if let Some(name) = self.model.as_ref().and_then(|m| m.name.as_deref())
-            && let Some((_, o)) = self.model_override(name)
-        {
-            if let Some(t) = o.tier.as_deref().and_then(|t| t.parse::<ModelTier>().ok()) {
-                caps.tier = t;
-                if o.edit_format.is_none() {
-                    caps.edit_format = EditFormat::default_for_tier(t);
+        if let Some(name) = self.model.as_ref().and_then(|m| m.name.as_deref()) {
+            if let Some((_, o)) = self.model_override(name) {
+                if let Some(t) = o.tier.as_deref().and_then(|t| t.parse::<ModelTier>().ok()) {
+                    caps.tier = t;
+                    if o.edit_format.is_none() {
+                        caps.edit_format = EditFormat::default_for_tier(t);
+                    }
+                }
+                if let Some(ef) = o.edit_format.as_deref().and_then(|e| e.parse().ok()) {
+                    caps.edit_format = ef;
+                }
+                if let Some(v) = o.max_context {
+                    caps.max_context = v;
+                }
+                if let Some(v) = o.max_output {
+                    caps.max_output = v;
+                }
+                if let Some(v) = o.tool_calling {
+                    caps.tool_calling = v;
+                }
+                if let Some(v) = o.vision {
+                    caps.vision = v;
+                }
+                if let Some(v) = o.thinking {
+                    caps.thinking = v;
+                }
+                if o.native_tools == Some(false) {
+                    caps.tool_calling = false;
                 }
             }
-            if let Some(ef) = o.edit_format.as_deref().and_then(|e| e.parse().ok()) {
-                caps.edit_format = ef;
-            }
-            if o.native_tools == Some(false) {
-                caps.tool_calling = false;
+            if !self.has_explicit_tier(name) {
+                let (_, model_id) = crate::model::registry::resolve(self, name);
+                let listed_rate = self
+                    .provider_section_for_model(name)
+                    .and_then(|provider| {
+                        let kind =
+                            crate::model::registry::ProviderKind::parse(provider.kind.as_deref());
+                        let base = provider
+                            .base_url
+                            .as_deref()
+                            .unwrap_or_else(|| kind.default_base_url());
+                        crate::model::list::cached_entry(base, &model_id)
+                    })
+                    .and_then(|entry| entry.output_per_million);
+                let catalog_rate = crate::model::catalog::pricing(&model_id)
+                    .map(|pricing| pricing.output_per_million);
+                let configured_rate = self
+                    .model_override(name)
+                    .and_then(|(_, value)| value.output_per_million);
+                let output_rate = configured_rate
+                    .or(listed_rate)
+                    .or(catalog_rate)
+                    .unwrap_or(0.0);
+                let tier = crate::model::catalog::tier_for_capabilities(
+                    caps.max_context,
+                    caps.tool_calling,
+                    output_rate,
+                );
+                if caps.edit_format == EditFormat::default_for_tier(caps.tier) {
+                    caps.edit_format = EditFormat::default_for_tier(tier);
+                }
+                caps.tier = tier;
             }
         }
         caps
@@ -1420,6 +1476,63 @@ impl Config {
             .map(|(k, v)| (k.as_str(), v))
     }
 
+    pub fn missing_required_model_capabilities(&self, name: &str) -> Vec<&'static str> {
+        let (_, model_id) = crate::model::registry::resolve(self, name);
+        let section = self.provider_section_for_model(name);
+        let listed = section.and_then(|provider| {
+            let kind = crate::model::registry::ProviderKind::parse(provider.kind.as_deref());
+            let base = provider
+                .base_url
+                .as_deref()
+                .unwrap_or_else(|| kind.default_base_url());
+            crate::model::list::cached_entry(base, &model_id)
+        });
+        let catalog = crate::model::catalog::lookup(&model_id);
+        let bundled_known = is_known_model(name) || is_known_model(&model_id);
+        let explicit = self
+            .model
+            .as_ref()
+            .and_then(|model| model.capabilities.as_ref());
+        let override_ = self.model_override(name).map(|(_, value)| value);
+        let section_model = self.model.as_ref();
+
+        let context_known = bundled_known
+            || catalog.is_some_and(|entry| entry.context > 0)
+            || listed.as_ref().and_then(|entry| entry.context).is_some()
+            || explicit
+                .and_then(|caps| caps.max_context)
+                .is_some_and(|v| v > 0)
+            || section_model
+                .and_then(|model| model.max_context)
+                .is_some_and(|v| v > 0)
+            || override_
+                .and_then(|value| value.max_context)
+                .is_some_and(|v| v > 0);
+        let tools_known = bundled_known
+            || catalog.is_some()
+            || listed
+                .as_ref()
+                .and_then(|entry| entry.tool_calling)
+                .is_some()
+            || explicit.and_then(|caps| caps.tool_calling).is_some()
+            || override_.and_then(|value| value.tool_calling).is_some();
+
+        let mut missing = Vec::new();
+        if !context_known {
+            missing.push("context size");
+        }
+        if !tools_known {
+            missing.push("tool support");
+        }
+        missing
+    }
+
+    fn provider_section_for_model(&self, name: &str) -> Option<&ProviderSection> {
+        name.split_once('/')
+            .and_then(|(provider, _)| self.providers.get(provider))
+            .or(self.provider.as_ref())
+    }
+
     /// Provider-specific request-body template for the selected model.
     pub fn reasoning_body_for_model(&self, name: &str) -> Option<serde_json::Value> {
         let section = name
@@ -1432,8 +1545,7 @@ impl Config {
             .and_then(|value| serde_json::to_value(value).ok())
     }
 
-    /// Layering: tier defaults < bundled catalog < explicit config overrides.
-    /// Explicit `max_context`/`max_output`/`edit_format` always win.
+    /// Layering: tier defaults < catalog < provider listing < model settings.
     fn build_capabilities_base(
         &self,
         classification: Option<crate::model::ModelClassification>,
@@ -1451,11 +1563,19 @@ impl Config {
             return caps;
         };
 
-        if model.capabilities.is_none()
-            && let Some(name) = &model.name
-        {
+        if let Some(name) = &model.name {
             let model_id = crate::model::registry::resolve(self, name).1;
-            if let Some(entry) = crate::model::catalog::lookup(&model_id) {
+            let catalog_entry = crate::model::catalog::lookup(&model_id);
+            let provider_section = self.provider_section_for_model(name);
+            let listed_entry = provider_section.and_then(|provider| {
+                let kind = crate::model::registry::ProviderKind::parse(provider.kind.as_deref());
+                let base = provider
+                    .base_url
+                    .as_deref()
+                    .unwrap_or_else(|| kind.default_base_url());
+                crate::model::list::cached_entry(base, &model_id)
+            });
+            if let Some(entry) = catalog_entry {
                 caps.max_context = entry.context;
                 caps.max_output = entry.max_output;
                 caps.tool_calling = entry.tool_calling;
@@ -1466,6 +1586,39 @@ impl Config {
             {
                 // Unknown model: never assume a reasoning channel exists.
                 caps.thinking = false;
+            }
+            if let Some(entry) = listed_entry {
+                if let Some(v) = entry.context {
+                    caps.max_context = v;
+                }
+                if let Some(v) = entry.max_output {
+                    caps.max_output = v;
+                }
+                if let Some(v) = entry.tool_calling {
+                    caps.tool_calling = v;
+                }
+                if let Some(v) = entry.reasoning {
+                    caps.thinking = v;
+                }
+                if let Some(v) = entry.vision {
+                    caps.vision = v;
+                }
+                if explicit_tier.is_none() {
+                    let output_price = entry
+                        .output_per_million
+                        .or_else(|| {
+                            catalog_entry
+                                .and_then(|catalog| catalog.pricing())
+                                .map(|p| p.output_per_million)
+                        })
+                        .unwrap_or(0.0);
+                    caps.tier = crate::model::catalog::tier_for_capabilities(
+                        caps.max_context,
+                        caps.tool_calling,
+                        output_price,
+                    );
+                    caps.edit_format = EditFormat::default_for_tier(caps.tier);
+                }
             }
         }
 
@@ -1608,6 +1761,33 @@ mod tests {
             std::fs::create_dir_all(parent).expect("failed to create test parent dir");
         }
         std::fs::write(path, content).expect("failed to write test file");
+    }
+
+    #[test]
+    fn per_model_capabilities_override_model_capabilities() {
+        let config: Config = toml::from_str(
+            r#"
+[model]
+name = "gateway-model"
+[model.capabilities]
+max_context = 40000
+tool_calling = false
+vision = false
+thinking = false
+[models."gateway-model"]
+max_context = 64000
+tool_calling = true
+vision = true
+thinking = true
+"#,
+        )
+        .unwrap();
+        config.validate().unwrap();
+        let capabilities = config.to_model_capabilities(None);
+        assert_eq!(capabilities.max_context, 64_000);
+        assert!(capabilities.tool_calling);
+        assert!(capabilities.vision);
+        assert!(capabilities.thinking);
     }
 
     #[test]
@@ -2347,10 +2527,7 @@ tier = "small"
             );
             let config = Config::load_from_raw(None, Some(&path)).expect("load_raw should succeed");
             let err = config.validate().unwrap_err();
-            assert!(
-                err.to_string()
-                    .contains("model.capabilities must be explicitly set")
-            );
+            assert!(err.to_string().contains("is missing context size"));
         }
 
         #[test]
@@ -2370,10 +2547,7 @@ tool_calling = false
             );
             let config = Config::load_from_raw(None, Some(&path)).expect("load_raw should succeed");
             let err = config.validate().unwrap_err();
-            assert!(
-                err.to_string()
-                    .contains("model.capabilities.structured_output must be explicitly set")
-            );
+            assert!(err.to_string().contains("is missing context size"));
         }
 
         #[test]

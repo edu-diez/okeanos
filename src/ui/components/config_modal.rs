@@ -132,7 +132,7 @@ enum ModelList {
     /// Nothing requested yet.
     Idle,
     Loading,
-    Loaded(Vec<String>),
+    Loaded(Vec<crate::model::list::ListedModel>),
     Failed(String),
 }
 
@@ -151,7 +151,9 @@ pub struct ConfigModal {
     result_tx: Option<tokio::sync::mpsc::Sender<ConfigModalResult>>,
     inner_area: std::cell::Cell<RRect>,
     models: ModelList,
-    models_rx: Option<tokio::sync::oneshot::Receiver<Result<Vec<String>, String>>>,
+    models_rx: Option<
+        tokio::sync::oneshot::Receiver<Result<Vec<crate::model::list::ListedModel>, String>>,
+    >,
     /// Provider/URL/key the current `models` were requested for, to avoid refetching.
     models_for: Option<String>,
     /// Highlighted row in the filtered list; `None` means "use what is typed".
@@ -258,7 +260,9 @@ impl ConfigModal {
         let wire = crate::model::registry::ProviderKind::parse(Some(kind.config_kind()));
         let (tx, rx) = tokio::sync::oneshot::channel();
         runtime.spawn(async move {
-            let _ = tx.send(crate::model::list::list_models(wire, &base_url, &api_key).await);
+            let _ = tx.send(
+                crate::model::list::list_model_entries(wire, &base_url, &api_key, None).await,
+            );
         });
         self.models = ModelList::Loading;
         self.models_rx = Some(rx);
@@ -273,7 +277,7 @@ impl ConfigModal {
         match rx.try_recv() {
             Ok(result) => {
                 self.models = match result {
-                    Ok(ids) => ModelList::Loaded(ids),
+                    Ok(entries) => ModelList::Loaded(entries),
                     Err(e) => ModelList::Failed(e),
                 };
                 self.models_rx = None;
@@ -289,9 +293,28 @@ impl ConfigModal {
     /// Positions in the loaded list that match what is typed in the model field.
     fn filtered_models(&self) -> Vec<usize> {
         match &self.models {
-            ModelList::Loaded(ids) => crate::model::list::filter_models(ids, &self.form.model),
+            ModelList::Loaded(entries) => {
+                let ids: Vec<String> = entries.iter().map(|entry| entry.id.clone()).collect();
+                crate::model::list::filter_models(&ids, &self.form.model)
+            }
             _ => Vec::new(),
         }
+    }
+
+    fn selected_listing(&self) -> Option<&crate::model::list::ListedModel> {
+        let ModelList::Loaded(entries) = &self.models else {
+            return None;
+        };
+        entries
+            .iter()
+            .find(|entry| entry.id.eq_ignore_ascii_case(self.form.model.trim()))
+    }
+
+    fn model_is_capable(&self) -> bool {
+        crate::config::is_known_model(self.form.model.trim())
+            || self
+                .selected_listing()
+                .is_some_and(|entry| entry.context.is_some() && entry.tool_calling.is_some())
     }
 
     /// Move the highlight by `delta` rows. Moving up from the first row returns to
@@ -315,10 +338,10 @@ impl ConfigModal {
 
     /// Copy the highlighted list entry into the model field.
     fn accept_highlighted_model(&mut self) {
-        if let (ModelList::Loaded(ids), Some(h)) = (&self.models, self.model_highlight)
+        if let (ModelList::Loaded(entries), Some(h)) = (&self.models, self.model_highlight)
             && let Some(&i) = self.filtered_models().get(h)
         {
-            self.form.model = ids[i].clone();
+            self.form.model = entries[i].id.clone();
         }
         self.model_highlight = None;
     }
@@ -591,7 +614,7 @@ impl ConfigModal {
             self.error = Some("Cannot locate your home directory for the config file.".into());
             return;
         };
-        if let Err(e) = write_config_file(&path, &self.form) {
+        if let Err(e) = write_config_file(&path, &self.form, self.selected_listing()) {
             // Stay on the confirm step so the user can read why and retry or abort.
             self.error = Some(e);
             return;
@@ -840,18 +863,18 @@ impl ConfigModal {
                 format!("Couldn't list models: {e}. Type the name instead."),
                 self.theme.style(SemanticRole::Warn),
             )),
-            ModelList::Loaded(ids) => {
+            ModelList::Loaded(entries) => {
                 let matches = self.filtered_models();
                 let text = if matches.is_empty() {
                     format!(
                         "{} models, none match. Enter uses what you typed.",
-                        ids.len()
+                        entries.len()
                     )
                 } else {
                     format!(
                         "{} of {} models · ↑/↓ choose, Enter confirm, type to filter",
                         matches.len(),
-                        ids.len()
+                        entries.len()
                     )
                 };
                 // Keep the highlighted row on screen.
@@ -868,7 +891,7 @@ impl ConfigModal {
                         self.theme.style(SemanticRole::CanvasFg)
                     };
                     list_rows.push(Line::from(vec![Span::styled(
-                        format!("{}{}", if selected { "▸ " } else { "  " }, ids[i]),
+                        format!("{}{}", if selected { "▸ " } else { "  " }, entries[i].id),
                         style,
                     )]));
                 }
@@ -957,10 +980,27 @@ impl ConfigModal {
             format!("Saved to {target} (applies to every project)."),
             self.theme.style(SemanticRole::CanvasMuted),
         )]));
-        if !crate::config::is_known_model(self.form.model.trim()) {
+        if !self.model_is_capable() {
             lines.push(Line::from(vec![Span::styled(
                 "Unknown model: saving cautious [model.capabilities] (edit the file to change).",
                 self.theme.style(SemanticRole::Warn),
+            )]));
+        } else if self
+            .selected_listing()
+            .is_some_and(|entry| entry.context.is_some() && entry.tool_calling.is_some())
+        {
+            lines.push(Line::from(vec![Span::styled(
+                "Capabilities source: provider model listing.",
+                self.theme.style(SemanticRole::CanvasMuted),
+            )]));
+        } else if crate::config::is_known_model(self.form.model.trim()) {
+            lines.push(Line::from(vec![Span::styled(
+                if self.selected_listing().is_some() {
+                    "Capabilities sources: model catalog and provider listing."
+                } else {
+                    "Capabilities source: model catalog."
+                },
+                self.theme.style(SemanticRole::CanvasMuted),
             )]));
         }
         if let Some(error) = &self.error {
@@ -991,7 +1031,11 @@ fn user_config_path() -> Option<PathBuf> {
 }
 
 /// Merge the form into `root`, leaving every other setting alone.
-fn apply_form(root: &mut toml::Table, form: &ConfigFormData) {
+fn apply_form(
+    root: &mut toml::Table,
+    form: &ConfigFormData,
+    listed: Option<&crate::model::list::ListedModel>,
+) {
     fn table<'a>(root: &'a mut toml::Table, key: &str) -> &'a mut toml::Table {
         let entry = root
             .entry(key)
@@ -1009,17 +1053,36 @@ fn apply_form(root: &mut toml::Table, form: &ConfigFormData) {
     let model = table(root, "model");
     let name = form.model.trim();
     model.insert("name".into(), name.to_string().into());
-    if !crate::config::is_known_model(name) {
+    let listing_has_required =
+        listed.is_some_and(|entry| entry.context.is_some() && entry.tool_calling.is_some());
+    if !crate::config::is_known_model(name) && !listing_has_required {
         // okeanos never guesses a self-hosted model's abilities, so a model it can't
         // look up must declare them. Start conservative; the file is meant to be edited.
         let caps = table(model, "capabilities");
+        let context = listed
+            .and_then(|entry| entry.context)
+            .map(|value| toml::Value::Integer(value as i64))
+            .unwrap_or(toml::Value::Integer(32_768));
+        let tools = listed
+            .and_then(|entry| entry.tool_calling)
+            .map(toml::Value::Boolean)
+            .unwrap_or(toml::Value::Boolean(false));
         for (key, value) in [
-            ("tool_calling", toml::Value::Boolean(false)),
+            ("tool_calling", tools),
             ("structured_output", toml::Value::Boolean(false)),
-            ("thinking", toml::Value::Boolean(false)),
+            (
+                "thinking",
+                toml::Value::Boolean(listed.and_then(|entry| entry.reasoning).unwrap_or(false)),
+            ),
             ("temperature_supported", toml::Value::Boolean(true)),
-            ("max_context", toml::Value::Integer(32_768)),
-            ("max_output", toml::Value::Integer(4_096)),
+            ("max_context", context),
+            (
+                "max_output",
+                listed
+                    .and_then(|entry| entry.max_output)
+                    .map(|value| toml::Value::Integer(value as i64))
+                    .unwrap_or(toml::Value::Integer(4_096)),
+            ),
             ("tier", toml::Value::String("small".into())),
         ] {
             caps.entry(key).or_insert(value);
@@ -1045,7 +1108,11 @@ fn apply_form(root: &mut toml::Table, form: &ConfigFormData) {
 /// Write the form into the config at `path`, creating it (and its directory) if needed.
 /// An existing file is merged, not replaced, and copied to `<path>.bak` first. Invalid
 /// TOML in an existing file is an error rather than something to overwrite.
-fn write_config_file(path: &std::path::Path, form: &ConfigFormData) -> Result<(), String> {
+fn write_config_file(
+    path: &std::path::Path,
+    form: &ConfigFormData,
+    listed: Option<&crate::model::list::ListedModel>,
+) -> Result<(), String> {
     use std::io::Write;
 
     let (mut root, existed) = match std::fs::read_to_string(path) {
@@ -1061,7 +1128,7 @@ fn write_config_file(path: &std::path::Path, form: &ConfigFormData) -> Result<()
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => (toml::Table::new(), false),
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     };
-    apply_form(&mut root, form);
+    apply_form(&mut root, form, listed);
 
     let mut out = String::new();
     if !existed {
@@ -1160,7 +1227,14 @@ mod tests {
         let mut modal = ConfigModal::new(test_theme());
         modal.show();
         modal.step = ConfigStep::Model;
-        modal.models = ModelList::Loaded(ids.iter().map(|s| s.to_string()).collect());
+        modal.models = ModelList::Loaded(
+            ids.iter()
+                .map(|s| crate::model::list::ListedModel {
+                    id: s.to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+        );
         modal
     }
 
@@ -1310,7 +1384,15 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
         match &modal.models {
-            ModelList::Loaded(ids) => assert_eq!(ids, &["alpha", "zeta"]),
+            ModelList::Loaded(entries) => {
+                assert_eq!(
+                    entries
+                        .iter()
+                        .map(|entry| entry.id.as_str())
+                        .collect::<Vec<_>>(),
+                    ["alpha", "zeta"]
+                )
+            }
             other => panic!("expected a loaded list, got {other:?}"),
         }
     }
@@ -1349,7 +1431,12 @@ mod tests {
     fn test_write_config_creates_file_that_loads_as_config() {
         let (path, dir) = temp_config();
         // Quotes and backslashes in the key must survive.
-        write_config_file(&path, &form(ProviderKind::OpenAICompatible, r#"sk-"a\b"#)).unwrap();
+        write_config_file(
+            &path,
+            &form(ProviderKind::OpenAICompatible, r#"sk-"a\b"#),
+            None,
+        )
+        .unwrap();
 
         let config = crate::config::Config::load_from_raw(Some(&path), None).unwrap();
         // The saved file must pass validation, or the app can't start with it.
@@ -1369,7 +1456,7 @@ mod tests {
         let original = "[ui]\ntheme = \"light\"\n\n[model]\nname = \"old\"\ntier = \"small\"\n";
         std::fs::write(&path, original).unwrap();
 
-        write_config_file(&path, &form(ProviderKind::Anthropic, "sk-ant")).unwrap();
+        write_config_file(&path, &form(ProviderKind::Anthropic, "sk-ant"), None).unwrap();
 
         let merged: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
         assert_eq!(merged["ui"]["theme"].as_str(), Some("light"));
@@ -1389,7 +1476,7 @@ mod tests {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, "this is = = not toml").unwrap();
 
-        let err = write_config_file(&path, &form(ProviderKind::OpenRouter, "k")).unwrap_err();
+        let err = write_config_file(&path, &form(ProviderKind::OpenRouter, "k"), None).unwrap_err();
         assert!(err.contains("not valid TOML"), "{err}");
         assert_eq!(
             std::fs::read_to_string(&path).unwrap(),
@@ -1403,7 +1490,7 @@ mod tests {
         let mut root = toml::Table::new();
         let mut known = form(ProviderKind::OpenAI, "k");
         known.model = "gpt-4o".into();
-        apply_form(&mut root, &known);
+        apply_form(&mut root, &known, None);
         assert!(
             root["model"]
                 .as_table()
@@ -1417,16 +1504,59 @@ mod tests {
     #[test]
     fn test_unknown_model_declares_cautious_capabilities() {
         let mut root = toml::Table::new();
-        apply_form(&mut root, &form(ProviderKind::OpenAICompatible, "k"));
+        apply_form(&mut root, &form(ProviderKind::OpenAICompatible, "k"), None);
         let caps = root["model"]["capabilities"].as_table().unwrap();
         assert_eq!(caps["tool_calling"].as_bool(), Some(false));
         assert_eq!(caps["tier"].as_str(), Some("small"));
     }
 
     #[test]
+    fn test_listing_capabilities_prevent_setup_fallbacks() {
+        let mut root = toml::Table::new();
+        let listed = crate::model::list::ListedModel {
+            id: "my-model".into(),
+            context: Some(64_000),
+            tool_calling: Some(true),
+            ..Default::default()
+        };
+        apply_form(
+            &mut root,
+            &form(ProviderKind::OpenAICompatible, "k"),
+            Some(&listed),
+        );
+        assert!(
+            root["model"]
+                .as_table()
+                .unwrap()
+                .get("capabilities")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn test_partial_listing_uses_cautious_values_only_for_missing_fields() {
+        let mut root = toml::Table::new();
+        let listed = crate::model::list::ListedModel {
+            id: "my-model".into(),
+            context: Some(64_000),
+            max_output: Some(8_000),
+            ..Default::default()
+        };
+        apply_form(
+            &mut root,
+            &form(ProviderKind::OpenAICompatible, "k"),
+            Some(&listed),
+        );
+        let caps = root["model"]["capabilities"].as_table().unwrap();
+        assert_eq!(caps["max_context"].as_integer(), Some(64_000));
+        assert_eq!(caps["max_output"].as_integer(), Some(8_000));
+        assert_eq!(caps["tool_calling"].as_bool(), Some(false));
+    }
+
+    #[test]
     fn test_ollama_without_key_still_counts_as_configured() {
         let mut root = toml::Table::new();
-        apply_form(&mut root, &form(ProviderKind::Ollama, ""));
+        apply_form(&mut root, &form(ProviderKind::Ollama, ""), None);
         assert_eq!(root["provider"]["api_key"].as_str(), Some("ollama"));
     }
 

@@ -22,15 +22,16 @@ pub(crate) async fn run_with_prompt(cli: &Cli, prompt: Option<String>) -> anyhow
     if handle_untrusted_project(cli, &config) {
         config = Config::load_raw(cli.root.as_deref()).context("failed to load configuration")?;
     }
+    let refresh = config
+        .model
+        .as_ref()
+        .and_then(|model| model.catalog_refresh)
+        .unwrap_or(true);
+    okeanos::model::list::prepare_startup(&config, refresh).await;
     config
         .validate()
         .context("configuration validation failed")?;
     tracing::info!("configuration loaded");
-    let refresh = config
-        .model
-        .as_ref()
-        .and_then(|m| m.catalog_refresh)
-        .unwrap_or(true);
     if refresh && std::env::var_os("OKEANOS_OFFLINE").is_none() {
         okeanos::model::catalog::spawn_background_refresh();
     }

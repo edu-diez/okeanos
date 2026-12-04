@@ -360,20 +360,20 @@ Implemented in v0.44.0. Requirement: FR-83 in [product-spec.md](design/product-s
 
 Reasoning selection is session-only and never persisted to config. `default` means no reasoning parameter. No dependency was added, and the harness dependency boundary is unchanged.
 
-## Planned: capabilities from the model listing (M54)
+## Capabilities from the model listing (M54)
 
-Implementation map, not shipped behaviour. Requirement: FR-84 in [product-spec.md](design/product-spec.md); scope in [roadmap.md](roadmap.md#planned-capabilities-from-the-providers-model-listing-m54).
+Requirement: FR-84 in [product-spec.md](design/product-spec.md); milestone notes in [roadmap.md](roadmap.md#shipped-capabilities-from-the-providers-model-listing-m54).
 
 | Concern | Where |
 |---|---|
-| Listing with metadata | `src/model/list.rs`: `list_models` returns entries with optional metadata instead of bare ids; `parse_model_ids` keeps working on top of it so existing callers and tests stay valid |
-| Per-provider parsers and the generic reader | `src/model/list.rs` (one parse function per `ProviderKind`, plus the field-alias reader and `listing_fields`); output reuses `CatalogEntry`, so `tier()` and pricing logic are shared |
-| Listing cache | `src/model/catalog.rs` gains a sibling cache (same refresh/offline rules, one file per hashed base URL); no keys stored |
-| Layering | `Config::build_capabilities_base` in `src/config/mod.rs`: tier defaults < catalog < listing < `[model.capabilities]` < `[models."<id>"]`; `is_known_model` becomes a "capabilities resolvable" check that reports the missing field |
-| Runtime switch | `switch_model` in `src/modes/interactive.rs` uses the same resolver instead of `is_known_model`; the picker (`src/ui/components/model_picker.rs`) drops non-chat entries |
-| Prices | `ConfiguredPricingProvider` in `src/wiring.rs` looks up listing prices before catalog prices, keyed by provider and model |
+| Listing with metadata | `src/model/list.rs`: `list_model_entries` keeps optional metadata; `parse_model_ids` remains as the id-only compatibility API |
+| Provider parsers | `src/model/list.rs`: OpenRouter, Anthropic and Google shapes plus common OpenAI-compatible aliases and configurable `listing_fields`; `ListedModel` keeps absent values distinct from false/zero |
+| Per-provider cache | `src/model/list.rs`: one file per hashed normalized base URL under `<cache dir>/okeanos/listings/`; API keys are neither stored nor included in the hash; stale entries refresh asynchronously |
+| Layering | `Config::build_capabilities_base` in `src/config/mod.rs`: tier defaults < catalog < listing < `[model.capabilities]`/model limits < `[models."<id>"]`; required context/tool fields fail closed |
+| Runtime switch | `switch_model` in `src/modes/interactive.rs` uses the required-capability resolver; the picker (`src/ui/components/model_picker.rs`) excludes non-chat entries and refreshes the cache |
+| Prices | `ConfiguredPricingProvider` in `src/wiring.rs` overlays provider-specific listing prices above catalog prices and below `[models."<id>"]` rates |
 
-The harness `lib` still never depends on `ui`, `headless` or `cli`, and no dependency is added. A gateway with unusual field names is handled by `listing_fields`, so it needs a config edit and no code. The listing is untrusted input: values are validated and clamped before they become capabilities.
+The harness `lib` still never depends on `ui`, `headless` or `cli`, and no dependency is added. A gateway with unusual field names is handled by `listing_fields`, so it needs a config edit and no code. Listings are untrusted: invalid integers, booleans and prices remain unknown, and an output limit larger than context is discarded. Startup uses cached data first, schedules stale refreshes in the background, and makes at most one bounded fetch for an uncached selected model whose required capabilities are missing.
 
 ## Security model
 

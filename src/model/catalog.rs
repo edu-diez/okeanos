@@ -89,14 +89,22 @@ impl CatalogEntry {
     /// large-window tool caller priced at $2+/M output (price is the only
     /// portable quality signal; unpriced models stay Mid); the rest is Mid.
     pub fn tier(&self) -> ModelTier {
-        let cheap = self.output_per_million > 0.0 && self.output_per_million < 1.0;
-        if !self.tool_calling || self.context < 32_000 || cheap {
-            ModelTier::Small
-        } else if self.context >= 128_000 && self.output_per_million >= 2.0 {
-            ModelTier::Frontier
-        } else {
-            ModelTier::Mid
-        }
+        tier_for_capabilities(self.context, self.tool_calling, self.output_per_million)
+    }
+}
+
+pub fn tier_for_capabilities(
+    context: usize,
+    tool_calling: bool,
+    output_per_million: f64,
+) -> ModelTier {
+    let cheap = output_per_million > 0.0 && output_per_million < 1.0;
+    if !tool_calling || context < 32_000 || cheap {
+        ModelTier::Small
+    } else if context >= 128_000 && output_per_million >= 2.0 {
+        ModelTier::Frontier
+    } else {
+        ModelTier::Mid
     }
 }
 

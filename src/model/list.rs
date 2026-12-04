@@ -4,11 +4,34 @@
 //! kept separate from the HTTP call so it can be tested against fixtures.
 
 use crate::model::registry::ProviderKind;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::time::Duration;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 /// Give up on a listing after this long; the user can still type a model name.
 const LIST_TIMEOUT: Duration = Duration::from_secs(15);
+pub const STARTUP_LIST_TIMEOUT: Duration = Duration::from_secs(5);
+pub const LISTING_CACHE_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+static CACHE_TEMP_ID: AtomicU64 = AtomicU64::new(0);
+
+/// One untrusted provider-list entry. Missing or invalid fields remain unknown.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ListedModel {
+    pub id: String,
+    pub context: Option<usize>,
+    pub max_output: Option<usize>,
+    pub tool_calling: Option<bool>,
+    pub vision: Option<bool>,
+    pub reasoning: Option<bool>,
+    pub input_per_million: Option<f64>,
+    pub output_per_million: Option<f64>,
+    pub cache_read_per_million: Option<f64>,
+    pub cache_write_per_million: Option<f64>,
+}
 
 /// Ask the provider at `base_url` for its model ids, sorted and de-duplicated.
 ///
@@ -19,6 +42,36 @@ pub async fn list_models(
     base_url: &str,
     api_key: &str,
 ) -> Result<Vec<String>, String> {
+    let body = fetch_listing_body(kind, base_url, api_key, LIST_TIMEOUT).await?;
+    let ids = parse_model_ids(kind, &body);
+    if ids.is_empty() {
+        return Err("the provider returned no models".to_string());
+    }
+    Ok(ids)
+}
+
+/// Fetch metadata-bearing model entries and refresh the per-provider cache.
+pub async fn list_model_entries(
+    kind: ProviderKind,
+    base_url: &str,
+    api_key: &str,
+    fields: Option<&BTreeMap<String, String>>,
+) -> Result<Vec<ListedModel>, String> {
+    let body = fetch_listing_body(kind, base_url, api_key, LIST_TIMEOUT).await?;
+    let entries = parse_model_entries(kind, &body, fields);
+    if entries.is_empty() {
+        return Err("the provider returned no models".to_string());
+    }
+    write_cached_listing(base_url, &entries).map_err(|_| "could not cache the model list")?;
+    Ok(entries)
+}
+
+async fn fetch_listing_body(
+    kind: ProviderKind,
+    base_url: &str,
+    api_key: &str,
+    timeout: Duration,
+) -> Result<Value, String> {
     let base = base_url.trim().trim_end_matches('/');
     if base.is_empty() {
         return Err("no base URL".to_string());
@@ -43,7 +96,7 @@ pub async fn list_models(
     }
 
     let response = request
-        .timeout(LIST_TIMEOUT)
+        .timeout(timeout)
         .send()
         .await
         .map_err(describe_transport_error)?;
@@ -59,11 +112,7 @@ pub async fn list_models(
         .json()
         .await
         .map_err(|_| "the model list was not valid JSON".to_string())?;
-    let ids = parse_model_ids(kind, &body);
-    if ids.is_empty() {
-        return Err("the provider returned no models".to_string());
-    }
-    Ok(ids)
+    Ok(body)
 }
 
 fn describe_transport_error(e: reqwest::Error) -> String {
@@ -78,38 +127,428 @@ fn describe_transport_error(e: reqwest::Error) -> String {
 
 /// Extract model ids from a listing response, sorted case-insensitively without duplicates.
 pub fn parse_model_ids(kind: ProviderKind, body: &Value) -> Vec<String> {
-    let mut ids: Vec<String> = match kind {
-        // Gemini lists embedding/tuning models too; only generative ones are usable.
-        ProviderKind::Google => body
-            .get("models")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|m| {
-                m.get("supportedGenerationMethods")
-                    .and_then(Value::as_array)
-                    .is_none_or(|methods| {
-                        methods
-                            .iter()
-                            .any(|x| x.as_str() == Some("generateContent"))
-                    })
-            })
-            .filter_map(|m| m.get("name").and_then(Value::as_str))
-            .map(|n| n.strip_prefix("models/").unwrap_or(n).to_string())
-            .collect(),
-        _ => body
-            .get("data")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|m| m.get("id").and_then(Value::as_str))
-            .map(str::to_string)
-            .collect(),
+    parse_model_entries(kind, body, None)
+        .into_iter()
+        .map(|entry| entry.id)
+        .collect()
+}
+
+/// Parse provider-documented fields plus common OpenAI-compatible aliases.
+pub fn parse_model_entries(
+    kind: ProviderKind,
+    body: &Value,
+    fields: Option<&BTreeMap<String, String>>,
+) -> Vec<ListedModel> {
+    let rows = match kind {
+        ProviderKind::Google => body.get("models").and_then(Value::as_array),
+        _ => body.get("data").and_then(Value::as_array),
     };
-    ids.retain(|id| !id.is_empty());
-    ids.sort_by_key(|id| id.to_lowercase());
-    ids.dedup();
-    ids
+    let Some(rows) = rows else {
+        return Vec::new();
+    };
+    let mut entries = Vec::new();
+    for row in rows {
+        let id = match kind {
+            ProviderKind::Google => row
+                .get("name")
+                .and_then(Value::as_str)
+                .map(|name| name.strip_prefix("models/").unwrap_or(name).to_string()),
+            _ => row.get("id").and_then(Value::as_str).map(str::to_string),
+        };
+        let Some(id) = id.filter(|id| !id.trim().is_empty()) else {
+            continue;
+        };
+        if is_non_chat(kind, row) {
+            continue;
+        }
+
+        let text = |keys: &[&str]| {
+            lookup_values(row, fields, keys)
+                .into_iter()
+                .find_map(Value::as_str)
+        };
+        let positive_integer = |keys: &[&str]| {
+            lookup_values(row, fields, keys)
+                .into_iter()
+                .find_map(|value| {
+                    value
+                        .as_u64()
+                        .and_then(|n| usize::try_from(n).ok())
+                        .filter(|n| *n > 0)
+                })
+        };
+        let boolean = |keys: &[&str]| {
+            lookup_values(row, fields, keys)
+                .into_iter()
+                .find_map(Value::as_bool)
+        };
+        let price = |keys: &[&str]| {
+            lookup_values(row, fields, keys)
+                .into_iter()
+                .find_map(|value| {
+                    let number = value
+                        .as_f64()
+                        .or_else(|| value.as_str().and_then(|v| v.parse::<f64>().ok()))?;
+                    (number.is_finite() && number >= 0.0).then_some(number)
+                })
+        };
+
+        let context = positive_integer(&[
+            "max_input_tokens",
+            "context_length",
+            "context_window",
+            "inputTokenLimit",
+        ]);
+        let mut max_output = positive_integer(&[
+            "max_output_tokens",
+            "max_completion_tokens",
+            "max_tokens",
+            "outputTokenLimit",
+        ]);
+        if kind == ProviderKind::OpenAICompatible {
+            max_output = max_output.or_else(|| {
+                row.pointer("/top_provider/max_completion_tokens")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .filter(|n| *n > 0)
+            });
+        }
+        if max_output
+            .zip(context)
+            .is_some_and(|(output, context)| output > context)
+        {
+            max_output = None;
+        }
+
+        let parameters = row.get("supported_parameters").and_then(Value::as_array);
+        let has_parameter = |name: &str| {
+            parameters.is_some_and(|items| items.iter().any(|v| v.as_str() == Some(name)))
+        };
+        let tool_calling =
+            boolean(&["supports_tools", "supports_function_calling"]).or_else(|| match kind {
+                ProviderKind::OpenAICompatible => {
+                    parameters.map(|_| has_parameter("tools") || has_parameter("tool_choice"))
+                }
+                _ => None,
+            });
+        let vision = boolean(&["supports_vision", "vision"]).or_else(|| {
+            let modality = text(&["architecture.modality", "modality"])?;
+            Some(modality.to_ascii_lowercase().contains("image"))
+        });
+        let reasoning = boolean(&["supports_reasoning", "reasoning"]).or_else(|| match kind {
+            ProviderKind::OpenAICompatible => parameters.map(|_| has_parameter("reasoning")),
+            _ => None,
+        });
+        let openrouter_price = |key: &str| {
+            row.pointer(key)
+                .and_then(|value| {
+                    value
+                        .as_f64()
+                        .or_else(|| value.as_str().and_then(|v| v.parse::<f64>().ok()))
+                })
+                .map(|v| v * 1_000_000.0)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+        };
+        entries.push(ListedModel {
+            id,
+            context,
+            max_output,
+            tool_calling,
+            vision,
+            reasoning,
+            input_per_million: price(&["input_cost_per_million_token", "input_per_million"])
+                .or_else(|| {
+                    (kind == ProviderKind::OpenAICompatible)
+                        .then(|| openrouter_price("/pricing/prompt"))
+                        .flatten()
+                }),
+            output_per_million: price(&["output_cost_per_million_token", "output_per_million"])
+                .or_else(|| {
+                    (kind == ProviderKind::OpenAICompatible)
+                        .then(|| openrouter_price("/pricing/completion"))
+                        .flatten()
+                }),
+            cache_read_per_million: price(&[
+                "cache_read_per_million_token",
+                "cache_read_per_million",
+            ])
+            .or_else(|| {
+                (kind == ProviderKind::OpenAICompatible)
+                    .then(|| openrouter_price("/pricing/input_cache_read"))
+                    .flatten()
+            }),
+            cache_write_per_million: price(&[
+                "cache_write_per_million_token",
+                "cache_write_per_million",
+            ])
+            .or_else(|| {
+                (kind == ProviderKind::OpenAICompatible)
+                    .then(|| openrouter_price("/pricing/input_cache_write"))
+                    .flatten()
+            }),
+        });
+    }
+    entries.sort_by_key(|entry| entry.id.to_lowercase());
+    entries.dedup_by(|a, b| a.id.eq_ignore_ascii_case(&b.id));
+    entries
+}
+
+fn lookup_values<'a>(
+    row: &'a Value,
+    fields: Option<&BTreeMap<String, String>>,
+    keys: &[&str],
+) -> Vec<&'a Value> {
+    let mut values = Vec::new();
+    let Some(first) = keys.first().copied() else {
+        return values;
+    };
+    let target = match first {
+        "max_input_tokens" | "context_length" | "context_window" | "inputTokenLimit" => "context",
+        "max_output_tokens" | "max_completion_tokens" | "max_tokens" | "outputTokenLimit" => {
+            "max_output"
+        }
+        "supports_tools" | "supports_function_calling" => "tool_calling",
+        "supports_vision" | "vision" => "vision",
+        "supports_reasoning" | "reasoning" => "thinking",
+        "input_cost_per_million_token" | "input_per_million" => "input_per_million",
+        "output_cost_per_million_token" | "output_per_million" => "output_per_million",
+        "cache_read_per_million_token" | "cache_read_per_million" => "cache_read_per_million",
+        "cache_write_per_million_token" | "cache_write_per_million" => "cache_write_per_million",
+        other => other,
+    };
+    if let Some(value) = fields
+        .and_then(|map| {
+            map.get(target).or_else(|| match target {
+                "context" => map.get("max_context"),
+                "thinking" => map.get("reasoning"),
+                _ => None,
+            })
+        })
+        .and_then(|path| value_at(row, path))
+    {
+        values.push(value);
+    }
+    values.extend(keys.iter().filter_map(|path| value_at(row, path)));
+    values
+}
+
+fn value_at<'a>(row: &'a Value, path: &str) -> Option<&'a Value> {
+    if path.starts_with('/') {
+        return row.pointer(path);
+    }
+    path.split('.').try_fold(row, |value, part| value.get(part))
+}
+
+fn is_non_chat(kind: ProviderKind, row: &Value) -> bool {
+    if kind == ProviderKind::Google
+        && row
+            .get("supportedGenerationMethods")
+            .and_then(Value::as_array)
+            .is_some_and(|methods| {
+                !methods
+                    .iter()
+                    .any(|method| method.as_str() == Some("generateContent"))
+            })
+    {
+        return true;
+    }
+    let model_type = ["model_type", "type", "object"]
+        .iter()
+        .find_map(|key| row.get(key).and_then(Value::as_str))
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    [
+        "embedding",
+        "rerank",
+        "image",
+        "audio",
+        "moderation",
+        "transcription",
+        "speech",
+    ]
+    .iter()
+    .any(|kind| model_type.contains(kind))
+}
+
+fn normalized_base_url(base_url: &str) -> String {
+    let Ok(mut url) = reqwest::Url::parse(base_url.trim()) else {
+        return base_url.trim().trim_end_matches('/').to_string();
+    };
+    let _ = url.set_username("");
+    let _ = url.set_password(None);
+    url.set_query(None);
+    url.set_fragment(None);
+    url.to_string().trim_end_matches('/').to_string()
+}
+
+fn listing_cache_path(base_url: &str) -> Option<PathBuf> {
+    let digest = Sha256::digest(normalized_base_url(base_url).as_bytes());
+    let filename = digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    Some(
+        dirs::cache_dir()?
+            .join("okeanos")
+            .join("listings")
+            .join(format!("{filename}.json")),
+    )
+}
+
+#[doc(hidden)]
+pub fn listing_cache_file_path(base_url: &str) -> Option<PathBuf> {
+    listing_cache_path(base_url)
+}
+
+pub fn cached_listing(base_url: &str) -> Option<Vec<ListedModel>> {
+    let path = listing_cache_path(base_url)?;
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+pub fn cached_entry(base_url: &str, model_id: &str) -> Option<ListedModel> {
+    cached_listing(base_url)?.into_iter().find(|entry| {
+        entry.id.eq_ignore_ascii_case(model_id)
+            || model_id
+                .strip_suffix(&entry.id)
+                .is_some_and(|prefix| prefix.ends_with('/'))
+    })
+}
+
+pub fn listing_cache_is_stale(base_url: &str) -> bool {
+    let Some(path) = listing_cache_path(base_url) else {
+        return true;
+    };
+    listing_is_stale(&path, LISTING_CACHE_MAX_AGE)
+}
+
+fn listing_is_stale(path: &Path, max_age: Duration) -> bool {
+    std::fs::metadata(path)
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+        .is_none_or(|age| age > max_age)
+}
+
+pub fn write_cached_listing(base_url: &str, entries: &[ListedModel]) -> std::io::Result<()> {
+    let Some(path) = listing_cache_path(base_url) else {
+        return Ok(());
+    };
+    write_listing_cache(&path, entries)
+}
+
+/// Load provider caches and refresh stale listings without delaying startup.
+/// A missing cache is fetched synchronously only for the selected model when
+/// its required capabilities cannot be resolved from other sources.
+pub async fn prepare_startup(config: &crate::config::Config, refresh: bool) {
+    let offline = std::env::var_os("OKEANOS_OFFLINE").is_some();
+    let mut providers = Vec::new();
+    if let Some(section) = &config.provider {
+        providers.push(("default".to_string(), section));
+    }
+    let mut named: Vec<_> = config.providers.iter().collect();
+    named.sort_by_key(|(name, _)| name.as_str());
+    providers.extend(
+        named
+            .into_iter()
+            .map(|(name, section)| (name.clone(), section)),
+    );
+
+    if refresh && !offline {
+        for (_, section) in &providers {
+            let Some(spec) = crate::model::registry::ProviderSpec::from_section(section) else {
+                continue;
+            };
+            if cached_listing(&spec.base_url).is_none() || !listing_cache_is_stale(&spec.base_url) {
+                continue;
+            }
+            let fields = section.listing_fields.clone();
+            tokio::spawn(async move {
+                if let Ok(body) =
+                    fetch_listing_body(spec.kind, &spec.base_url, &spec.api_key, LIST_TIMEOUT).await
+                {
+                    let entries = parse_model_entries(spec.kind, &body, fields.as_ref());
+                    if !entries.is_empty()
+                        && let Err(error) = write_cached_listing(&spec.base_url, &entries)
+                    {
+                        tracing::debug!("provider listing cache write failed: {error}");
+                    }
+                }
+            });
+        }
+    }
+
+    if !refresh || offline {
+        return;
+    }
+    let Some(name) = config
+        .model
+        .as_ref()
+        .and_then(|model| model.name.as_deref())
+    else {
+        return;
+    };
+    if config.missing_required_model_capabilities(name).is_empty() {
+        return;
+    }
+    let (Some(spec), model_id) = crate::model::registry::resolve(config, name) else {
+        return;
+    };
+    if cached_listing(&spec.base_url).is_some() {
+        return;
+    }
+    let section = if let Some((provider, _)) = name.split_once('/')
+        && let Some(section) = config.providers.get(provider)
+    {
+        Some(section)
+    } else {
+        config.provider.as_ref()
+    };
+    let fields = section.and_then(|section| section.listing_fields.as_ref());
+    match fetch_listing_body(
+        spec.kind,
+        &spec.base_url,
+        &spec.api_key,
+        STARTUP_LIST_TIMEOUT,
+    )
+    .await
+    {
+        Ok(body) => {
+            let entries = parse_model_entries(spec.kind, &body, fields);
+            if !entries.is_empty()
+                && let Err(error) = write_cached_listing(&spec.base_url, &entries)
+            {
+                tracing::debug!("provider listing cache write failed: {error}");
+            }
+            if !entries
+                .iter()
+                .any(|entry| entry.id.eq_ignore_ascii_case(&model_id))
+            {
+                tracing::debug!("selected model {model_id} is absent from the provider listing");
+            }
+        }
+        Err(error) => tracing::debug!("provider listing startup fetch failed: {error}"),
+    }
+}
+
+fn write_listing_cache(path: &Path, entries: &[ListedModel]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let id = CACHE_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+    let temp = path.with_extension(format!("tmp-{}-{id}", std::process::id()));
+    std::fs::write(
+        &temp,
+        serde_json::to_vec(entries).map_err(std::io::Error::other)?,
+    )?;
+    if let Err(error) = std::fs::rename(&temp, path) {
+        if path.exists() {
+            std::fs::remove_file(path)?;
+            std::fs::rename(&temp, path)?;
+        } else {
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 /// Indices of `ids` matching every whitespace-separated term of `query`
@@ -152,6 +591,36 @@ mod tests {
     }
 
     #[test]
+    fn anthropic_and_google_listings_keep_documented_metadata() {
+        let anthropic = json!({"data": [{
+            "id": "claude-custom",
+            "type": "model",
+            "max_input_tokens": 200000,
+            "max_tokens": 8192,
+            "supports_tools": true
+        }]});
+        let anthropic = parse_model_entries(ProviderKind::Anthropic, &anthropic, None);
+        assert_eq!(anthropic[0].context, Some(200_000));
+        assert_eq!(anthropic[0].max_output, Some(8192));
+        assert_eq!(anthropic[0].tool_calling, Some(true));
+
+        let google = json!({"models": [{
+            "name": "models/gemini-custom",
+            "inputTokenLimit": 1000000,
+            "outputTokenLimit": 8192,
+            "supports_function_calling": true,
+            "supports_vision": true,
+            "supportedGenerationMethods": ["generateContent"]
+        }]});
+        let google = parse_model_entries(ProviderKind::Google, &google, None);
+        assert_eq!(google[0].id, "gemini-custom");
+        assert_eq!(google[0].context, Some(1_000_000));
+        assert_eq!(google[0].max_output, Some(8192));
+        assert_eq!(google[0].tool_calling, Some(true));
+        assert_eq!(google[0].vision, Some(true));
+    }
+
+    #[test]
     fn google_listing_keeps_generative_models_and_strips_prefix() {
         let body = json!({"models": [
             {"name": "models/gemini-1.5-pro", "supportedGenerationMethods": ["generateContent", "countTokens"]},
@@ -162,6 +631,150 @@ mod tests {
             parse_model_ids(ProviderKind::Google, &body),
             ["gemini-1.5-pro", "gemini-flash"]
         );
+    }
+
+    #[test]
+    fn openai_compatible_listing_preserves_capabilities_and_openrouter_prices() {
+        let body = json!({"data": [{
+            "id": "vendor/chat-model",
+            "object": "model",
+            "context_length": 131072,
+            "top_provider": {"max_completion_tokens": 8192},
+            "architecture": {"modality": "text->text,image"},
+            "supported_parameters": ["tools", "reasoning"],
+            "pricing": {"prompt": "0.000002", "completion": "0.000008"}
+        }]});
+        let entries = parse_model_entries(ProviderKind::OpenAICompatible, &body, None);
+        assert_eq!(entries.len(), 1);
+        let model = &entries[0];
+        assert_eq!(model.context, Some(131_072));
+        assert_eq!(model.max_output, Some(8192));
+        assert_eq!(model.tool_calling, Some(true));
+        assert_eq!(model.vision, Some(true));
+        assert_eq!(model.reasoning, Some(true));
+        assert_eq!(model.input_per_million, Some(2.0));
+        assert_eq!(model.output_per_million, Some(8.0));
+    }
+
+    #[test]
+    fn generic_listing_aliases_field_paths_and_non_chat_filtering() {
+        let body = json!({"data": [
+            {
+                "id": "gateway-chat",
+                "limits": {"prompt": 64000, "completion": 4096},
+                "features": {"functions": true, "images": false},
+                "cost": {"input": 0.25, "output": 1.5}
+            },
+            {"id": "gateway-embed", "model_type": "text-embedding"}
+        ]});
+        let fields = BTreeMap::from([
+            ("context".into(), "limits.prompt".into()),
+            ("max_output".into(), "limits.completion".into()),
+            ("tool_calling".into(), "features.functions".into()),
+            ("vision".into(), "features.images".into()),
+            ("input_per_million".into(), "cost.input".into()),
+            ("output_per_million".into(), "cost.output".into()),
+        ]);
+        let entries = parse_model_entries(ProviderKind::OpenAICompatible, &body, Some(&fields));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].context, Some(64_000));
+        assert_eq!(entries[0].max_output, Some(4096));
+        assert_eq!(entries[0].tool_calling, Some(true));
+        assert_eq!(entries[0].vision, Some(false));
+        assert_eq!(entries[0].input_per_million, Some(0.25));
+        assert_eq!(entries[0].output_per_million, Some(1.5));
+    }
+
+    #[test]
+    fn invalid_listing_values_and_output_larger_than_context_remain_unknown() {
+        let body = json!({"data": [{
+            "id": "unsafe-metadata",
+            "max_input_tokens": 0,
+            "max_output_tokens": 50000,
+            "context_window": 32000,
+            "supports_tools": "yes",
+            "supports_vision": false,
+            "input_cost_per_million_token": -1,
+            "output_cost_per_million_token": "NaN"
+        }]});
+        let entries = parse_model_entries(ProviderKind::OpenAICompatible, &body, None);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].context, Some(32_000));
+        assert_eq!(entries[0].max_output, None);
+        assert_eq!(entries[0].tool_calling, None);
+        assert_eq!(entries[0].vision, Some(false));
+        assert_eq!(entries[0].input_per_million, None);
+        assert_eq!(entries[0].output_per_million, None);
+    }
+
+    #[test]
+    fn listing_cache_roundtrips_expires_and_does_not_key_by_credentials() {
+        let url = format!("https://cache-test-{}.example/v1/", std::process::id());
+        let credential_url = format!(
+            "https://user:secret@cache-test-{}.example/v1/?key=secret",
+            std::process::id()
+        );
+        let path = listing_cache_path(&url).unwrap();
+        assert_eq!(path, listing_cache_path(&credential_url).unwrap());
+        assert!(listing_is_stale(&path, LISTING_CACHE_MAX_AGE));
+        let entry = ListedModel {
+            id: "local-model".into(),
+            context: Some(64_000),
+            tool_calling: Some(true),
+            ..Default::default()
+        };
+        write_listing_cache(&path, std::slice::from_ref(&entry)).unwrap();
+        assert_eq!(cached_listing(&url).unwrap(), [entry]);
+        assert!(!listing_is_stale(&path, LISTING_CACHE_MAX_AGE));
+        assert!(listing_is_stale(&path, Duration::ZERO));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn cached_listing_layers_before_explicit_model_capabilities() {
+        let base_url = format!("https://capability-test-{}.example/v1", std::process::id());
+        let path = listing_cache_path(&base_url).unwrap();
+        let entry = ListedModel {
+            id: "gateway-model".into(),
+            context: Some(128_000),
+            max_output: Some(16_000),
+            tool_calling: Some(true),
+            vision: Some(true),
+            reasoning: Some(true),
+            output_per_million: Some(2.0),
+            ..Default::default()
+        };
+        write_cached_listing(&base_url, std::slice::from_ref(&entry)).unwrap();
+        let base = crate::config::Config {
+            model: Some(crate::config::ModelSection {
+                name: Some("gateway-model".into()),
+                ..Default::default()
+            }),
+            provider: Some(crate::config::ProviderSection {
+                kind: Some("openai-compatible".into()),
+                base_url: Some(base_url),
+                api_key: Some("test-key".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let capabilities = base.to_model_capabilities(None);
+        assert_eq!(capabilities.max_context, 128_000);
+        assert_eq!(capabilities.max_output, 16_000);
+        assert!(capabilities.tool_calling && capabilities.vision && capabilities.thinking);
+        assert_eq!(capabilities.tier, crate::model::ModelTier::Frontier);
+
+        let mut explicit = base.clone();
+        explicit.model.as_mut().unwrap().capabilities =
+            Some(crate::config::ModelCapabilitiesSection {
+                max_context: Some(64_000),
+                tool_calling: Some(false),
+                ..Default::default()
+            });
+        let capabilities = explicit.to_model_capabilities(None);
+        assert_eq!(capabilities.max_context, 64_000);
+        assert!(!capabilities.tool_calling);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
@@ -217,6 +830,33 @@ mod tests {
             request.contains("authorization: bearer sk-test"),
             "{request}"
         );
+    }
+
+    #[tokio::test]
+    async fn startup_fetches_and_caches_missing_capabilities_from_local_provider() {
+        let body = r#"{"data":[{"id":"startup-model","max_input_tokens":64000,"max_output_tokens":8192,"supports_tools":true}]}"#;
+        let (base, server) = serve_once("200 OK", body).await;
+        let path = listing_cache_path(&base).unwrap();
+        let config = crate::config::Config {
+            model: Some(crate::config::ModelSection {
+                name: Some("startup-model".into()),
+                ..Default::default()
+            }),
+            provider: Some(crate::config::ProviderSection {
+                kind: Some("openai-compatible".into()),
+                base_url: Some(base.clone()),
+                api_key: Some("test-key".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        prepare_startup(&config, true).await;
+        server.await.unwrap();
+        assert!(config.validate().is_ok());
+        let entry = cached_entry(&base, "startup-model").unwrap();
+        assert_eq!(entry.context, Some(64_000));
+        assert_eq!(entry.tool_calling, Some(true));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]

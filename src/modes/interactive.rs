@@ -797,13 +797,6 @@ async fn switch_model(
             if spec.is_none() {
                 return Err("no provider with an API key serves it".to_string());
             }
-            // Capabilities are never guessed: only catalog models can be switched to.
-            if !(okeanos::config::is_known_model(name) || okeanos::config::is_known_model(&id)) {
-                return Err(format!(
-                    "capabilities of '{id}' are unknown (not in the model catalog); \
-                     set it as model.name with [model.capabilities] instead"
-                ));
-            }
             // Pinned limits and capabilities in the config describe the configured model,
             // not the one picked here.
             let section = config.model.get_or_insert_with(Default::default);
@@ -813,6 +806,16 @@ async fn switch_model(
             section.max_output = None;
             section.temperature = None;
             section.capabilities = None;
+            if let Some(missing) = config.missing_required_model_capabilities(name).first() {
+                let key = if *missing == "context size" {
+                    "max_context"
+                } else {
+                    "tool_calling"
+                };
+                return Err(format!(
+                    "capabilities of '{id}' are missing {missing}; declare it under [models.\"{name}\"] with {key} = ..."
+                ));
+            }
             let mut caps = config.to_model_capabilities(None);
             apply_learned_tier(&config, name, &mut caps);
             let model = build_active_model(&config, name, &caps);

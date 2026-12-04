@@ -99,6 +99,7 @@ pub(crate) fn build_cost_tracker(
         model_name.to_string(),
         Arc::new(ConfiguredPricingProvider {
             defaults: default_pricing_table(),
+            config: config.clone(),
             overrides: config.models.clone(),
         }),
         capabilities.clone(),
@@ -107,6 +108,7 @@ pub(crate) fn build_cost_tracker(
 
 struct ConfiguredPricingProvider {
     defaults: std::collections::HashMap<String, okeanos::context::ModelPricing>,
+    config: Config,
     overrides: std::collections::BTreeMap<String, okeanos::config::ModelOverride>,
 }
 
@@ -134,10 +136,33 @@ impl ConfiguredPricingProvider {
 impl okeanos::context::tokens::PricingProvider for ConfiguredPricingProvider {
     fn pricing(&self, model_id: &str) -> okeanos::context::ModelPricing {
         let bare = model_id.rsplit_once('/').map(|(_, model)| model);
-        let mut pricing = okeanos::model::catalog::pricing(model_id)
-            .or_else(|| self.defaults.get(model_id).cloned())
+        let mut pricing = self
+            .defaults
+            .get(model_id)
+            .cloned()
             .or_else(|| bare.and_then(|model| self.defaults.get(model).cloned()))
             .unwrap_or_default();
+        if let Some(catalog) = okeanos::model::catalog::pricing(model_id) {
+            pricing = catalog;
+        }
+        let (provider, local_id) = okeanos::model::registry::resolve(&self.config, model_id);
+        let listing = provider
+            .as_ref()
+            .and_then(|spec| okeanos::model::list::cached_entry(&spec.base_url, &local_id));
+        if let Some(listing) = listing {
+            if let Some(rate) = listing.input_per_million {
+                pricing.input_per_million = rate;
+            }
+            if let Some(rate) = listing.output_per_million {
+                pricing.output_per_million = rate;
+            }
+            if let Some(rate) = listing.cache_read_per_million {
+                pricing.cache_read_per_million = Some(rate);
+            }
+            if let Some(rate) = listing.cache_write_per_million {
+                pricing.cache_write_per_million = Some(rate);
+            }
+        }
         if let Some(override_) = self.model_override(model_id) {
             if let Some(rate) = override_.input_per_million {
                 pricing.input_per_million = rate;
@@ -672,5 +697,81 @@ reasoning_levels = ["xhigh", "max"]
                 .to_string()
                 .contains("Valid levels: default, xhigh, max")
         );
+    }
+
+    #[test]
+    fn listing_prices_are_provider_scoped_and_model_overrides_win() {
+        use okeanos::context::tokens::PricingProvider;
+        use okeanos::model::list::ListedModel;
+
+        let suffix = std::process::id();
+        let alpha_url = format!("https://alpha-pricing-{suffix}.example/v1");
+        let beta_url = format!("https://beta-pricing-{suffix}.example/v1");
+        let alpha_path = okeanos::model::list::listing_cache_file_path(&alpha_url).unwrap();
+        let beta_path = okeanos::model::list::listing_cache_file_path(&beta_url).unwrap();
+        okeanos::model::list::write_cached_listing(
+            &alpha_url,
+            &[ListedModel {
+                id: "shared-model".into(),
+                input_per_million: Some(1.0),
+                output_per_million: Some(2.0),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        okeanos::model::list::write_cached_listing(
+            &beta_url,
+            &[ListedModel {
+                id: "shared-model".into(),
+                input_per_million: Some(4.0),
+                output_per_million: Some(5.0),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        let config = Config {
+            providers: std::collections::HashMap::from([
+                (
+                    "alpha".into(),
+                    okeanos::config::ProviderSection {
+                        kind: Some("openai-compatible".into()),
+                        base_url: Some(alpha_url),
+                        api_key: Some("alpha-key".into()),
+                        ..Default::default()
+                    },
+                ),
+                (
+                    "beta".into(),
+                    okeanos::config::ProviderSection {
+                        kind: Some("openai-compatible".into()),
+                        base_url: Some(beta_url),
+                        api_key: Some("beta-key".into()),
+                        ..Default::default()
+                    },
+                ),
+            ]),
+            models: std::collections::BTreeMap::from([(
+                "alpha/shared-model".into(),
+                okeanos::config::ModelOverride {
+                    input_per_million: Some(3.0),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        let pricing = ConfiguredPricingProvider {
+            defaults: default_pricing_table(),
+            overrides: config.models.clone(),
+            config,
+        };
+        assert_eq!(pricing.pricing("alpha/shared-model").input_per_million, 3.0);
+        assert_eq!(
+            pricing.pricing("alpha/shared-model").output_per_million,
+            2.0
+        );
+        assert_eq!(pricing.pricing("beta/shared-model").input_per_million, 4.0);
+        assert_eq!(pricing.pricing("beta/shared-model").output_per_million, 5.0);
+        std::fs::remove_file(alpha_path).unwrap();
+        std::fs::remove_file(beta_path).unwrap();
     }
 }

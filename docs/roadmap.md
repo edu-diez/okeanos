@@ -2,7 +2,7 @@
 
 Where okeanos is, how work is organized, and what is next. For the full release history see [CHANGELOG.md](../CHANGELOG.md); for requirements see [design/product-spec.md](design/product-spec.md).
 
-**Current version:** `0.44.0` (pre-1.0: any minor release may contain breaking changes).
+**Current version:** `0.45.0` (pre-1.0: any minor release may contain breaking changes).
 
 ## How we work
 
@@ -74,6 +74,7 @@ Where okeanos is, how work is organized, and what is next. For the full release 
 | 0.43.2 | M51 | ReAct implementation and behavioral tests split into concern-oriented modules; no runtime behavior change |
 | 0.43.3 | M52 | ACP session CWD controls relative file and process execution, with isolated roots, sandbox settings, environment policy and background jobs |
 | 0.44.0 | M53 | Opaque per-model reasoning levels, config/CLI/TUI/RPC selection, provider-aware request shaping and live status reporting |
+| 0.45.0 | M54 | Provider model-list metadata for capabilities and pricing, per-provider listing cache, and fail-closed runtime model switching |
 
 ## Next
 
@@ -109,21 +110,13 @@ The level applies from the next model call and remains session-only. `/model` pr
 
 Regression coverage includes capability-source priority, config and CLI validation, template validation/substitution, OpenAI-compatible request shapes, picker rendering/selection and session-level/model-switch behavior. Existing configuration using `reasoning = "low|medium|high"` remains valid only when the selected model declares that level; unsupported values now fail explicitly.
 
-### Planned: capabilities from the provider's model listing (M54)
+### Shipped: capabilities from the provider's model listing (M54 in 0.45.0)
 
-Not implemented or released. Requirement: [FR-84](design/product-spec.md); code map: [architecture.md: listing capabilities](architecture.md#planned-capabilities-from-the-model-listing-m54). Independent of M53; both touch config, so land one first and rebase the other.
+Requirement: [FR-84](design/product-spec.md); code map: [architecture.md: listing capabilities](architecture.md#capabilities-from-the-model-listing-m54).
 
-Goal: switch to, and run, any model whose provider says what it can do, without it being in the bundled catalog.
+Model listings now retain context/output limits, tool/vision/reasoning support, prices and chat-model type where the provider supplies them. Built-in provider shapes and common OpenAI-compatible aliases are parsed; `listing_fields` maps gateway-specific response paths. Untrusted values are validated, non-chat entries are excluded, and listing metadata layers above the catalog and below explicit configuration. Missing context size or tool support still fails closed with the exact `[models."<id>"]` key needed to declare it.
 
-Motivation: `/model` refuses a model that is not in the models.dev catalog ("capabilities … are unknown"), yet the listing okeanos already fetches carries them. One corporate gateway's `/models` entry states context size, max output, tool/vision/reasoning support, per-million prices and a model type; `parse_model_ids` keeps only the id. Catalog prices also come from first-party listings only, so a reseller or gateway with its own price shows a wrong cost estimate.
-
-Scope:
-- Keep per-model metadata from the listing: parsers for the built-in providers' documented shapes, a generic reader for `openai-compatible`, and a `listing_fields` mapping for anything else.
-- Layer it between the catalog and explicit config; fail closed with an error naming the missing field when context size or tool support stays unknown; let `[models."<id>"]` declare capabilities.
-- Prefer listing prices in the cost estimate, keyed by provider and model.
-- Cache listings per provider for startup, refreshed in the background, with one bounded fetch only when nothing is cached.
-
-Acceptance: the FR-84 test list, with no network in unit tests (mock HTTP on localhost); no new dependency, event or UI element; the two TUI docs updated as above. Ship as a minor version.
+Listings are cached by normalized provider base URL (never API key), refreshed in the background when stale, and fetched once with a five-second bound only when the selected model needs uncached capabilities. Setup and `/model` refresh the same cache from their existing requests. Listing prices override catalog prices per provider/model and remain below explicit `[models."<id>"]` rates. No dependency, event or UI element was added.
 
 ### Shipped: input while the agent works (M44 in 0.36.0, M45 in 0.37.0)
 
