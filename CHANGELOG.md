@@ -4,6 +4,10 @@ All notable changes to okeanos are documented here. The format follows [Keep a C
 
 Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](docs/roadmap.md).
 
+## [0.43.2]
+### Changed
+- M51: split the ReAct loop's setup, prompt construction, model calls, text-tool adaptation, recording and tests into concern-oriented modules. No runtime behavior or public API paths changed.
+
 ## [0.43.1]
 ### Fixed
 - The status bar now shows an estimated session cost by default. Before, the estimate only existed when a `[cost]` limit was configured, so otherwise it stayed at `$0.0000` however many tokens were used. Limits in `[cost]` are unchanged and remain opt-in. Spend is priced once per model call from provider-reported usage (tool arguments and results are already part of the next call's prompt, so they are no longer priced a second time). A model with no known price estimates $0 and logs one warning naming the `[models."<id>"]` `input_per_million`/`output_per_million` keys to set. Unknown pricing blocks tool calls only when `session_cap_usd` is set. Switching models with `/model` re-prices later usage and keeps spend so far.

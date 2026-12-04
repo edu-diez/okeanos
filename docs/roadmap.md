@@ -2,7 +2,7 @@
 
 Where okeanos is, how work is organized, and what is next. For the full release history see [CHANGELOG.md](../CHANGELOG.md); for requirements see [design/product-spec.md](design/product-spec.md).
 
-**Current version:** `0.43.0` (pre-1.0: any minor release may contain breaking changes).
+**Current version:** `0.43.2` (pre-1.0: any minor release may contain breaking changes).
 
 ## How we work
 
@@ -70,31 +70,28 @@ Where okeanos is, how work is organized, and what is next. For the full release 
 | 0.41.0 | M49 | Trusted-project stop-time checks, permission-gated through the normal `run` process path |
 | 0.42.0 | M50 | Policy-gated `web_fetch` for mid/frontier models, with checked redirects, DNS/address filtering, bounded readable responses and untrusted-content labeling |
 | 0.43.0 | — | Distribution: npm installs the prebuilt binary for the host OS and architecture without install scripts |
+| 0.43.1 | — | Session cost estimates are shown by default, using provider-reported usage and known model pricing |
+| 0.43.2 | M51 | ReAct implementation and behavioral tests split into concern-oriented modules; no runtime behavior change |
 
 ## Next
 
 The conversation-pane milestones (M40, M41, M42, M43) have all shipped, and so have M44–M50. The pane now renders user and assistant messages, thinking, diffs, notices, questions, queued prompts, tool calls and results. Other work starts from the ideas further down or from a fresh roadmap entry, following the usual rules: update `tui-design.md` (and `product-spec.md` with new `FR-*`, each mapped to a test) in the same change, keep headless/RPC event parity (tui-design §7), and finish with `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings` and `cargo test`. Visual changes need design review (AGENTS.md).
 
-### Planned: smaller change contexts and correct ACP workspace scope (M51–M52)
+### Shipped: smaller ReAct change contexts (M51 in 0.43.2)
 
-These are two separate changes, not a harness rewrite. Neither is implemented or released. Their code map and intended boundaries live in [architecture.md: planned harness maintenance](architecture.md#planned-harness-maintenance-m51m52). M52 does not depend on M51 and can ship first.
+M51 split the ReAct implementation and its tests by change concern, without changing runtime behavior, public import paths, prompts, schemas or serialized events. The actual module map and state-lifetime decisions are in [architecture.md](architecture.md#react-module-organization-and-planned-workspace-maintenance-m51m52). The read-set measurement is UTF-8 bytes from the same file-size method before and after; shared loop code and test fixtures are included.
 
-#### M51: split the ReAct implementation by change concern
+| Representative change | Before | After (all required files) | Reduction |
+|---|---:|---:|---:|
+| Prompt assembly and reminder tests | `react/mod.rs`: 145,692 bytes | `react/mod.rs`, `prompt.rs`, `tests/mod.rs`, `tests/prompt.rs`, `tests/common.rs`: 43,170 bytes | 70.4% |
+| Provider streaming/retry tests | `react/mod.rs`: 145,692 bytes | `react/mod.rs`, `model_call.rs`, `tests/mod.rs`, `tests/model_calls.rs`, `tests/common.rs`: 47,307 bytes | 67.5% |
+| Event/persistence tests | `react/mod.rs`: 145,692 bytes | `react/mod.rs`, `recording.rs`, `tests/mod.rs`, `tests/recording.rs`, `tests/common.rs`: 46,898 bytes | 67.8% |
 
-Goal: make a typical change readable from a small module and its focused tests instead of requiring all of `harness/react/mod.rs`. The intended saving is implementation-agent context through selective reads, not okeanos' runtime prompt or schema tokens; there is no measured token-saving claim yet.
+The measurements use the complete `react/mod.rs` as the pre-extraction read set and the current loop, concern module, test index, focused test file and shared fixtures afterward. These three representative sets all improved; no file-count or line-count proxy is used. Existing focused tests remain under `tests/` by concern (`ask`, `checks`, `parallel`, `steering`, `turns`, in addition to the measured sets). `cargo fmt --check`, all-target/all-feature Clippy and the full test suite are required release checks.
 
-Scope:
-- Extract existing code and colocated tests along the architecture map, preserving public import paths and behavior. Keep the existing dispatch, authorization, recovery, compaction, steering and check modules rather than introducing a second framework.
-- Start with mechanical moves (types, setup, prompt preparation, provider requests, persistence/events and tests). Group private turn-local state only where reset lifetimes are verified; do not turn optional dependencies into a generic service container.
-- Keep each extraction reviewable and behavior-preserving; do not mix it with the ACP fix.
+### Planned: correct ACP workspace scope (M52)
 
-Acceptance:
-- For representative changes to prompt assembly, provider retry/streaming, and event persistence, document the relevant implementation and test paths in the architecture map. Record before/after bytes or estimated tokens for those read sets using the same measurement method; include required shared helpers and report cases that do not improve. File count or line count alone is not proof of savings.
-- Existing tests preserve native/text tool execution, validation-before-execution, retry caps, context/cost limits, streaming event order, approvals/questions, steering, cancellation and session logging. Add characterization tests only where an extraction exposes a missing lifecycle invariant.
-- Public API paths, serialized events, session format, prompts, tool schemas, model tiers and default behavior remain unchanged. No new dependency or configuration surface.
-- Required fmt, all-target/all-feature Clippy and test checks pass. Ship as a patch per the versioning rules; no user-visible changelog entry is needed for mechanical moves alone.
-
-#### M52: bind ACP tools to the session workspace
+M52 is independent of M51. Its code map and intended boundaries are in [architecture.md](architecture.md#react-module-organization-and-planned-workspace-maintenance-m51m52).
 
 Goal: a session created with `session/new.cwd` uses that workspace for file and process execution, even when it differs from the launch directory; another live session cannot replace its execution roots.
 

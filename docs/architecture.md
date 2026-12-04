@@ -245,7 +245,7 @@ okeanos/
 │   │   └── agent_profile.rs  # AgentProfile, AgentRegistry (M27)
 │   ├── harness/
 │   │   ├── mod.rs
-│   │   ├── react/         # mod.rs loop+config; dispatch, parallel, authorize, budget, compaction_glue
+│   │   ├── react/         # mod.rs orchestration; setup, prompt, model_call, text_tools, recording
 │   │   ├── policy.rs      # approval policy wiring
 │   │   ├── error.rs       # HarnessError (thiserror)
 │   │   └── subagent.rs    # SubAgent, SubAgentHandle, spawning, bubbling (M27)
@@ -314,31 +314,30 @@ okeanos/
 └── LICENSE
 ```
 
-## Planned harness maintenance (M51–M52)
+## ReAct module organization and planned workspace maintenance (M51–M52)
 
-This section is an implementation map for future work, not a description of shipped behavior. Scope, acceptance tests and release rules are in [roadmap.md](roadmap.md#planned-smaller-change-contexts-and-correct-acp-workspace-scope-m51m52). The two changes are independent.
+M51 is shipped as a behavior-preserving refactor. M52 remains planned and independent of M51. Scope, acceptance tests and release rules are in [roadmap.md](roadmap.md#planned-correct-acp-workspace-scope-m52).
 
 ### M51: smaller, concern-oriented ReAct modules
 
-Keep `ReactLoop` as the single owner of agent progress, with inherent implementations in private child modules. Preserve public paths by re-exporting moved types from `harness::react`; do not introduce new traits, a service locator or a parallel state machine. Proposed destinations below may be combined where splitting would force every change to read several tightly coupled files.
+`ReactLoop` remains the single owner of agent progress. Its declaration, fields and turn orchestration stay in `src/harness/react/mod.rs`; inherent implementations are in private child modules. `ReactError`, `FallbackConfig` and `ReactConfig` are re-exported from `harness::react`, preserving their public paths. No new traits, service locator or parallel state machine were introduced.
 
-| Change concern | Current entry points in `src/harness/react/mod.rs` | Proposed home under `src/harness/react/` |
+| Change concern | Current home under `src/harness/react/` |
 |---|---|---|
-| Public loop types | `ReactError`, `LoopDecision`, `FallbackConfig`, `ReactConfig` | `error.rs` and `config.rs`; keep `LoopDecision` in `mod.rs` unless moving it helps |
-| Construction and configuration | `new`, `with_*`, accessors, `set_model` | `setup.rs`; keep the `ReactLoop` declaration and module/navigation map in `mod.rs` |
-| Turn orchestration | `run`, `run_inner`, `run_turn*`, `prepare_iteration`, `iterate`, completion decisions and interrupt handling | Keep in `mod.rs` so the control flow remains directly readable |
-| Prompt/request assembly | `expand_prompt`, `build_search_terms`, `build_model_messages`, `build_simpler_model_messages`, `goal_reminder`, tool overhead and context-breakdown helpers | `prompt.rs`; existing `steer.rs` and `compaction_glue.rs` retain their own lifecycle logic |
-| Provider calls and streaming | `call_model`, `recover_from_model_error`, `emit_failed_call`, `CallTiming` | `model_call.rs`; preserve distinction between provider retries and tool recovery in existing `recovery.rs` |
-| Text-tool adaptation | `execute_text_tool_calls*`, `parse_and_run_text_tool_calls` | `text_tools.rs`; continue through existing `dispatch.rs` validation/execution, not a second execution path |
-| Events and persistence | `emit_*`, sub-agent completion logging, `add_tool_result_message`, snapshot/undo/redo helpers | `recording.rs`; keep event emission and session-log ordering together |
-| Prompt/stop hooks | `begin_prompt`, `stop_hook_feedback` | Keep with turn orchestration initially; existing `checks.rs` stays the stop-check implementation |
-| Behavioral tests | Inline `mod tests` and mock-tool helpers | Private `tests/` modules by concern (turns, model calls, tools, recording); one shared helper module for genuinely reused fixtures |
+| Public loop types | `error.rs`, `config.rs`; `LoopDecision` remains in `mod.rs` |
+| Construction, configuration and accessors | `setup.rs` |
+| Turn orchestration, prompt/stop hooks and `ReactLoop` fields | `mod.rs` |
+| Prompt/request assembly and context breakdown | `prompt.rs`; `steer.rs` and `compaction_glue.rs` retain their lifecycle logic |
+| Provider calls and streaming | `model_call.rs`; provider retry behavior remains distinct from tool recovery in `recovery.rs` |
+| Text-tool adaptation | `text_tools.rs`; calls continue through `dispatch.rs` validation/execution |
+| Events, persistence, snapshots and tool-result recording | `recording.rs` |
+| Behavioral tests and fixtures | `tests/{turns,model_calls,ask,checks,parallel,steering,prompt,recording}.rs`; shared fixtures live in `tests/common.rs` |
 
-Move implementation and its tests together; do not merely move all tests into one large file and call the split complete. Keep helpers private or `pub(super)` as needed, without widening the crate's public API. Update this table to the actual paths after extraction, and put a short concern-to-module index in `react/mod.rs` so an implementation agent can select a read set without opening the whole directory.
+The short concern-to-module index is at the top of `react/mod.rs`. Moved methods and helpers are private or `pub(super)`; the crate's public API is unchanged. Tests moved with their concerns rather than remaining in one large inline module.
 
-State lifetimes need a separate, explicit pass within this refactor. Identify which fields reset for a new prompt versus an iteration, survive across turns, or are shared with child agents before grouping any fields. Candidates such as `iteration`, `retries`, `start_time`, `stall`, `recovery` and `last_call` must retain their current reset points, not be reset wholesale just because they fit a `TurnState` struct. Conversation, cumulative usage/cost, session services and approval/answer routing remain session-owned. A private state grouping is useful only if it reduces the change surface without borrow gymnastics or forwarding boilerplate; mechanical module extraction does not require it.
+State lifetimes were checked separately; no fields were regrouped. `run_turn_inner` resets `iteration`, `start_time` and `stall`, and both top-level entry paths initialize per-turn recovery through `begin_recovery_turn`. `iterate` clears and consumes `last_call`; `model_call.rs` resets `last_truncated` per request. Retry and token totals, conversation, cost/session services, and approval/answer routing retain their existing lifetimes.
 
-The optimization target is the source and tests read to make a change, not the number of Rust files. Measure representative read sets before and after, including shared types/helpers. Smaller files do not automatically save tokens when a task still needs every file, and this work changes neither runtime prompts nor M46's prompt/schema budgets.
+The optimization target is the source and tests read to make a change, not the number of Rust files. M51's before/after representative read-set measurements are recorded in the roadmap using UTF-8 file bytes and include the shared loop module, test index and fixtures. This work changes neither runtime prompts nor M46's prompt/schema budgets.
 
 ### M52: session-scoped workspace execution
 
