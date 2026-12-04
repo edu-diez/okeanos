@@ -235,16 +235,17 @@ impl OpenAIResponsesModel {
         }
         if self.capabilities.thinking
             && (is_openai_reasoning_model(&self.model_id)
-                || params.reasoning.is_some_and(|l| l.effort().is_some()))
+                || params
+                    .reasoning
+                    .as_ref()
+                    .is_some_and(|level| level.effort().is_some()))
         {
-            let effort = params
-                .reasoning
-                .and_then(|l| l.effort())
-                .unwrap_or("medium");
-            obj.insert(
-                "reasoning".into(),
-                json!({"effort": effort, "summary": "auto"}),
-            );
+            if let Some(effort) = params.reasoning.as_ref().and_then(|level| level.effort()) {
+                obj.insert(
+                    "reasoning".into(),
+                    json!({"effort": effort, "summary": "auto"}),
+                );
+            }
             // Needed to replay reasoning statelessly.
             obj.insert("include".into(), json!(["reasoning.encrypted_content"]));
         }
@@ -594,6 +595,7 @@ mod tests {
             tool_calling: true,
             structured_output: true,
             thinking,
+            reasoning_levels: Vec::new(),
             max_context: 400_000,
             max_output: 128_000,
             temperature_supported: true,
@@ -663,7 +665,7 @@ mod tests {
             },
         ];
         let params = GenerationParams {
-            reasoning: Some(ReasoningLevel::High),
+            reasoning: Some(ReasoningLevel::new("high")),
             temperature: Some(0.3),
             ..Default::default()
         };

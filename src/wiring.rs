@@ -190,11 +190,11 @@ pub(crate) fn apply_learned_tier(config: &Config, model_name: &str, caps: &mut M
 pub(crate) fn apply_cli_overrides(
     cli: &Cli,
     config: &Config,
-) -> (
+) -> anyhow::Result<(
     String,
     okeanos::model::ModelCapabilities,
     okeanos::model::GenerationParams,
-) {
+)> {
     use okeanos::model::default_generation_params;
 
     // Start with config values
@@ -228,13 +228,28 @@ pub(crate) fn apply_cli_overrides(
         generation_params.temperature = Some(t);
     }
 
-    if let Some(level) = config
+    let configured_reasoning = config
         .model
         .as_ref()
         .and_then(|m| m.reasoning.as_deref())
-        .and_then(|r| r.parse::<okeanos::model::ReasoningLevel>().ok())
+        .filter(|level| *level != "default");
+    let reasoning = cli.reasoning.as_deref().or(configured_reasoning);
+    if let Some(level) = reasoning
+        && !model_capabilities
+            .reasoning_levels
+            .iter()
+            .any(|supported| supported == level)
     {
-        generation_params.reasoning = Some(level);
+        anyhow::bail!(
+            "reasoning level '{level}' is not supported by '{model_name}'. Valid levels: {}",
+            std::iter::once("default".to_string())
+                .chain(model_capabilities.reasoning_levels.iter().cloned())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    if let Some(level) = reasoning {
+        generation_params.reasoning = Some(okeanos::model::ReasoningLevel::new(level));
     }
 
     if cli.provider.is_some() {
@@ -261,7 +276,7 @@ pub(crate) fn apply_cli_overrides(
         }
     }
 
-    (model_name, model_capabilities, generation_params)
+    Ok((model_name, model_capabilities, generation_params))
 }
 
 /// Re-add messages from a resumed session, keeping reasoning blocks and images.
@@ -577,6 +592,7 @@ pub(crate) fn current_timestamp() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::Parser;
 
     #[test]
     fn model_pricing_overrides_cover_custom_cache_rates() {
@@ -629,5 +645,32 @@ mod tests {
             })
             .unwrap();
         assert!((estimate.total_cost_usd() - 12.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn reasoning_cli_override_is_checked_against_the_model_list() {
+        let config: Config = toml::from_str(
+            r#"
+[model]
+name = "claude-sonnet-4"
+[provider]
+kind = "openai-compatible"
+base_url = "https://gateway.test/v1"
+api_key = "test"
+reasoning_levels = ["xhigh", "max"]
+"#,
+        )
+        .unwrap();
+        let cli = Cli::try_parse_from(["okeanos", "--reasoning", "xhigh"]).unwrap();
+        let (_, _, params) = apply_cli_overrides(&cli, &config).unwrap();
+        assert_eq!(params.reasoning.unwrap().as_str(), "xhigh");
+
+        let cli = Cli::try_parse_from(["okeanos", "--reasoning", "high"]).unwrap();
+        let error = apply_cli_overrides(&cli, &config).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("Valid levels: default, xhigh, max")
+        );
     }
 }

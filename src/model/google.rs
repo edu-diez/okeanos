@@ -749,7 +749,7 @@ impl GoogleModel {
             None
         };
 
-        let thinking_config = match params.reasoning {
+        let thinking_config = match params.reasoning.as_ref() {
             Some(level) if self.capabilities.thinking => Some(serde_json::json!({
                 "thinkingBudget": level.budget_tokens().map_or(0, |b| b as i64),
                 "includeThoughts": level.effort().is_some(),
@@ -1081,6 +1081,7 @@ mod tests {
             tool_calling: true,
             structured_output: true,
             thinking: false,
+            reasoning_levels: Vec::new(),
             max_context: 1048576, // 1M tokens for Gemini 1.5
             max_output: 8192,
             temperature_supported: true,
@@ -1477,7 +1478,7 @@ mod tests {
             None,
         );
         let params = GenerationParams {
-            reasoning: Some(crate::model::ReasoningLevel::Medium),
+            reasoning: Some(crate::model::ReasoningLevel::new("medium")),
             tool_choice: Some(ToolChoice::Required),
             ..Default::default()
         };

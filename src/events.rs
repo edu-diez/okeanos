@@ -256,6 +256,9 @@ pub struct Todo {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Status {
     pub model: String,
+    /// Active reasoning level; omitted when the provider uses its default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<String>,
     pub provider_configured: bool,
     pub tokens_in: u64,
     /// Prompt tokens served from the provider cache.

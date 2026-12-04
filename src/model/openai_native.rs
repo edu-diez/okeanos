@@ -567,7 +567,11 @@ impl OpenAIModel {
         // Reasoning models: `max_completion_tokens`, no sampling params, and an effort level.
         let reasoning_model = is_openai_reasoning_model(&self.model_id);
         let reasoning_effort = if reasoning_model && self.capabilities.thinking {
-            params.reasoning.and_then(|l| l.effort()).map(String::from)
+            params
+                .reasoning
+                .as_ref()
+                .and_then(|level| level.effort())
+                .map(str::to_string)
         } else {
             None
         };
@@ -901,6 +905,7 @@ mod tests {
             tool_calling: true,
             structured_output: true,
             thinking: false,
+            reasoning_levels: Vec::new(),
             max_context: 128000,
             max_output: 8192,
             temperature_supported: true,
@@ -1217,7 +1222,7 @@ mod tests {
         let params = GenerationParams {
             temperature: Some(0.5),
             max_tokens: Some(1000),
-            reasoning: Some(crate::model::ReasoningLevel::High),
+            reasoning: Some(crate::model::ReasoningLevel::new("high")),
             ..Default::default()
         };
         let req = model.build_request(&[], &params, None, true);

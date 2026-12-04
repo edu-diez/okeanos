@@ -394,6 +394,10 @@ pub struct Cli {
     #[arg(long, value_name = "NAME", global = true)]
     pub model: Option<String>,
 
+    /// Reasoning level accepted by the selected model (or "default").
+    #[arg(long, value_name = "LEVEL", global = true)]
+    pub reasoning: Option<String>,
+
     /// Override the provider base URL from config.
     #[arg(long, value_name = "URL", global = true)]
     pub provider: Option<String>,

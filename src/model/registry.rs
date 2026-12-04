@@ -66,6 +66,7 @@ pub struct ProviderSpec {
     pub wire_api: WireApi,
     pub base_url: String,
     pub api_key: String,
+    pub reasoning_body: Option<serde_json::Value>,
 }
 
 impl ProviderSpec {
@@ -81,6 +82,10 @@ impl ProviderSpec {
                 .clone()
                 .unwrap_or_else(|| kind.default_base_url().to_string()),
             api_key: api_key.to_string(),
+            reasoning_body: section
+                .reasoning_body
+                .as_ref()
+                .and_then(|value| serde_json::to_value(value).ok()),
         })
     }
 }
@@ -128,9 +133,10 @@ pub fn build_model(
         (ProviderKind::OpenAI, WireApi::Chat) => {
             Arc::new(OpenAIModel::new(client, url, key, model_id, caps, pricing))
         }
-        (ProviderKind::OpenAICompatible, _) => Arc::new(OpenRouterModel::new(
-            client, url, key, model_id, caps, pricing,
-        )),
+        (ProviderKind::OpenAICompatible, _) => Arc::new(
+            OpenRouterModel::new(client, url, key, model_id, caps, pricing)
+                .with_reasoning_body(spec.reasoning_body.clone()),
+        ),
     }
 }
 

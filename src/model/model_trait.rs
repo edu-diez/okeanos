@@ -17,6 +17,9 @@ pub struct ModelCapabilities {
     pub structured_output: bool,
     /// Model supports a separate thinking/reasoning channel
     pub thinking: bool,
+    /// Reasoning levels accepted by this model, in provider-declared order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_levels: Vec<String>,
     /// Maximum context window in tokens
     pub max_context: usize,
     /// Maximum output tokens per completion
@@ -120,47 +123,51 @@ pub struct GenerationParams {
 }
 
 /// Provider-neutral reasoning effort.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum ReasoningLevel {
-    Off,
-    Low,
-    Medium,
-    High,
-}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct ReasoningLevel(String);
 
 impl ReasoningLevel {
-    /// OpenAI-style `reasoning_effort` value; `None` when reasoning is off.
-    pub fn effort(self) -> Option<&'static str> {
-        match self {
-            ReasoningLevel::Off => None,
-            ReasoningLevel::Low => Some("low"),
-            ReasoningLevel::Medium => Some("medium"),
-            ReasoningLevel::High => Some("high"),
+    pub fn new(level: impl Into<String>) -> Self {
+        Self(level.into())
+    }
+
+    /// OpenAI-style reasoning effort, passed through unchanged unless explicitly off.
+    pub fn effort(&self) -> Option<&str> {
+        (self.0 != "off").then_some(&self.0)
+    }
+
+    /// Token budget for providers whose native reasoning control is a token count.
+    pub fn budget_tokens(&self) -> Option<usize> {
+        match self.0.as_str() {
+            "low" => Some(2_048),
+            "medium" => Some(8_192),
+            "high" => Some(24_576),
+            "xhigh" => Some(32_768),
+            "max" => Some(65_536),
+            _ => None,
         }
     }
 
-    /// Token budget for budget-based providers (Anthropic, Gemini 2.5).
-    pub fn budget_tokens(self) -> Option<usize> {
-        match self {
-            ReasoningLevel::Off => None,
-            ReasoningLevel::Low => Some(2_048),
-            ReasoningLevel::Medium => Some(8_192),
-            ReasoningLevel::High => Some(24_576),
-        }
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
 impl std::str::FromStr for ReasoningLevel {
     type Err = String;
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.to_lowercase().as_str() {
-            "off" | "none" => Ok(ReasoningLevel::Off),
-            "low" => Ok(ReasoningLevel::Low),
-            "medium" | "med" => Ok(ReasoningLevel::Medium),
-            "high" => Ok(ReasoningLevel::High),
-            _ => Err(format!("invalid reasoning level: {s}")),
+        let value = s.trim();
+        if value.is_empty() || value == "default" {
+            return Err("reasoning level must not be empty or 'default'".to_string());
         }
+        Ok(Self(value.to_string()))
+    }
+}
+
+impl std::fmt::Display for ReasoningLevel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
     }
 }
 

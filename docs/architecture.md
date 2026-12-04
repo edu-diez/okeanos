@@ -347,21 +347,18 @@ The scope is passed through read, search, write, edit, delete, foreground proces
 
 Project configuration is not reloaded per ACP session: launch-time layering remains unchanged. Project exec-policy files are loaded relative to each session workspace, respecting that project's trust status, then included in the session's policy without altering process-global policy state. The mock-provider ACP regression exercises real read/write/edit/delete/run tools; focused scope tests cover isolation, invalid roots and child workspace rebinding. A temporary global-root update in `acp_new_session` is not a valid fix because sessions can remain live concurrently.
 
-## Planned: reasoning levels (M53)
+## Per-model reasoning levels (M53)
 
-Implementation map, not shipped behaviour. Requirement: FR-83 in [product-spec.md](design/product-spec.md); scope in [roadmap.md](roadmap.md#planned-per-model-reasoning-levels-m53).
+Implemented in v0.44.0. Requirement: FR-83 in [product-spec.md](design/product-spec.md); UI: [tui-design §5.12a](design/tui-design.md); milestone notes: [roadmap.md](roadmap.md#shipped-per-model-reasoning-levels-m53-in-0440).
 
 | Concern | Where |
 |---|---|
-| Level type and `GenerationParams.reasoning` | `src/model/model_trait.rs` (`ReasoningLevel` becomes an opaque string newtype; `effort()`/`budget_tokens()` move into the adapters that need them) |
-| Per-model level list | `ModelCapabilities` gains `reasoning_levels: Vec<String>`; filled by `Config::model_capabilities` with the existing layering (tier defaults < bundled table < `[models."<id>"]`); bundled table next to `assets/models.json` |
-| Config | `ModelOverride.reasoning_levels`, `ProviderSection.reasoning_levels` and `reasoning_body` (a `toml::Value` validated at load: `{level}` is the only placeholder) |
-| Request shaping | each adapter in `src/model/` maps the level to its native field; `openai.rs` (`kind = "openai-compatible"`) renders the template, defaulting to top-level `reasoning_effort`, or `reasoning: {effort}` for OpenRouter's base URL |
-| Validation | `wiring::apply_cli_overrides` checks `[model] reasoning` and `--reasoning` against the list and returns an error naming the valid levels |
-| Runtime change | `ReactLoop` owns the session level and applies it from the next call (like `set_model`); `/model` keeps it only if the new model lists it |
-| UI/RPC | `/thinking` picker and status-bar suffix in `src/ui/`; `status.reasoning` in `src/events.rs`; `set_reasoning` in `src/modes/rpc.rs` and `rpc_ws.rs` |
+| Opaque `ReasoningLevel` and capability list | `src/model/model_trait.rs`; `Config::build_capabilities_base` resolves model override > provider declaration > the explicit bundled model-family table in `src/model/reasoning.rs` > no levels |
+| Config and request shaping | `src/config/mod.rs` validates declared levels and `{level}` templates; adapters in `src/model/` shape native requests; OpenAI-compatible requests use configured `reasoning_body`, top-level `reasoning_effort`, or OpenRouter's `reasoning.effort` shape |
+| CLI/runtime control | `--reasoning` is checked by `src/wiring.rs`; session-local `ReasoningControl` in `src/harness/react/reasoning.rs` applies the choice on the next model call and resets an unsupported choice on model switch |
+| UI and RPC | `/thinking` picker in `src/ui/components/reasoning_picker.rs`; `status.reasoning` in `src/events.rs` is shared with the status bar and headless/RPC streams; `set_reasoning` is registered by both RPC transports |
 
-The harness `lib` still never depends on `ui`, `headless` or `cli`, and no dependency is added. The template is data, not code: a gateway that changes its field needs a config edit only.
+Reasoning selection is session-only and never persisted to config. `default` means no reasoning parameter. No dependency was added, and the harness dependency boundary is unchanged.
 
 ## Planned: capabilities from the model listing (M54)
 

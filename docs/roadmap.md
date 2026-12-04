@@ -2,7 +2,7 @@
 
 Where okeanos is, how work is organized, and what is next. For the full release history see [CHANGELOG.md](../CHANGELOG.md); for requirements see [design/product-spec.md](design/product-spec.md).
 
-**Current version:** `0.43.3` (pre-1.0: any minor release may contain breaking changes).
+**Current version:** `0.44.0` (pre-1.0: any minor release may contain breaking changes).
 
 ## How we work
 
@@ -73,6 +73,7 @@ Where okeanos is, how work is organized, and what is next. For the full release 
 | 0.43.1 | — | Session cost estimates are shown by default, using provider-reported usage and known model pricing |
 | 0.43.2 | M51 | ReAct implementation and behavioral tests split into concern-oriented modules; no runtime behavior change |
 | 0.43.3 | M52 | ACP session CWD controls relative file and process execution, with isolated roots, sandbox settings, environment policy and background jobs |
+| 0.44.0 | M53 | Opaque per-model reasoning levels, config/CLI/TUI/RPC selection, provider-aware request shaping and live status reporting |
 
 ## Next
 
@@ -98,20 +99,15 @@ M52 is independent of M51. Its code map and implementation boundaries are in [ar
 
 Regression coverage: `acp_session_cwd_controls_tools` exercises real read/write/edit/delete/foreground-run tools using a mock provider; `acp_background_run_uses_session_scope` covers background process CWD and per-session job lookup; `acp_sessions_keep_independent_roots` interleaves separate live sessions; `acp_denied_write_does_not_change_session_workspace` exercises denial through the ACP approval policy. `acp_session_scope_fails_closed`, `session_scopes_keep_roots_and_relative_paths_independent` and `child_scope_rebinds_base_without_inheriting_parent_workspace` cover invalid roots and isolation. FR-13, FR-19, FR-48 and FR-50 now map to these tests. No visual change or new event was introduced.
 
-### Planned: per-model reasoning levels (M53)
+### Shipped: per-model reasoning levels (M53 in 0.44.0)
 
-Not implemented or released. Requirement: [FR-83](design/product-spec.md); UI: [tui-design §5.12a](design/tui-design.md); code map: [architecture.md: reasoning levels](architecture.md#planned-reasoning-levels-m53).
+Requirement: [FR-83](design/product-spec.md); UI: [tui-design §5.12a](design/tui-design.md); code map: [architecture.md: reasoning levels](architecture.md#per-model-reasoning-levels-m53).
 
-Goal: pick the reasoning level from the list the active model actually accepts (`low`, `high`, `xhigh`, `max`, or whatever a provider defines) at runtime, without code changes when a gateway changes.
+`ReasoningLevel` is an opaque string. Capability lists resolve in priority order from `[models."<id>"].reasoning_levels`, the selected provider's `reasoning_levels`, then a conservative bundled model-family table; unknown models have no guessed levels. `default` always means omit the reasoning parameter. Config and `--reasoning` validation fail with the accepted choices instead of silently ignoring unsupported legacy config values.
 
-Motivation: `[model] reasoning` is a fixed `off|low|medium|high` enum set only in config. For `kind = "openai-compatible"` it is sent as OpenRouter's `reasoning: {effort}`. A probe of one corporate gateway (Anthropic model, `/chat/completions`) showed it validates a top-level `reasoning_effort` against `low|medium|high|xhigh|max`, rejects `none` with HTTP 422, and publishes no per-model level list; whether it ignores `reasoning: {effort}` or `thinking: {budget_tokens}` could not be established from adaptive-thinking output. So the level list cannot be discovered from the provider and must be declared, and the OpenAI-compatible request shape must be configurable.
+The level applies from the next model call and remains session-only. `/model` preserves a selection only when the new model supports it; otherwise it resets to `default` and logs the change. OpenAI-compatible providers can configure a nested `reasoning_body` template; absent a template, requests use top-level `reasoning_effort`, except OpenRouter URLs, which use `reasoning.effort`. The TUI exposes `/thinking`; `--reasoning`, RPC/WebSocket `set_reasoning`, and `status.reasoning` provide the corresponding non-TUI surfaces.
 
-Scope:
-- Replace the `ReasoningLevel` enum with an opaque level plus a per-model list (user `reasoning_levels`, then a small bundled table for built-in providers, else none). Always offer `default` (send nothing).
-- Make `kind = "openai-compatible"` send top-level `reasoning_effort` by default, keep OpenRouter's shape for OpenRouter's URL, and allow a `reasoning_body` template with a `{level}` placeholder for anything else.
-- Add `/thinking`, `--reasoning`, RPC `set_reasoning`, an optional `status.reasoning` and a status-bar suffix.
-
-Acceptance: the FR-83 test list; no network in unit tests; existing configs with `reasoning = "low|medium|high"` keep working where a list contains them and otherwise fail with a message naming the valid levels (a deliberate behaviour change from today's silent ignore, called out in the changelog). Ship as a minor version.
+Regression coverage includes capability-source priority, config and CLI validation, template validation/substitution, OpenAI-compatible request shapes, picker rendering/selection and session-level/model-switch behavior. Existing configuration using `reasoning = "low|medium|high"` remains valid only when the selected model declares that level; unsupported values now fail explicitly.
 
 ### Planned: capabilities from the provider's model listing (M54)
 

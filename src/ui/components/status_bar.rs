@@ -95,20 +95,29 @@ impl StatusBar {
     /// shown: they are in the `status` event for headless/RPC consumers.
     fn build_line(&self, status: &Status) -> Line<'static> {
         let muted = self.theme.style(SemanticRole::CanvasMuted);
-        let mut spans = vec![
-            Span::styled(
-                status.model.clone(),
-                self.theme
-                    .style(SemanticRole::Tool)
-                    .add_modifier(Modifier::BOLD),
-            ),
+        let mut spans = vec![Span::styled(
+            status.model.clone(),
+            self.theme
+                .style(SemanticRole::Tool)
+                .add_modifier(Modifier::BOLD),
+        )];
+        if let Some(reasoning) = &status.reasoning {
+            spans.extend([
+                Span::raw(" "),
+                Span::styled(
+                    format!("({reasoning})"),
+                    self.theme.style(SemanticRole::CanvasMuted),
+                ),
+            ]);
+        }
+        spans.extend([
             Span::raw("  "),
             Span::styled("tokens: ", muted),
             Span::styled(
                 status.tokens_in.to_string(),
                 self.theme.style(SemanticRole::CanvasFg),
             ),
-        ];
+        ]);
         if status.cache_read_tokens > 0 {
             spans.extend([
                 Span::raw(" ("),
@@ -219,6 +228,7 @@ mod tests {
             retries: 0,
             mode: "default".into(),
             mcp: None,
+            reasoning: None,
         }
     }
 
@@ -244,6 +254,22 @@ mod tests {
         let mut s = status();
         s.cache_read_tokens = 3;
         assert!(text(&bar.build_line(&s)).starts_with("m  tokens: 10 (3 cached)/2"));
+    }
+
+    #[test]
+    fn line_shows_reasoning_suffix_only_when_set_at_both_widths() {
+        let mut bar = StatusBar::default();
+        let mut s = status();
+        s.reasoning = Some("xhigh".into());
+        for width in [80, 120] {
+            bar.set_width(width);
+            assert!(text(&bar.build_line(&s)).starts_with("m (xhigh)  tokens:"));
+        }
+        s.reasoning = None;
+        assert_eq!(
+            text(&bar.build_line(&s)),
+            "m  tokens: 10/2  cost est: $0.0000"
+        );
     }
 
     #[test]

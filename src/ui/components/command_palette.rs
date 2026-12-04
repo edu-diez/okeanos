@@ -29,6 +29,7 @@ pub enum CommandAction {
     Rotate,
     Provider,
     Model,
+    Thinking,
     Custom(String),
 }
 
@@ -48,6 +49,7 @@ impl CommandAction {
             CommandAction::Rotate => "/rotate",
             CommandAction::Provider => "/provider",
             CommandAction::Model => "/model",
+            CommandAction::Thinking => "/thinking",
             CommandAction::Custom(s) => s,
         }
     }
@@ -67,6 +69,7 @@ impl CommandAction {
             CommandAction::Rotate => "Rotate session log (start new segment)",
             CommandAction::Provider => "Add or change a provider (setup)",
             CommandAction::Model => "Switch to another model of your providers",
+            CommandAction::Thinking => "Set this session's reasoning level",
             CommandAction::Custom(_) => "Custom command",
         }
     }
@@ -96,6 +99,7 @@ impl CommandAction {
             CommandAction::Rotate,
             CommandAction::Provider,
             CommandAction::Model,
+            CommandAction::Thinking,
         ]
     }
 }
@@ -493,7 +497,16 @@ mod tests {
         let palette = CommandPalette::new(test_theme());
         assert!(!palette.is_visible());
         assert_eq!(palette.query(), "");
-        assert_eq!(palette.filtered.len(), 12); // built-in commands (including /compact, /context, /rotate, /provider, /model)
+        assert_eq!(palette.filtered.len(), 13); // built-in commands (including /compact, /context, /rotate, /provider, /model, /thinking)
+    }
+
+    #[test]
+    fn thinking_is_a_parseable_palette_and_composer_command() {
+        assert_eq!(
+            CommandAction::parse("/thinking"),
+            Some(CommandAction::Thinking)
+        );
+        assert_eq!(CommandAction::Thinking.command(), "/thinking");
     }
 
     #[test]
@@ -528,9 +541,9 @@ mod tests {
         assert_eq!(palette.filtered.len(), 1);
         assert_eq!(palette.filtered[0], CommandAction::Undo);
 
-        // Type "/t" should match /todos
+        // Type "/to" should match /todos, not /thinking
         palette.query.clear();
-        palette.query.push_str("/t");
+        palette.query.push_str("/to");
         palette.filter();
         assert_eq!(palette.filtered.len(), 1);
         assert_eq!(palette.filtered[0], CommandAction::Todos);

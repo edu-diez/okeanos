@@ -6,7 +6,7 @@ pub(crate) async fn run_headless(
     prompt: Option<String>,
 ) -> anyhow::Result<()> {
     // Apply CLI overrides to config
-    let (model_name, model_capabilities, generation_params) = apply_cli_overrides(cli, config);
+    let (model_name, model_capabilities, generation_params) = apply_cli_overrides(cli, config)?;
 
     // Determine project root (CWD or --root)
     let project_root = cli

@@ -14,7 +14,7 @@ pub(crate) async fn run_rpc(
     use tokio::sync::mpsc;
 
     // Apply CLI overrides to config
-    let (model_name, model_capabilities, generation_params) = apply_cli_overrides(cli, config);
+    let (model_name, model_capabilities, generation_params) = apply_cli_overrides(cli, config)?;
 
     // Determine project root (CWD or --root)
     let project_root = cli
@@ -334,6 +334,8 @@ pub(crate) async fn run_rpc(
     let rpc_approval_tx_for_rpc = rpc_approval_tx.clone();
     let loop_running = Arc::new(AtomicBool::new(true));
     let loop_running_for_rpc = loop_running.clone();
+    let reasoning_control = loop_.reasoning_control();
+    let reasoning_event_tx = event_tx.clone();
 
     let context_snapshot_for_rpc = context_snapshot.clone();
     rpc_module.register_async_method(
@@ -348,6 +350,41 @@ pub(crate) async fn run_rpc(
                     })?
                     .clone();
                 Ok::<serde_json::Value, ErrorObject<'static>>(serde_json::json!(report))
+            }
+        },
+    )?;
+
+    rpc_module.register_async_method(
+        "set_reasoning",
+        move |params: Params, _ctx: Arc<()>, _ext: jsonrpsee::server::Extensions| {
+            let control = reasoning_control.clone();
+            let events = reasoning_event_tx.clone();
+            async move {
+                #[derive(serde::Deserialize)]
+                struct SetReasoningParams {
+                    level: String,
+                }
+                let params: SetReasoningParams = params.parse().map_err(|_| {
+                    ErrorObject::owned(-32602, "expected { level: string }", None::<()>)
+                })?;
+                let status = control.set(&params.level).map_err(|error| {
+                    ErrorObject::owned(-32602, error, None::<()>)
+                })?;
+                let message = if params.level == "default" {
+                    "Thinking set to default.".to_string()
+                } else {
+                    format!("Thinking set to {}.", params.level)
+                };
+                let _ = events.send(Event::Log(okeanos::events::Log {
+                    level: okeanos::events::LogLevel::Info,
+                    message,
+                }));
+                if let Some(status) = status {
+                    let _ = events.send(Event::Status(status));
+                }
+                Ok::<serde_json::Value, ErrorObject<'static>>(
+                    serde_json::json!({"set": true, "reasoning": if params.level == "default" { None } else { Some(params.level) }}),
+                )
             }
         },
     )?;

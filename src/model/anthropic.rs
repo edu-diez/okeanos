@@ -616,7 +616,10 @@ impl AnthropicModel {
 
         // Extended thinking: needs a budget below max_tokens, forbids temperature/top_p
         // and any forced tool choice.
-        let level = params.reasoning.filter(|_| self.capabilities.thinking);
+        let level = params
+            .reasoning
+            .as_ref()
+            .filter(|_| self.capabilities.thinking);
         let mut max_tokens = params.max_tokens.unwrap_or(self.capabilities.max_output);
         let mut thinking = None;
         if let Some(budget) = level.and_then(|l| l.budget_tokens()) {
@@ -1295,6 +1298,7 @@ mod tests {
             tool_calling: true,
             structured_output: true,
             thinking: true,
+            reasoning_levels: Vec::new(),
             max_context: 200000,
             max_output: 8192,
             temperature_supported: true,
@@ -1716,7 +1720,7 @@ mod tests {
         let params = GenerationParams {
             temperature: Some(0.2),
             max_tokens: Some(4096),
-            reasoning: Some(crate::model::ReasoningLevel::High),
+            reasoning: Some(crate::model::ReasoningLevel::new("high")),
             tool_choice: Some(ToolChoice::Required),
             ..Default::default()
         };

@@ -41,12 +41,14 @@ impl<M: Model + 'static> ReactLoop<M> {
         'attempt: loop {
             let attempt_start = Instant::now();
             let attempt_no = attempt;
+            let mut generation_params = self.config.generation_params.clone();
+            generation_params.reasoning = self.reasoning_control.current();
             // Get a streaming response from the model
             let stream_result = tokio::select! {
                 biased;
                 result = self.model.stream(
                     &messages,
-                    &self.config.generation_params,
+                    &generation_params,
                     native_tools.as_deref(),
                 ) => result,
                 _ = shutdown_rx.recv() => {

@@ -13,8 +13,13 @@ impl<M: Model + 'static> ReactLoop<M> {
         let specs = tools.specs();
         let tool_overhead = tool_overhead_tokens(&specs, model.capabilities().tool_calling);
         conversation.set_tool_overhead(tool_overhead);
+        let reasoning_control = ReasoningControl::new(
+            model.capabilities(),
+            config.generation_params.reasoning.clone(),
+        );
         Self {
             model,
+            reasoning_control,
             summarizer: None,
             conversation,
             tools,
@@ -103,14 +108,45 @@ impl<M: Model + 'static> ReactLoop<M> {
 
     /// Replace the model between turns, e.g. after the provider was (re)configured.
     /// The conversation keeps its history, tier and context cap.
-    pub fn set_model(&mut self, model: Arc<M>) {
+    pub fn set_model(&mut self, model: Arc<M>) -> bool {
         self.recovery.model_id = model.model_id().to_string();
         if let Some(tracker) = &mut self.cost_tracker {
             tracker.set_model(model.model_id().to_string(), model.capabilities().clone());
         }
+        let (reasoning_reset, status) = self
+            .reasoning_control
+            .set_model_capabilities(model.capabilities());
         self.model = model;
         self.refresh_tool_overhead();
         self.refresh_context_snapshot();
+        if let Some(status) = status {
+            self.emit_event(crate::events::Event::Status(status));
+        }
+        reasoning_reset
+    }
+
+    /// Shared control surface for runtime reasoning changes from RPC.
+    pub fn reasoning_control(&self) -> ReasoningControl {
+        self.reasoning_control.clone()
+    }
+
+    /// Change the session reasoning level after validating it against this model.
+    pub async fn set_reasoning(&mut self, level: &str) -> Result<(), String> {
+        let status = self.reasoning_control.set(level)?;
+        if let Some(status) = status {
+            self.emit_event(crate::events::Event::Status(status));
+        } else {
+            self.emit_status().await;
+        }
+        Ok(())
+    }
+
+    pub fn reasoning_level(&self) -> Option<crate::model::ReasoningLevel> {
+        self.reasoning_control.current()
+    }
+
+    pub fn reasoning_levels(&self) -> Vec<String> {
+        self.reasoning_control.levels()
     }
 
     /// Get the model capabilities.

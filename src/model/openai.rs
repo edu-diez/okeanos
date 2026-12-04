@@ -44,6 +44,28 @@ struct ChatCompletionRequest {
     /// OpenRouter unified reasoning control: `{"effort": "high"}`.
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning: Option<Value>,
+    /// Standard OpenAI-compatible reasoning control.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<String>,
+}
+
+fn replace_level(value: &Value, level: &str) -> Value {
+    match value {
+        Value::String(text) => Value::String(text.replace("{level}", level)),
+        Value::Array(values) => Value::Array(
+            values
+                .iter()
+                .map(|value| replace_level(value, level))
+                .collect(),
+        ),
+        Value::Object(values) => Value::Object(
+            values
+                .iter()
+                .map(|(key, value)| (key.clone(), replace_level(value, level)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
 }
 
 /// OpenAI-compatible tool definition.
@@ -212,6 +234,7 @@ pub struct OpenRouterModel {
     model_id: String,
     capabilities: ModelCapabilities,
     pricing: Option<ModelPricing>,
+    reasoning_body: Option<Value>,
 }
 
 impl OpenRouterModel {
@@ -231,7 +254,14 @@ impl OpenRouterModel {
             model_id: model_id.to_string(),
             capabilities,
             pricing,
+            reasoning_body: None,
         }
+    }
+
+    /// Use a provider-specific request-body template for reasoning levels.
+    pub fn with_reasoning_body(mut self, body: Option<Value>) -> Self {
+        self.reasoning_body = body;
+        self
     }
 
     /// Create from OpenRouter discovery metadata.
@@ -245,6 +275,7 @@ impl OpenRouterModel {
             tool_calling: discovered.supports_tools,
             structured_output: discovered.supports_structured_output,
             thinking: false,
+            reasoning_levels: Vec::new(),
             max_context: discovered.context_length,
             max_output: discovered.max_output_tokens,
             temperature_supported: true,
@@ -398,7 +429,7 @@ impl OpenRouterModel {
         params: &GenerationParams,
         tools: Option<&[ToolSpec]>,
         stream: bool,
-    ) -> ChatCompletionRequest {
+    ) -> Value {
         let openai_messages: Vec<OpenAIMessage> = Self::to_openai_messages(messages);
 
         let openai_tools = tools.map(Self::to_openai_tools);
@@ -414,16 +445,22 @@ impl OpenRouterModel {
             _ => Value::String("auto".into()),
         });
 
-        let reasoning = if self.capabilities.thinking {
-            params
-                .reasoning
-                .and_then(|l| l.effort())
-                .map(|effort| serde_json::json!({"effort": effort}))
-        } else {
-            None
-        };
-
-        ChatCompletionRequest {
+        let level = params
+            .reasoning
+            .as_ref()
+            .filter(|_| self.capabilities.thinking);
+        let openrouter = reqwest::Url::parse(&self.base_url)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_ascii_lowercase))
+            .is_some_and(|host| host == "openrouter.ai" || host.ends_with(".openrouter.ai"));
+        let reasoning = (self.reasoning_body.is_none() && openrouter)
+            .then(|| level.and_then(|level| level.effort()))
+            .flatten()
+            .map(|effort| serde_json::json!({"effort": effort}));
+        let reasoning_effort = (self.reasoning_body.is_none() && !openrouter)
+            .then(|| level.and_then(|level| level.effort()).map(str::to_string))
+            .flatten();
+        let mut body = serde_json::to_value(ChatCompletionRequest {
             model: self.model_id.clone(),
             messages: openai_messages,
             temperature: params.temperature,
@@ -434,7 +471,17 @@ impl OpenRouterModel {
             tools: openai_tools,
             tool_choice,
             reasoning,
+            reasoning_effort,
+        })
+        .expect("chat completion request is JSON serializable");
+        if let (Some(template), Some(level)) = (&self.reasoning_body, level)
+            && let (Some(body), Some(fields)) = (body.as_object_mut(), template.as_object())
+        {
+            for (key, value) in fields {
+                body.insert(key.clone(), replace_level(value, level.as_str()));
+            }
         }
+        body
     }
 }
 
@@ -758,6 +805,7 @@ mod tests {
             tool_calling: true,
             structured_output: true,
             thinking: false,
+            reasoning_levels: Vec::new(),
             max_context: 128000,
             max_output: 8192,
             temperature_supported: true,
@@ -1007,12 +1055,12 @@ mod tests {
             ..Default::default()
         };
         let request = model.build_request(&messages, &params, None, false);
-        assert_eq!(request.model, "gpt-4o");
-        assert_eq!(request.messages.len(), 1);
-        assert_eq!(request.temperature, Some(0.7));
-        assert_eq!(request.max_tokens, Some(100));
-        assert_eq!(request.stream, Some(false));
-        assert!(request.tools.is_none());
+        assert_eq!(request["model"], "gpt-4o");
+        assert_eq!(request["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(request["temperature"], 0.7);
+        assert_eq!(request["max_tokens"], 100);
+        assert_eq!(request["stream"], false);
+        assert!(request.get("tools").is_none());
     }
 
     #[test]
@@ -1038,11 +1086,10 @@ mod tests {
             serde_json::json!({"type": "object"}),
         )];
         let request = model.build_request(&messages, &params, Some(&specs), false);
-        assert!(request.tools.is_some());
-        let tools = request.tools.unwrap();
+        let tools = request["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0].r#type, "function");
-        assert_eq!(request.tool_choice, Some(Value::String("auto".into())));
+        assert_eq!(tools[0]["type"], "function");
+        assert_eq!(request["tool_choice"], "auto");
     }
 
     #[test]
@@ -1058,11 +1105,11 @@ mod tests {
             None,
         );
         let params = GenerationParams {
-            reasoning: Some(crate::model::ReasoningLevel::Low),
+            reasoning: Some(crate::model::ReasoningLevel::new("low")),
             ..Default::default()
         };
         let request = model.build_request(&[], &params, None, true);
-        assert_eq!(request.reasoning.unwrap()["effort"], "low");
+        assert_eq!(request["reasoning"]["effort"], "low");
 
         let mut sse = SseStream::new(futures::stream::empty());
         let chunk = sse
@@ -1072,6 +1119,44 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(chunk.thinking.as_deref(), Some("hm"));
+    }
+
+    #[test]
+    fn openai_compatible_reasoning_uses_effort_and_nested_templates() {
+        let mut caps = test_capabilities();
+        caps.thinking = true;
+        let params = GenerationParams {
+            reasoning: Some(crate::model::ReasoningLevel::new("xhigh")),
+            ..Default::default()
+        };
+        let generic = OpenRouterModel::new(
+            reqwest::Client::new(),
+            "https://gateway.test/v1",
+            "key",
+            "m",
+            caps.clone(),
+            None,
+        );
+        assert_eq!(
+            generic.build_request(&[], &params, None, false)["reasoning_effort"],
+            "xhigh"
+        );
+
+        let templated = OpenRouterModel::new(
+            reqwest::Client::new(),
+            "https://gateway.test/v1",
+            "key",
+            "m",
+            caps,
+            None,
+        )
+        .with_reasoning_body(Some(serde_json::json!({
+            "reasoning": {"effort": "{level}", "options": ["use-{level}"]}
+        })));
+        let request = templated.build_request(&[], &params, None, false);
+        assert_eq!(request["reasoning"]["effort"], "xhigh");
+        assert_eq!(request["reasoning"]["options"][0], "use-xhigh");
+        assert!(request.get("reasoning_effort").is_none());
     }
 
     #[test]

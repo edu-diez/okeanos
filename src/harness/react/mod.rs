@@ -43,6 +43,7 @@ mod error;
 mod model_call;
 mod parallel;
 mod prompt;
+mod reasoning;
 mod recording;
 mod recovery;
 mod setup;
@@ -54,6 +55,7 @@ pub use config::{FallbackConfig, ReactConfig};
 pub use error::ReactError;
 use model_call::CallTiming;
 use prompt::tool_overhead_tokens;
+pub use reasoning::ReasoningControl;
 use recording::{current_timestamp, tool_result_from_exec};
 use stall::{StallDetector, Verdict};
 
@@ -71,6 +73,7 @@ pub enum LoopDecision {
 /// The ReAct loop harness.
 pub struct ReactLoop<M: Model> {
     model: Arc<M>,
+    reasoning_control: ReasoningControl,
     /// Optional cheaper model used to write compaction summaries.
     summarizer: Option<Arc<dyn Model>>,
     conversation: Conversation,

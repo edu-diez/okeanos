@@ -216,7 +216,7 @@ impl<M: Model + 'static> ReactLoop<M> {
             self.conversation.estimated_tokens() as u64
         };
 
-        self.emit_event(Event::Status(crate::events::Status {
+        let status = self.reasoning_control.update_status(crate::events::Status {
             model: self.model.model_id().to_string(),
             provider_configured: !self.model.model_id().is_empty(),
             tokens_in,
@@ -227,7 +227,9 @@ impl<M: Model + 'static> ReactLoop<M> {
             retries: self.retries,
             mode: self.policy.mode().as_str().to_string(),
             mcp: self.mcp_summary,
-        }));
+            reasoning: None,
+        });
+        self.emit_event(Event::Status(status));
     }
 
     /// Emit an error event to the event stream.
@@ -272,7 +274,7 @@ impl<M: Model + 'static> ReactLoop<M> {
             permission_mode: self.policy.mode().as_str().to_string(),
             temperature: params.temperature,
             max_tokens: params.max_tokens,
-            reasoning: params.reasoning.map(|r| format!("{r:?}").to_lowercase()),
+            reasoning: params.reasoning.as_ref().map(ToString::to_string),
             ts: current_timestamp(),
         }));
     }

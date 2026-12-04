@@ -14,7 +14,7 @@ use crate::ui::components::welcome_screen::WelcomeAction;
 use crate::ui::components::{
     ApprovalModal, CommandAction, CommandPalette, ComposerMouse, ConfigModal, ConfigModalResult,
     ConversationPane, FleetView, InputComposer, LogTailPanel, ModelPicker, ModelSource,
-    QuestionCard, StatusBar, TodoPanel, WelcomeScreen,
+    QuestionCard, ReasoningPicker, StatusBar, TodoPanel, WelcomeScreen,
 };
 use crate::ui::layout::LayoutRects;
 
@@ -65,10 +65,13 @@ pub struct TerminalApp {
     pub welcome_screen: WelcomeScreen,
     pub config_modal: ConfigModal,
     pub model_picker: ModelPicker,
+    pub reasoning_picker: ReasoningPicker,
     /// Lists the configured providers when /model opens the picker (reads the config afresh).
     model_sources: Option<ModelSourcesFn>,
     /// `model.name` of the running model, marked in the picker.
     current_model: String,
+    current_reasoning: Option<String>,
+    reasoning_levels: Vec<String>,
     pub config_modal_tx: mpsc::Sender<ConfigModalResult>,
     pub config_modal_rx: Option<mpsc::Receiver<ConfigModalResult>>,
     pub event_rx: EventReceiver,
@@ -224,8 +227,11 @@ impl TerminalApp {
             welcome_screen,
             config_modal,
             model_picker: ModelPicker::new(theme.clone()),
+            reasoning_picker: ReasoningPicker::new(theme.clone()),
             model_sources: None,
             current_model: String::new(),
+            current_reasoning: None,
+            reasoning_levels: Vec::new(),
             config_modal_tx,
             config_modal_rx: Some(config_modal_rx),
             event_rx,
@@ -466,6 +472,17 @@ impl TerminalApp {
         self.current_model = name.to_string();
     }
 
+    pub fn set_reasoning_options(
+        &mut self,
+        model: &str,
+        levels: Vec<String>,
+        current: Option<String>,
+    ) {
+        self.current_model = model.to_string();
+        self.reasoning_levels = levels;
+        self.current_reasoning = current;
+    }
+
     pub fn set_context_snapshot(
         &mut self,
         snapshot: Arc<std::sync::RwLock<crate::context::ContextBreakdown>>,
@@ -477,6 +494,10 @@ impl TerminalApp {
     /// should then switch to it.
     pub fn take_model_switch(&mut self) -> Option<String> {
         self.model_picker.take_selection()
+    }
+
+    pub fn take_reasoning_selection(&mut self) -> Option<String> {
+        self.reasoning_picker.take_selection()
     }
 
     /// Open the model picker (`/model`).
@@ -496,6 +517,30 @@ impl TerminalApp {
             return;
         }
         self.model_picker.show(sources, &self.current_model);
+    }
+
+    async fn open_reasoning_picker(&mut self) {
+        use crate::events::LogLevel;
+        if self.turn_in_progress {
+            self.refuse_during_turn("/thinking").await;
+            return;
+        }
+        if self.reasoning_levels.is_empty() {
+            self.emit_log(
+                LogLevel::Warn,
+                format!(
+                    "No reasoning levels are known for {}. List them under [models.\"{}\"] reasoning_levels in your config.",
+                    self.current_model, self.current_model
+                ),
+            )
+            .await;
+            return;
+        }
+        self.reasoning_picker.show(
+            &self.current_model,
+            &self.reasoning_levels,
+            self.current_reasoning.as_deref(),
+        );
     }
 
     /// Check if welcome screen is visible.
@@ -698,6 +743,7 @@ impl TerminalApp {
                     &self.welcome_screen,
                     &self.config_modal,
                     &self.model_picker,
+                    &self.reasoning_picker,
                     &theme,
                 )
             })?;
@@ -741,6 +787,8 @@ impl TerminalApp {
             self.config_modal.paste(text);
         } else if self.model_picker.is_visible() {
             self.model_picker.paste(text);
+        } else if self.reasoning_picker.is_visible() {
+            let _ = text;
         } else if self.question_card.is_visible() {
             self.question_card.paste(text);
         } else if !self.welcome_screen.is_visible()
@@ -763,6 +811,10 @@ impl TerminalApp {
 
         if self.model_picker.is_visible() {
             self.model_picker.handle_mouse(mouse);
+            return;
+        }
+        if self.reasoning_picker.is_visible() {
+            self.reasoning_picker.handle_mouse(mouse);
             return;
         }
 
@@ -854,6 +906,10 @@ impl TerminalApp {
 
         if self.model_picker.is_visible() {
             self.model_picker.handle_key(key);
+            return Ok(true);
+        }
+        if self.reasoning_picker.is_visible() {
+            self.reasoning_picker.handle_key(key);
             return Ok(true);
         }
 
@@ -1057,7 +1113,7 @@ impl TerminalApp {
             CommandAction::Help => {
                 self.emit_log(
                     crate::events::LogLevel::Info,
-                    "Help: Ctrl+P opens the command palette; type a command (/undo, /redo, /todos, /logs, /compact, /context, /rotate, /provider, /model, /approve, /deny) in the prompt to run it"
+                    "Help: Ctrl+P opens the command palette; type a command (/undo, /redo, /todos, /logs, /compact, /context, /rotate, /provider, /model, /thinking, /approve, /deny) in the prompt to run it"
                         .to_string(),
                 )
                 .await;
@@ -1150,6 +1206,7 @@ impl TerminalApp {
             }
             CommandAction::Provider => self.open_config_modal(),
             CommandAction::Model => self.open_model_picker().await,
+            CommandAction::Thinking => self.open_reasoning_picker().await,
             CommandAction::Custom(_) => {}
         }
     }
@@ -1184,6 +1241,7 @@ impl TerminalApp {
             self.question_card.set_theme(theme.clone());
             self.command_palette.set_theme(theme.clone());
             self.model_picker.set_theme(theme.clone());
+            self.reasoning_picker.set_theme(theme.clone());
             self.input_composer.set_theme(theme.clone());
             self.welcome_screen.set_theme(theme.clone());
             self.layout = LayoutRects::new(
@@ -1206,6 +1264,7 @@ impl TerminalApp {
             // Update status bar
             if let Event::Status(status) = &event {
                 self.status_bar.update(status.clone());
+                self.current_reasoning = status.reasoning.clone();
                 // Track provider_configured from status events
                 self.provider_configured = status.provider_configured;
             }
@@ -1262,6 +1321,7 @@ impl TerminalApp {
         welcome_screen: &WelcomeScreen,
         config_modal: &ConfigModal,
         model_picker: &ModelPicker,
+        reasoning_picker: &ReasoningPicker,
         theme: &Theme,
     ) {
         let area = frame.area();
@@ -1315,6 +1375,9 @@ impl TerminalApp {
 
         if model_picker.is_visible() {
             model_picker.render(area, frame.buffer_mut());
+        }
+        if reasoning_picker.is_visible() {
+            reasoning_picker.render(area, frame.buffer_mut());
         }
 
         // Render approval modal overlay

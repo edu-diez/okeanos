@@ -350,6 +350,62 @@ impl std::fmt::Debug for RedactedProviderSection<'_> {
     }
 }
 
+fn validate_reasoning_levels(levels: &[String], key: &str) -> Result<(), ConfigError> {
+    let mut seen = std::collections::HashSet::new();
+    for level in levels {
+        if level.is_empty() || level.trim() != level || level == "default" {
+            return Err(ConfigError::Validation {
+                message: format!(
+                    "{key} entries must be non-empty reasoning levels; 'default' is reserved"
+                ),
+            });
+        }
+        if !seen.insert(level) {
+            return Err(ConfigError::Validation {
+                message: format!("{key} contains duplicate level '{level}'"),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn validate_reasoning_template(value: &toml::Value, key: &str) -> Result<(), ConfigError> {
+    match value {
+        toml::Value::String(text) => {
+            let mut rest = text.as_str();
+            while let Some(open) = rest.find('{') {
+                rest = &rest[open + 1..];
+                let Some(close) = rest.find('}') else {
+                    return Err(ConfigError::Validation {
+                        message: format!("{key} contains an unmatched '{{'"),
+                    });
+                };
+                let placeholder = &rest[..close];
+                if placeholder != "level" {
+                    return Err(ConfigError::Validation {
+                        message: format!(
+                            "{key} has unknown placeholder '{{{placeholder}}}'; only '{{level}}' is supported"
+                        ),
+                    });
+                }
+                rest = &rest[close + 1..];
+            }
+        }
+        toml::Value::Array(items) => {
+            for item in items {
+                validate_reasoning_template(item, key)?;
+            }
+        }
+        toml::Value::Table(items) => {
+            for item in items.values() {
+                validate_reasoning_template(item, key)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 #[allow(dead_code)]
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct ModelSection {
@@ -358,7 +414,7 @@ pub struct ModelSection {
     pub max_context: Option<usize>,
     pub max_output: Option<usize>,
     pub temperature: Option<f64>,
-    /// Reasoning effort: "off", "low", "medium" or "high". Unset keeps provider defaults.
+    /// Reasoning level listed by this model. "default" delegates to the provider.
     #[serde(default)]
     pub reasoning: Option<String>,
     /// Refresh the models.dev catalog cache in the background (default true).
@@ -408,6 +464,12 @@ pub struct ProviderSection {
     pub wire_api: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
+    /// Reasoning levels supported by every model served by this provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_levels: Option<Vec<String>>,
+    /// OpenAI-compatible request-body template; `{level}` is substituted at runtime.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_body: Option<toml::Value>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -521,6 +583,8 @@ pub struct ModelOverride {
     pub native_tools: Option<bool>,
     pub max_parallel_tools: Option<usize>,
     pub verify_tiers: Option<Vec<String>>,
+    /// Reasoning levels accepted by this model, overriding provider/bundled defaults.
+    pub reasoning_levels: Option<Vec<String>>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -867,6 +931,12 @@ impl Config {
                     });
                 }
             }
+            if let Some(levels) = &model.reasoning_levels {
+                validate_reasoning_levels(
+                    levels,
+                    &format!("models.{model_name}.reasoning_levels"),
+                )?;
+            }
         }
 
         // Validate model section
@@ -977,6 +1047,17 @@ impl Config {
                     .map(|(k, p)| (format!("providers.{k}"), p)),
             )
         {
+            if let Some(levels) = &section.reasoning_levels {
+                validate_reasoning_levels(levels, &format!("{label}.reasoning_levels"))?;
+            }
+            if let Some(template) = &section.reasoning_body {
+                validate_reasoning_template(template, &format!("{label}.reasoning_body"))?;
+                if !matches!(template, toml::Value::Table(_)) {
+                    return Err(ConfigError::Validation {
+                        message: format!("{label}.reasoning_body must be a table"),
+                    });
+                }
+            }
             if let Some(kind) = &section.kind
                 && !matches!(
                     kind.as_str(),
@@ -1004,14 +1085,26 @@ impl Config {
                 }
             }
         }
-        if let Some(r) = self.model.as_ref().and_then(|m| m.reasoning.as_deref())
-            && !matches!(r, "off" | "low" | "medium" | "high")
+        if let Some(level) = self.model.as_ref().and_then(|m| m.reasoning.as_deref())
+            && level != "default"
         {
-            return Err(ConfigError::Validation {
-                message: format!(
-                    "model.reasoning must be 'off', 'low', 'medium', or 'high', got '{r}'"
-                ),
-            });
+            let model_name = self
+                .model
+                .as_ref()
+                .and_then(|model| model.name.as_deref())
+                .unwrap_or("<unknown>");
+            let valid = self.to_model_capabilities(None).reasoning_levels;
+            if !valid.iter().any(|candidate| candidate == level) {
+                return Err(ConfigError::Validation {
+                    message: format!(
+                        "model.reasoning '{level}' is not supported by '{model_name}'. Valid levels: {}",
+                        std::iter::once("default".to_string())
+                            .chain(valid)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                });
+            }
         }
 
         // Validate verify section
@@ -1327,6 +1420,18 @@ impl Config {
             .map(|(k, v)| (k.as_str(), v))
     }
 
+    /// Provider-specific request-body template for the selected model.
+    pub fn reasoning_body_for_model(&self, name: &str) -> Option<serde_json::Value> {
+        let section = name
+            .split_once('/')
+            .and_then(|(provider, _)| self.providers.get(provider))
+            .or(self.provider.as_ref())?;
+        section
+            .reasoning_body
+            .as_ref()
+            .and_then(|value| serde_json::to_value(value).ok())
+    }
+
     /// Layering: tier defaults < bundled catalog < explicit config overrides.
     /// Explicit `max_context`/`max_output`/`edit_format` always win.
     fn build_capabilities_base(
@@ -1409,6 +1514,28 @@ impl Config {
         {
             caps.edit_format = parsed;
         }
+
+        let name = model.name.as_deref().unwrap_or_default();
+        let (_, model_id) = crate::model::registry::resolve(self, name);
+        let provider_section = name
+            .split_once('/')
+            .and_then(|(provider, _)| self.providers.get(provider))
+            .or(self.provider.as_ref());
+        let reasoning_levels = self
+            .model_override(name)
+            .and_then(|(_, value)| value.reasoning_levels.clone())
+            .or_else(|| provider_section.and_then(|section| section.reasoning_levels.clone()))
+            .or_else(|| {
+                let kind = crate::model::registry::ProviderKind::parse(
+                    provider_section.and_then(|section| section.kind.as_deref()),
+                );
+                let base_url = provider_section
+                    .and_then(|section| section.base_url.as_deref())
+                    .unwrap_or_else(|| kind.default_base_url());
+                crate::model::reasoning::bundled_reasoning_levels(kind, base_url, &model_id)
+            })
+            .unwrap_or_default();
+        caps.reasoning_levels = reasoning_levels;
 
         caps
     }
@@ -2077,6 +2204,9 @@ name = "gpt-4o"
 name = "gpt-4o"
 max_context = 50000
 reasoning = "high"
+
+[models."gpt-4o"]
+reasoning_levels = ["high"]
 "#,
             );
             let config = Config::load_from_raw(None, Some(&path)).unwrap();
@@ -2092,6 +2222,84 @@ reasoning = "high"
                 ..Default::default()
             });
             assert!(bad.validate().is_err());
+        }
+
+        #[test]
+        fn reasoning_levels_follow_model_provider_bundled_priority() {
+            let bundled: Config = toml::from_str(
+                r#"
+[model]
+name = "claude-sonnet-4"
+[provider]
+kind = "anthropic"
+api_key = "test"
+"#,
+            )
+            .unwrap();
+            assert_eq!(
+                bundled.to_model_capabilities(None).reasoning_levels,
+                ["low", "medium", "high"]
+            );
+
+            let provider: Config = toml::from_str(
+                r#"
+[model]
+name = "claude-sonnet-4"
+[provider]
+kind = "openai-compatible"
+base_url = "https://gateway.test/v1"
+api_key = "test"
+reasoning_levels = ["xhigh", "max"]
+"#,
+            )
+            .unwrap();
+            assert_eq!(
+                provider.to_model_capabilities(None).reasoning_levels,
+                ["xhigh", "max"]
+            );
+
+            let model: Config = toml::from_str(
+                r#"
+[model]
+name = "claude-sonnet-4"
+[provider]
+kind = "openai-compatible"
+base_url = "https://gateway.test/v1"
+api_key = "test"
+reasoning_levels = ["xhigh", "max"]
+[models."claude-sonnet-4"]
+reasoning_levels = ["max"]
+"#,
+            )
+            .unwrap();
+            assert_eq!(model.to_model_capabilities(None).reasoning_levels, ["max"]);
+        }
+
+        #[test]
+        fn reasoning_body_rejects_unknown_placeholders_and_allows_nested_templates() {
+            let invalid: Config = toml::from_str(
+                r#"
+[provider]
+reasoning_body = { reasoning = { effort = "{effort}" } }
+"#,
+            )
+            .unwrap();
+            assert!(
+                invalid
+                    .validate()
+                    .unwrap_err()
+                    .to_string()
+                    .contains("{effort}")
+            );
+
+            let valid: Config = toml::from_str(
+                r#"
+[provider]
+reasoning_body = { reasoning = { effort = "{level}" } }
+"#,
+            )
+            .unwrap();
+            valid.validate().unwrap();
         }
 
         #[test]

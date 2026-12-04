@@ -4,6 +4,12 @@ All notable changes to okeanos are documented here. The format follows [Keep a C
 
 Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](docs/roadmap.md).
 
+## [0.44.0]
+### Added
+- M53: per-model reasoning levels are opaque strings declared per model/provider or supplied by the conservative built-in model-family table. Choose a level for the session with `--reasoning`, `/thinking`, or RPC/WebSocket `set_reasoning`; `default` sends no reasoning parameter. The current level appears in status events and the TUI status bar. OpenAI-compatible providers can configure `reasoning_body` with a `{level}` placeholder; otherwise requests use top-level `reasoning_effort`, except OpenRouter URLs, which retain `reasoning.effort`.
+### Changed
+- Unsupported `[model] reasoning` values now fail with the accepted levels instead of being silently ignored.
+
 ## [0.43.3]
 ### Fixed
 - M52: ACP sessions now use their `session/new.cwd` for relative file access and child-process CWD. Writable roots, sandbox policy, environment allowlist, exec-policy rules and background jobs are captured per session, so concurrent sessions cannot replace one another's execution scope. Invalid session directories and extra writable roots fail closed; sub-agent workspace modes rebind tools to their selected workspace.

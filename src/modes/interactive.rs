@@ -11,7 +11,8 @@ pub(crate) async fn run_interactive(
     }
     #[cfg(not(feature = "tui"))]
     {
-        let _ = (apply_cli_overrides(cli, config), prompt);
+        let _ = apply_cli_overrides(cli, config)?;
+        let _ = prompt;
         Err::<(), anyhow::Error>(
             okeanos::HarnessError::UnsupportedMode(
                 "interactive TUI (compile with --features tui)".into(),
@@ -31,7 +32,7 @@ pub(crate) async fn run_interactive_tui(
     use okeanos::ui::ThemeVariant;
 
     // Apply CLI overrides to config
-    let (model_name, model_capabilities, generation_params) = apply_cli_overrides(cli, config);
+    let (model_name, model_capabilities, generation_params) = apply_cli_overrides(cli, config)?;
 
     // Determine project root (CWD or --root)
     let project_root = cli
@@ -316,6 +317,12 @@ pub(crate) async fn run_interactive_tui(
     .with_mcp_summary(mcp_summary)
     .with_agent_registry(agent_registry.clone());
 
+    tui_app.set_reasoning_options(
+        &model_name,
+        loop_.reasoning_levels(),
+        loop_.reasoning_level().map(|level| level.to_string()),
+    );
+
     if let Some(summarizer) = build_summarizer(config) {
         loop_ = loop_.with_summarizer_model(summarizer);
     }
@@ -404,6 +411,28 @@ pub(crate) async fn run_tui_and_loop(
         // A model was picked with `/model`: switch to it.
         if let Some(name) = tui_app.take_model_switch() {
             switch_model(cli, &mut loop_, &mut tui_app, &name).await;
+        }
+
+        if let Some(level) = tui_app.take_reasoning_selection() {
+            match loop_.set_reasoning(&level).await {
+                Ok(()) => {
+                    tui_app
+                        .emit_log(
+                            okeanos::events::LogLevel::Info,
+                            if level == "default" {
+                                "Thinking set to default.".to_string()
+                            } else {
+                                format!("Thinking set to {level}.")
+                            },
+                        )
+                        .await;
+                }
+                Err(error) => {
+                    tui_app
+                        .emit_log(okeanos::events::LogLevel::Error, error)
+                        .await;
+                }
+            }
         }
 
         // Check for undo/redo actions from command palette
@@ -613,6 +642,7 @@ async fn pump_ui(
             welcome_screen,
             &tui_app.config_modal,
             &tui_app.model_picker,
+            &tui_app.reasoning_picker,
             &theme,
         )
     })?;
@@ -711,7 +741,13 @@ async fn reload_provider(
             format!("Saved, but the configuration did not reload: {e}"),
         ),
         Ok(config) => {
-            let (name, caps, _) = apply_cli_overrides(cli, &config);
+            let (name, caps, _) = match apply_cli_overrides(cli, &config) {
+                Ok(values) => values,
+                Err(error) => {
+                    tui_app.emit_log(LogLevel::Error, error.to_string()).await;
+                    return;
+                }
+            };
             let model = build_active_model(&config, &name, &caps);
             if model.is_mock() {
                 (
@@ -720,8 +756,22 @@ async fn reload_provider(
                         .to_string(),
                 )
             } else {
-                loop_.set_model(model);
+                let reasoning_reset = loop_.set_model(model);
                 tui_app.set_current_model(&name);
+                tui_app.set_reasoning_options(
+                    &name,
+                    loop_.reasoning_levels(),
+                    loop_.reasoning_level().map(|level| level.to_string()),
+                );
+                if reasoning_reset {
+                    tui_app
+                        .emit_log(
+                            LogLevel::Info,
+                            "Thinking reset to default because the new model does not support the selected level."
+                                .to_string(),
+                        )
+                        .await;
+                }
                 (LogLevel::Info, format!("Now using {name}."))
             }
         }
@@ -773,8 +823,22 @@ async fn switch_model(
         });
     let (level, message) = match outcome {
         Ok(model) => {
-            loop_.set_model(model);
+            let reasoning_reset = loop_.set_model(model);
             tui_app.set_current_model(name);
+            tui_app.set_reasoning_options(
+                name,
+                loop_.reasoning_levels(),
+                loop_.reasoning_level().map(|level| level.to_string()),
+            );
+            if reasoning_reset {
+                tui_app
+                    .emit_log(
+                        LogLevel::Info,
+                        "Thinking reset to default because the new model does not support the selected level."
+                            .to_string(),
+                    )
+                    .await;
+            }
             (
                 LogLevel::Info,
                 format!("Now using {name} (this session only)."),

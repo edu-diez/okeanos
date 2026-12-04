@@ -8,7 +8,7 @@ pub(crate) async fn run_rpc_ws(
     prompt: Option<String>,
 ) -> anyhow::Result<()> {
     // Apply CLI overrides to config
-    let (model_name, model_capabilities, generation_params) = apply_cli_overrides(cli, config);
+    let (model_name, model_capabilities, generation_params) = apply_cli_overrides(cli, config)?;
 
     // Determine project root (CWD or --root)
     let project_root = cli
@@ -345,6 +345,9 @@ pub(crate) async fn run_rpc_ws(
     let connections_for_approve = connections.clone();
     let connections_for_context = connections.clone();
     let next_conn_id_for_rpc = next_conn_id.clone();
+    let connections_for_reasoning = connections.clone();
+    let reasoning_control = loop_.reasoning_control();
+    let reasoning_event_tx = event_tx.clone();
 
     let context_snapshot_for_rpc = context_snapshot.clone();
     rpc_module.register_async_method(
@@ -372,6 +375,54 @@ pub(crate) async fn run_rpc_ws(
                     })?
                     .clone();
                 Ok::<serde_json::Value, ErrorObject<'static>>(serde_json::json!(report))
+            }
+        },
+    )?;
+
+    rpc_module.register_async_method(
+        "set_reasoning",
+        move |params: Params, _ctx: Arc<()>, ext: jsonrpsee::server::Extensions| {
+            let control = reasoning_control.clone();
+            let events = reasoning_event_tx.clone();
+            let connections = connections_for_reasoning.clone();
+            async move {
+                let conn_id = ext.get::<usize>().copied().unwrap_or(0);
+                let conns = connections.read().await;
+                if let Some(state) = conns.get(&conn_id)
+                    && (!state.initialized || !state.authenticated)
+                {
+                    return Err(ErrorObject::owned(
+                        -32002,
+                        "not initialized or authenticated",
+                        None::<()>,
+                    ));
+                }
+                drop(conns);
+                #[derive(serde::Deserialize)]
+                struct SetReasoningParams {
+                    level: String,
+                }
+                let params: SetReasoningParams = params.parse().map_err(|_| {
+                    ErrorObject::owned(-32602, "expected { level: string }", None::<()>)
+                })?;
+                let status = control.set(&params.level).map_err(|error| {
+                    ErrorObject::owned(-32602, error, None::<()>)
+                })?;
+                let message = if params.level == "default" {
+                    "Thinking set to default.".to_string()
+                } else {
+                    format!("Thinking set to {}.", params.level)
+                };
+                let _ = events.send(Event::Log(okeanos::events::Log {
+                    level: okeanos::events::LogLevel::Info,
+                    message,
+                }));
+                if let Some(status) = status {
+                    let _ = events.send(Event::Status(status));
+                }
+                Ok::<serde_json::Value, ErrorObject<'static>>(
+                    serde_json::json!({"set": true, "reasoning": if params.level == "default" { None } else { Some(params.level) }}),
+                )
             }
         },
     )?;

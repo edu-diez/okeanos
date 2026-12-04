@@ -85,7 +85,7 @@ pub(crate) async fn acp_new_session(
     pending: AcpPending,
     model_override: Option<Arc<ActiveModel>>,
 ) -> anyhow::Result<(String, AcpSession)> {
-    let (model_name, model_capabilities, generation_params) = apply_cli_overrides(cli, config);
+    let (model_name, model_capabilities, generation_params) = apply_cli_overrides(cli, config)?;
 
     let root = match cwd {
         Some(c) => std::path::PathBuf::from(c),
@@ -446,7 +446,7 @@ mod tests {
             tier: Some("frontier".into()),
             ..Default::default()
         });
-        let (model_name, capabilities, _) = apply_cli_overrides(&cli, &config);
+        let (model_name, capabilities, _) = apply_cli_overrides(&cli, &config).unwrap();
         let mock = MockModel::new(capabilities, model_name);
         mock.push_response(MockModel::tool_call_response(
             "",
@@ -560,7 +560,7 @@ mod tests {
             tier: Some("frontier".into()),
             ..Default::default()
         });
-        let (model_name, capabilities, _) = apply_cli_overrides(&cli, &config);
+        let (model_name, capabilities, _) = apply_cli_overrides(&cli, &config).unwrap();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel();
         let pending: AcpPending = Arc::default();
 
@@ -642,7 +642,7 @@ mod tests {
             tier: Some("frontier".into()),
             ..Default::default()
         });
-        let (model_name, capabilities, _) = apply_cli_overrides(&cli, &config);
+        let (model_name, capabilities, _) = apply_cli_overrides(&cli, &config).unwrap();
         let mock = MockModel::new(capabilities, model_name);
         mock.push_response(MockModel::tool_call_response(
             "",
@@ -701,7 +701,7 @@ mod tests {
             tier: Some("frontier".into()),
             ..Default::default()
         });
-        let (model_name, capabilities, _) = apply_cli_overrides(&cli, &config);
+        let (model_name, capabilities, _) = apply_cli_overrides(&cli, &config).unwrap();
         let mock = MockModel::new(capabilities, model_name);
         mock.push_response(MockModel::tool_call_response(
             "",
