@@ -75,6 +75,39 @@ Where okeanos is, how work is organized, and what is next. For the full release 
 
 The conversation-pane milestones (M40, M41, M42, M43) have all shipped, and so have M44–M50. The pane now renders user and assistant messages, thinking, diffs, notices, questions, queued prompts, tool calls and results. Other work starts from the ideas further down or from a fresh roadmap entry, following the usual rules: update `tui-design.md` (and `product-spec.md` with new `FR-*`, each mapped to a test) in the same change, keep headless/RPC event parity (tui-design §7), and finish with `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings` and `cargo test`. Visual changes need design review (AGENTS.md).
 
+### Planned: smaller change contexts and correct ACP workspace scope (M51–M52)
+
+These are two separate changes, not a harness rewrite. Neither is implemented or released. Their code map and intended boundaries live in [architecture.md: planned harness maintenance](architecture.md#planned-harness-maintenance-m51m52). M52 does not depend on M51 and can ship first.
+
+#### M51: split the ReAct implementation by change concern
+
+Goal: make a typical change readable from a small module and its focused tests instead of requiring all of `harness/react/mod.rs`. The intended saving is implementation-agent context through selective reads, not okeanos' runtime prompt or schema tokens; there is no measured token-saving claim yet.
+
+Scope:
+- Extract existing code and colocated tests along the architecture map, preserving public import paths and behavior. Keep the existing dispatch, authorization, recovery, compaction, steering and check modules rather than introducing a second framework.
+- Start with mechanical moves (types, setup, prompt preparation, provider requests, persistence/events and tests). Group private turn-local state only where reset lifetimes are verified; do not turn optional dependencies into a generic service container.
+- Keep each extraction reviewable and behavior-preserving; do not mix it with the ACP fix.
+
+Acceptance:
+- For representative changes to prompt assembly, provider retry/streaming, and event persistence, document the relevant implementation and test paths in the architecture map. Record before/after bytes or estimated tokens for those read sets using the same measurement method; include required shared helpers and report cases that do not improve. File count or line count alone is not proof of savings.
+- Existing tests preserve native/text tool execution, validation-before-execution, retry caps, context/cost limits, streaming event order, approvals/questions, steering, cancellation and session logging. Add characterization tests only where an extraction exposes a missing lifecycle invariant.
+- Public API paths, serialized events, session format, prompts, tool schemas, model tiers and default behavior remain unchanged. No new dependency or configuration surface.
+- Required fmt, all-target/all-feature Clippy and test checks pass. Ship as a patch per the versioning rules; no user-visible changelog entry is needed for mechanical moves alone.
+
+#### M52: bind ACP tools to the session workspace
+
+Goal: a session created with `session/new.cwd` uses that workspace for file and process execution, even when it differs from the launch directory; another live session cannot replace its execution roots.
+
+Evidence so far: the existing `tool::workspace::tests::blocks_outside_root_and_dotdot_escape` test passed, confirming that the confinement check rejects a target outside the supplied roots. Code inspection found roots installed once in `modes::run_with_prompt`, whereas `acp_new_session` accepts a separate `cwd`. This is not yet a full ACP reproduction; begin with a failing mock-provider integration test, not a live paid model call.
+
+Acceptance (proposed regression cases, not existing tests):
+- `acp_session_cwd_controls_tools`: launch from A, create a session in unrelated B, and have a mock model call the real tools. Approved write/edit/delete operations affect B, not A; relative reads resolve in B, and `run` reports B as its working directory.
+- `acp_sessions_keep_independent_roots`: create sessions in B and C, interleave their tool calls, and verify that neither acquires the other's write roots or changes the other's process working directory. Exercise the normal approval gate, including a denied call that makes no change.
+- `acp_session_scope_fails_closed`: invalid/non-directory `cwd` or invalid required roots return an actionable error without weakening another session's confinement; explicit extra write roots, protected paths and symlink/`..` checks retain their intended behavior.
+- File guards and foreground/background process execution use the same session-scoped roots. Test sandbox command construction without platform helpers; where a backend is available, also verify actual workspace-write confinement with a bounded local process.
+- Existing non-ACP modes and sub-agent workspace modes retain their intended roots and policy/approval semantics. No process-global CWD or root mutation is used to switch between concurrent sessions.
+- Update the relevant existing requirements (FR-13, FR-19, FR-48 and FR-50) and their test mapping when implementing; update architecture's current-state descriptions and the changelog then. No visual change or new event is expected. Required fmt, all-target/all-feature Clippy and tests pass; treat correction of existing workspace behavior as a patch.
+
 ### Shipped: input while the agent works (M44 in 0.36.0, M45 in 0.37.0)
 
 Before M44 the composer was disabled for the whole turn: the user could only watch or cancel with `Esc`/`Ctrl+C`, and cancelling discarded the run. M44 lets the user draft and queue the next prompt; M45 adds steering the run itself. Each shipped on its own, as a minor version.

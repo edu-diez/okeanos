@@ -314,6 +314,56 @@ okeanos/
 └── LICENSE
 ```
 
+## Planned harness maintenance (M51–M52)
+
+This section is an implementation map for future work, not a description of shipped behavior. Scope, acceptance tests and release rules are in [roadmap.md](roadmap.md#planned-smaller-change-contexts-and-correct-acp-workspace-scope-m51m52). The two changes are independent.
+
+### M51: smaller, concern-oriented ReAct modules
+
+Keep `ReactLoop` as the single owner of agent progress, with inherent implementations in private child modules. Preserve public paths by re-exporting moved types from `harness::react`; do not introduce new traits, a service locator or a parallel state machine. Proposed destinations below may be combined where splitting would force every change to read several tightly coupled files.
+
+| Change concern | Current entry points in `src/harness/react/mod.rs` | Proposed home under `src/harness/react/` |
+|---|---|---|
+| Public loop types | `ReactError`, `LoopDecision`, `FallbackConfig`, `ReactConfig` | `error.rs` and `config.rs`; keep `LoopDecision` in `mod.rs` unless moving it helps |
+| Construction and configuration | `new`, `with_*`, accessors, `set_model` | `setup.rs`; keep the `ReactLoop` declaration and module/navigation map in `mod.rs` |
+| Turn orchestration | `run`, `run_inner`, `run_turn*`, `prepare_iteration`, `iterate`, completion decisions and interrupt handling | Keep in `mod.rs` so the control flow remains directly readable |
+| Prompt/request assembly | `expand_prompt`, `build_search_terms`, `build_model_messages`, `build_simpler_model_messages`, `goal_reminder`, tool overhead and context-breakdown helpers | `prompt.rs`; existing `steer.rs` and `compaction_glue.rs` retain their own lifecycle logic |
+| Provider calls and streaming | `call_model`, `recover_from_model_error`, `emit_failed_call`, `CallTiming` | `model_call.rs`; preserve distinction between provider retries and tool recovery in existing `recovery.rs` |
+| Text-tool adaptation | `execute_text_tool_calls*`, `parse_and_run_text_tool_calls` | `text_tools.rs`; continue through existing `dispatch.rs` validation/execution, not a second execution path |
+| Events and persistence | `emit_*`, sub-agent completion logging, `add_tool_result_message`, snapshot/undo/redo helpers | `recording.rs`; keep event emission and session-log ordering together |
+| Prompt/stop hooks | `begin_prompt`, `stop_hook_feedback` | Keep with turn orchestration initially; existing `checks.rs` stays the stop-check implementation |
+| Behavioral tests | Inline `mod tests` and mock-tool helpers | Private `tests/` modules by concern (turns, model calls, tools, recording); one shared helper module for genuinely reused fixtures |
+
+Move implementation and its tests together; do not merely move all tests into one large file and call the split complete. Keep helpers private or `pub(super)` as needed, without widening the crate's public API. Update this table to the actual paths after extraction, and put a short concern-to-module index in `react/mod.rs` so an implementation agent can select a read set without opening the whole directory.
+
+State lifetimes need a separate, explicit pass within this refactor. Identify which fields reset for a new prompt versus an iteration, survive across turns, or are shared with child agents before grouping any fields. Candidates such as `iteration`, `retries`, `start_time`, `stall`, `recovery` and `last_call` must retain their current reset points, not be reset wholesale just because they fit a `TurnState` struct. Conversation, cumulative usage/cost, session services and approval/answer routing remain session-owned. A private state grouping is useful only if it reduces the change surface without borrow gymnastics or forwarding boilerplate; mechanical module extraction does not require it.
+
+The optimization target is the source and tests read to make a change, not the number of Rust files. Measure representative read sets before and after, including shared types/helpers. Smaller files do not automatically save tokens when a task still needs every file, and this work changes neither runtime prompts nor M46's prompt/schema budgets.
+
+### M52: session-scoped workspace execution
+
+Current code map:
+
+| Concern | Implementation to inspect/change |
+|---|---|
+| Launch-time global settings | `src/modes/mod.rs::run_with_prompt` installs writable roots and sandbox settings once |
+| ACP session construction and concurrency | `src/modes/acp.rs::acp_new_session`, `run_acp` (multiple live sessions, separate prompt tasks) |
+| Loop root metadata | `ReactLoop::with_project_root` currently stores the root; it does not itself configure tools or their guards |
+| Tool creation | `src/tool/mod.rs::builtin_registry`, with concrete tools in `src/tool/builtin/` |
+| File confinement | `src/tool/workspace.rs::{set_roots, guard_write, guard_read}` and write/edit/delete callers; inspect read/search relative-path handling too |
+| Process confinement and CWD | `src/tool/builtin/run.rs::{RunTool::with_working_dir, spawn_piped_in_dir}`, `src/tool/sandbox.rs::{set_policy, apply}` |
+| Background process lifetime | `src/tool/builtin/jobs.rs` must capture the originating session's execution scope rather than consult another session's settings later |
+| Inherited/isolated workspaces | `src/harness/subagent.rs` tool construction and workspace selection; preserve inherit/share/branch behavior |
+| Related process-wide inputs | `src/harness/exec_policy.rs` and `src/tool/run_env.rs`; trace consumers so session wiring does not accidentally select another session's policy |
+
+The intended seam is a small explicit workspace execution scope (canonical base directory, writable roots and sandbox settings) owned by a session and passed to the tools that need it. Resolve relative file paths against that base and set child-process CWD directly; never use `std::env::set_current_dir` or swap global roots around an async turn. Do not union all live sessions' roots: that would silently broaden each session's write access. Registry construction must retain `tool::builtin_registry` as the sole tier-selection authority.
+
+Capture the scope for foreground and background execution, including sandbox wrapping and guard checks. Reject an invalid session directory or required root instead of silently turning an empty canonicalized root set into unconfined access. Preserve extra-write-root handling, protected-path checks, approvals, cancellation and output bounds. Rebind child workspace roots deliberately when constructing branch/share tools; do not blindly copy a parent's absolute base directory.
+
+Keep the first fix focused on execution scope. Configuration still has the documented global/project layering: this plan does not silently introduce per-session project-config reloads or authorize configuration from a different directory. During implementation, make that startup-config behavior explicit and track any desired per-session trust/config loading separately.
+
+Start with an ACP integration test using a mock provider and real local tools; the existing outside-root unit test establishes only the guard's behavior, not end-to-end ACP correctness. The roadmap defines the regression cases. A temporary global-root update in `acp_new_session` is not a valid fix because sessions can remain live concurrently.
+
 ## Security model
 
 1. **Safe by default:** No write, delete, or network operation executes without policy approval. Read-only operations (read, grep, todo list) run without confirmation.
