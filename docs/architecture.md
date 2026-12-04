@@ -364,6 +364,37 @@ Keep the first fix focused on execution scope. Configuration still has the docum
 
 Start with an ACP integration test using a mock provider and real local tools; the existing outside-root unit test establishes only the guard's behavior, not end-to-end ACP correctness. The roadmap defines the regression cases. A temporary global-root update in `acp_new_session` is not a valid fix because sessions can remain live concurrently.
 
+## Planned: reasoning levels (M53)
+
+Implementation map, not shipped behaviour. Requirement: FR-83 in [product-spec.md](design/product-spec.md); scope in [roadmap.md](roadmap.md#planned-per-model-reasoning-levels-m53).
+
+| Concern | Where |
+|---|---|
+| Level type and `GenerationParams.reasoning` | `src/model/model_trait.rs` (`ReasoningLevel` becomes an opaque string newtype; `effort()`/`budget_tokens()` move into the adapters that need them) |
+| Per-model level list | `ModelCapabilities` gains `reasoning_levels: Vec<String>`; filled by `Config::model_capabilities` with the existing layering (tier defaults < bundled table < `[models."<id>"]`); bundled table next to `assets/models.json` |
+| Config | `ModelOverride.reasoning_levels`, `ProviderSection.reasoning_levels` and `reasoning_body` (a `toml::Value` validated at load: `{level}` is the only placeholder) |
+| Request shaping | each adapter in `src/model/` maps the level to its native field; `openai.rs` (`kind = "openai-compatible"`) renders the template, defaulting to top-level `reasoning_effort`, or `reasoning: {effort}` for OpenRouter's base URL |
+| Validation | `wiring::apply_cli_overrides` checks `[model] reasoning` and `--reasoning` against the list and returns an error naming the valid levels |
+| Runtime change | `ReactLoop` owns the session level and applies it from the next call (like `set_model`); `/model` keeps it only if the new model lists it |
+| UI/RPC | `/thinking` picker and status-bar suffix in `src/ui/`; `status.reasoning` in `src/events.rs`; `set_reasoning` in `src/modes/rpc.rs` and `rpc_ws.rs` |
+
+The harness `lib` still never depends on `ui`, `headless` or `cli`, and no dependency is added. The template is data, not code: a gateway that changes its field needs a config edit only.
+
+## Planned: capabilities from the model listing (M54)
+
+Implementation map, not shipped behaviour. Requirement: FR-84 in [product-spec.md](design/product-spec.md); scope in [roadmap.md](roadmap.md#planned-capabilities-from-the-providers-model-listing-m54).
+
+| Concern | Where |
+|---|---|
+| Listing with metadata | `src/model/list.rs`: `list_models` returns entries with optional metadata instead of bare ids; `parse_model_ids` keeps working on top of it so existing callers and tests stay valid |
+| Per-provider parsers and the generic reader | `src/model/list.rs` (one parse function per `ProviderKind`, plus the field-alias reader and `listing_fields`); output reuses `CatalogEntry`, so `tier()` and pricing logic are shared |
+| Listing cache | `src/model/catalog.rs` gains a sibling cache (same refresh/offline rules, one file per hashed base URL); no keys stored |
+| Layering | `Config::build_capabilities_base` in `src/config/mod.rs`: tier defaults < catalog < listing < `[model.capabilities]` < `[models."<id>"]`; `is_known_model` becomes a "capabilities resolvable" check that reports the missing field |
+| Runtime switch | `switch_model` in `src/modes/interactive.rs` uses the same resolver instead of `is_known_model`; the picker (`src/ui/components/model_picker.rs`) drops non-chat entries |
+| Prices | `ConfiguredPricingProvider` in `src/wiring.rs` looks up listing prices before catalog prices, keyed by provider and model |
+
+The harness `lib` still never depends on `ui`, `headless` or `cli`, and no dependency is added. A gateway with unusual field names is handled by `listing_fields`, so it needs a config edit and no code. The listing is untrusted input: values are validated and clamped before they become capabilities.
+
 ## Security model
 
 1. **Safe by default:** No write, delete, or network operation executes without policy approval. Read-only operations (read, grep, todo list) run without confirmation.

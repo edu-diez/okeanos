@@ -108,6 +108,37 @@ Acceptance (proposed regression cases, not existing tests):
 - Existing non-ACP modes and sub-agent workspace modes retain their intended roots and policy/approval semantics. No process-global CWD or root mutation is used to switch between concurrent sessions.
 - Update the relevant existing requirements (FR-13, FR-19, FR-48 and FR-50) and their test mapping when implementing; update architecture's current-state descriptions and the changelog then. No visual change or new event is expected. Required fmt, all-target/all-feature Clippy and tests pass; treat correction of existing workspace behavior as a patch.
 
+### Planned: per-model reasoning levels (M53)
+
+Not implemented or released. Requirement: [FR-83](design/product-spec.md); UI: [tui-design §5.12a](design/tui-design.md); code map: [architecture.md: reasoning levels](architecture.md#planned-reasoning-levels-m53).
+
+Goal: pick the reasoning level from the list the active model actually accepts (`low`, `high`, `xhigh`, `max`, or whatever a provider defines) at runtime, without code changes when a gateway changes.
+
+Motivation: `[model] reasoning` is a fixed `off|low|medium|high` enum set only in config. For `kind = "openai-compatible"` it is sent as OpenRouter's `reasoning: {effort}`. A probe of one corporate gateway (Anthropic model, `/chat/completions`) showed it validates a top-level `reasoning_effort` against `low|medium|high|xhigh|max`, rejects `none` with HTTP 422, and publishes no per-model level list; whether it ignores `reasoning: {effort}` or `thinking: {budget_tokens}` could not be established from adaptive-thinking output. So the level list cannot be discovered from the provider and must be declared, and the OpenAI-compatible request shape must be configurable.
+
+Scope:
+- Replace the `ReasoningLevel` enum with an opaque level plus a per-model list (user `reasoning_levels`, then a small bundled table for built-in providers, else none). Always offer `default` (send nothing).
+- Make `kind = "openai-compatible"` send top-level `reasoning_effort` by default, keep OpenRouter's shape for OpenRouter's URL, and allow a `reasoning_body` template with a `{level}` placeholder for anything else.
+- Add `/thinking`, `--reasoning`, RPC `set_reasoning`, an optional `status.reasoning` and a status-bar suffix.
+
+Acceptance: the FR-83 test list; no network in unit tests; existing configs with `reasoning = "low|medium|high"` keep working where a list contains them and otherwise fail with a message naming the valid levels (a deliberate behaviour change from today's silent ignore, called out in the changelog). Ship as a minor version.
+
+### Planned: capabilities from the provider's model listing (M54)
+
+Not implemented or released. Requirement: [FR-84](design/product-spec.md); code map: [architecture.md: listing capabilities](architecture.md#planned-capabilities-from-the-model-listing-m54). Independent of M53; both touch config, so land one first and rebase the other.
+
+Goal: switch to, and run, any model whose provider says what it can do, without it being in the bundled catalog.
+
+Motivation: `/model` refuses a model that is not in the models.dev catalog ("capabilities … are unknown"), yet the listing okeanos already fetches carries them. One corporate gateway's `/models` entry states context size, max output, tool/vision/reasoning support, per-million prices and a model type; `parse_model_ids` keeps only the id. Catalog prices also come from first-party listings only, so a reseller or gateway with its own price shows a wrong cost estimate.
+
+Scope:
+- Keep per-model metadata from the listing: parsers for the built-in providers' documented shapes, a generic reader for `openai-compatible`, and a `listing_fields` mapping for anything else.
+- Layer it between the catalog and explicit config; fail closed with an error naming the missing field when context size or tool support stays unknown; let `[models."<id>"]` declare capabilities.
+- Prefer listing prices in the cost estimate, keyed by provider and model.
+- Cache listings per provider for startup, refreshed in the background, with one bounded fetch only when nothing is cached.
+
+Acceptance: the FR-84 test list, with no network in unit tests (mock HTTP on localhost); no new dependency, event or UI element; the two TUI docs updated as above. Ship as a minor version.
+
 ### Shipped: input while the agent works (M44 in 0.36.0, M45 in 0.37.0)
 
 Before M44 the composer was disabled for the whole turn: the user could only watch or cancel with `Esc`/`Ctrl+C`, and cancelling discarded the run. M44 lets the user draft and queue the next prompt; M45 adds steering the run itself. Each shipped on its own, as a minor version.
