@@ -318,6 +318,20 @@ pub(crate) fn build_active_model(
 /// Build the permission policy: allow-list and `allow`/`ask`/`deny` rules from
 /// config, with the mode from `--permission-mode` or `permissions.mode`.
 pub(crate) fn build_policy(config: &Config, cli: &Cli, allow_list: Vec<String>) -> Policy {
+    build_policy_with_exec_rules(
+        config,
+        cli,
+        allow_list,
+        okeanos::harness::exec_policy::loaded(),
+    )
+}
+
+pub(crate) fn build_policy_with_exec_rules(
+    config: &Config,
+    cli: &Cli,
+    allow_list: Vec<String>,
+    file_rules: okeanos::harness::Rules,
+) -> Policy {
     use okeanos::harness::{PermissionMode, Rules};
     let perms = config.permissions.as_ref();
     let list = |v: Option<&Vec<String>>| v.cloned().unwrap_or_default();
@@ -328,7 +342,6 @@ pub(crate) fn build_policy(config: &Config, cli: &Cli, allow_list: Vec<String>) 
     )
     .unwrap_or_default();
     let mut rules = rules;
-    let file_rules = okeanos::harness::exec_policy::loaded();
     rules.deny.extend(file_rules.deny);
     rules.ask.extend(file_rules.ask);
     rules.allow.extend(file_rules.allow);

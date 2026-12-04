@@ -83,6 +83,7 @@ pub(crate) async fn acp_new_session(
     cwd: Option<String>,
     out_tx: mpsc::UnboundedSender<serde_json::Value>,
     pending: AcpPending,
+    model_override: Option<Arc<ActiveModel>>,
 ) -> anyhow::Result<(String, AcpSession)> {
     let (model_name, model_capabilities, generation_params) = apply_cli_overrides(cli, config);
 
@@ -95,6 +96,40 @@ pub(crate) async fn acp_new_session(
     };
     let project_root = std::fs::canonicalize(&root).context("failed to resolve session cwd")?;
     let cwd = project_root.clone();
+    let perms = config.permissions.as_ref();
+    let extra_write_roots = perms
+        .and_then(|p| p.extra_write_roots.as_ref())
+        .into_iter()
+        .flatten()
+        .map(|r| std::path::PathBuf::from(shellexpand::tilde(r).as_ref()));
+    let execution_scope = okeanos::tool::workspace::WorkspaceScope::new(
+        &project_root,
+        extra_write_roots,
+        okeanos::tool::sandbox::SandboxPolicy {
+            mode: perms
+                .and_then(|p| p.sandbox.as_deref())
+                .and_then(|m| m.parse().ok())
+                .unwrap_or_default(),
+            network: perms.and_then(|p| p.sandbox_network).unwrap_or(false),
+            roots: Vec::new(),
+        },
+        perms.and_then(|p| p.protect_secrets).unwrap_or(true),
+        perms.and_then(|p| p.env_allowlist.clone()),
+    )
+    .map_err(anyhow::Error::msg)
+    .context("failed to configure session workspace")?;
+
+    let project_dir = okeanos::config::trust::project_dir(Some(&project_root));
+    let trusted = okeanos::config::trust::is_trusted(Some(&project_dir));
+    let (exec_rules, dropped) = okeanos::harness::exec_policy::load_all(&project_dir, trusted)
+        .map_err(anyhow::Error::msg)
+        .context("invalid exec-policy file")?;
+    if dropped > 0 {
+        eprintln!(
+            "[ACP] ignored {dropped} `allow` rule(s) in the untrusted project's {}",
+            okeanos::harness::exec_policy::FILE_NAME
+        );
+    }
 
     let mut session_manager =
         SessionManager::new_with_config(&project_root, config.rotation.clone())
@@ -112,7 +147,8 @@ pub(crate) async fn acp_new_session(
         .and_then(|c| c.cap)
         .unwrap_or(model_capabilities.max_context)
         .max(1);
-    let model = build_active_model(config, &model_name, &model_capabilities);
+    let model = model_override
+        .unwrap_or_else(|| build_active_model(config, &model_name, &model_capabilities));
 
     let memory_cfg = MemoryConfig::from_section(config.memory.as_ref());
     let project_ctx = ProjectContext::load(
@@ -133,7 +169,12 @@ pub(crate) async fn acp_new_session(
         Conversation::with_system_prompt(system_prompt, context_cap, model_capabilities);
 
     let todo_list = TodoList::new();
-    let mut tools = okeanos::tool::builtin_registry(model_tier, edit_format, &todo_list);
+    let mut tools = okeanos::tool::builtin_registry_with_workspace(
+        model_tier,
+        edit_format,
+        &todo_list,
+        execution_scope.clone(),
+    );
     register_memory_tool(&mut tools, &memory_cfg, model_tier, &project_root);
     register_skill_tool(&mut tools, skills_dir, &project_root);
     #[cfg(feature = "mcp")]
@@ -163,7 +204,9 @@ pub(crate) async fn acp_new_session(
     };
 
     let mut loop_ = ReactLoop::new(model, conversation, tools, react_config, event_tx)
-        .with_policy(build_policy(config, cli, allow_list))
+        .with_policy(build_policy_with_exec_rules(
+            config, cli, allow_list, exec_rules,
+        ))
         .with_hooks(build_hooks(config, &project_root))
         .with_approval_receiver(approval_rx)
         .with_project_root(project_root.clone())
@@ -174,6 +217,7 @@ pub(crate) async fn acp_new_session(
         .with_checks(&config.checks)
         .with_model_overrides(config, &model_name)
         .with_agent_registry(agent_registry);
+    loop_ = loop_.with_workspace_scope(execution_scope);
     if let Some(summarizer) = build_summarizer(config) {
         loop_ = loop_.with_summarizer_model(summarizer);
     }
@@ -311,7 +355,8 @@ pub(crate) async fn run_acp(cli: &Cli, config: &Config) -> anyhow::Result<()> {
                 let _ = out_tx.send(acp::response(&id, acp::initialize_result()));
             }
             AcpRequest::NewSession { id, cwd } => {
-                match acp_new_session(cli, config, cwd, out_tx.clone(), pending.clone()).await {
+                match acp_new_session(cli, config, cwd, out_tx.clone(), pending.clone(), None).await
+                {
                     Ok((sid, session)) => {
                         let _ =
                             out_tx.send(acp::response(&id, serde_json::json!({"sessionId": sid})));
@@ -368,4 +413,422 @@ pub(crate) async fn run_acp(cli: &Cli, config: &Config) -> anyhow::Result<()> {
     drop(out_tx);
     let _ = writer.await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+    use okeanos::events::{ToolCall, ToolCallStatus};
+    use okeanos::model::mock::MockModel;
+    use std::time::Duration;
+
+    fn call(id: &str, name: &str, args: serde_json::Value) -> ToolCall {
+        ToolCall {
+            id: id.into(),
+            name: name.into(),
+            args,
+            status: ToolCallStatus::Pending,
+        }
+    }
+
+    #[tokio::test]
+    async fn acp_session_cwd_controls_tools() {
+        let launch = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::write(workspace.path().join("seed.txt"), "from session workspace").unwrap();
+        std::fs::write(workspace.path().join("removed.txt"), "remove me").unwrap();
+        let mut cli =
+            Cli::try_parse_from(["okeanos", "--acp", "--approval-policy", "auto"]).unwrap();
+        cli.root = Some(launch.path().to_path_buf());
+        let mut config = Config::default();
+        config.model = Some(okeanos::config::ModelSection {
+            tier: Some("frontier".into()),
+            ..Default::default()
+        });
+        let (model_name, capabilities, _) = apply_cli_overrides(&cli, &config);
+        let mock = MockModel::new(capabilities, model_name);
+        mock.push_response(MockModel::tool_call_response(
+            "",
+            vec![
+                call("read", "read", serde_json::json!({"path":"seed.txt"})),
+                call(
+                    "write",
+                    "write",
+                    serde_json::json!({"path":"created.txt","content":"before"}),
+                ),
+                call(
+                    "run",
+                    "run",
+                    if cfg!(windows) {
+                        serde_json::json!({"command":"cmd","args":["/C","cd > process-cwd.txt"]})
+                    } else {
+                        serde_json::json!({"command":"sh","args":["-c","pwd > process-cwd.txt"]})
+                    },
+                ),
+            ],
+        ));
+        mock.push_response(MockModel::tool_call_response(
+            "",
+            vec![
+                call(
+                    "edit",
+                    "edit",
+                    serde_json::json!({
+                        "path":"created.txt",
+                        "old_str":"before",
+                        "new_str":"after"
+                    }),
+                ),
+                call(
+                    "delete",
+                    "delete",
+                    serde_json::json!({"path":"removed.txt"}),
+                ),
+            ],
+        ));
+        mock.push_response(MockModel::text_response("done"));
+
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (session_id, session) = acp_new_session(
+            &cli,
+            &config,
+            Some(workspace.path().to_string_lossy().into_owned()),
+            out_tx,
+            Arc::default(),
+            Some(Arc::new(ActiveModel::Mock(mock))),
+        )
+        .await
+        .unwrap();
+        session
+            .prompt_tx
+            .send(AcpPrompt {
+                id: serde_json::json!("prompt-1"),
+                text: "read, edit, delete, and run in this workspace".into(),
+                images: Vec::new(),
+            })
+            .await
+            .unwrap();
+
+        let mut output = String::new();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let message = out_rx.recv().await.unwrap();
+                output.push_str(&message.to_string());
+                if message.get("id") == Some(&serde_json::json!("prompt-1")) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("ACP prompt should complete");
+
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("seed.txt")).unwrap(),
+            "from session workspace"
+        );
+        assert_eq!(
+            std::fs::read_to_string(workspace.path().join("created.txt")).unwrap(),
+            "after"
+        );
+        assert!(!workspace.path().join("removed.txt").exists());
+        assert!(!launch.path().join("created.txt").exists());
+        let process_cwd =
+            std::fs::read_to_string(workspace.path().join("process-cwd.txt")).unwrap();
+        let canonical_workspace = workspace.path().canonicalize().unwrap();
+        let canonical_workspace = canonical_workspace.to_string_lossy();
+        assert_eq!(
+            process_cwd.trim(),
+            canonical_workspace.trim_start_matches(r"\\?\")
+        );
+        assert!(output.contains("from session workspace"));
+        assert!(output.contains(&session_id));
+
+        drop(session);
+    }
+
+    #[tokio::test]
+    async fn acp_sessions_keep_independent_roots() {
+        let launch = tempfile::tempdir().unwrap();
+        let first = tempfile::tempdir().unwrap();
+        let second = tempfile::tempdir().unwrap();
+        let mut cli =
+            Cli::try_parse_from(["okeanos", "--acp", "--approval-policy", "auto"]).unwrap();
+        cli.root = Some(launch.path().to_path_buf());
+        let mut config = Config::default();
+        config.model = Some(okeanos::config::ModelSection {
+            tier: Some("frontier".into()),
+            ..Default::default()
+        });
+        let (model_name, capabilities, _) = apply_cli_overrides(&cli, &config);
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let pending: AcpPending = Arc::default();
+
+        let mut sessions = Vec::new();
+        for (root, path) in [(first.path(), "first.txt"), (second.path(), "second.txt")] {
+            let mock = MockModel::new(capabilities.clone(), model_name.clone());
+            mock.push_response(MockModel::tool_call_response(
+                "",
+                vec![call(
+                    "write",
+                    "write",
+                    serde_json::json!({"path":path,"content":path}),
+                )],
+            ));
+            mock.push_response(MockModel::text_response("done"));
+            let (_, session) = acp_new_session(
+                &cli,
+                &config,
+                Some(root.to_string_lossy().into_owned()),
+                out_tx.clone(),
+                pending.clone(),
+                Some(Arc::new(ActiveModel::Mock(mock))),
+            )
+            .await
+            .unwrap();
+            sessions.push(session);
+        }
+
+        for (i, session) in sessions.iter().enumerate() {
+            session
+                .prompt_tx
+                .send(AcpPrompt {
+                    id: serde_json::json!(format!("prompt-{i}")),
+                    text: "write in this session workspace".into(),
+                    images: Vec::new(),
+                })
+                .await
+                .unwrap();
+        }
+        let mut replies = 0;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while replies < sessions.len() {
+                let message = out_rx.recv().await.unwrap();
+                if message
+                    .get("id")
+                    .is_some_and(|id| id == "prompt-0" || id == "prompt-1")
+                {
+                    replies += 1;
+                }
+            }
+        })
+        .await
+        .expect("both ACP sessions should complete");
+
+        assert_eq!(
+            std::fs::read_to_string(first.path().join("first.txt")).unwrap(),
+            "first.txt"
+        );
+        assert_eq!(
+            std::fs::read_to_string(second.path().join("second.txt")).unwrap(),
+            "second.txt"
+        );
+        assert!(!first.path().join("second.txt").exists());
+        assert!(!second.path().join("first.txt").exists());
+        assert!(!launch.path().join("first.txt").exists());
+        assert!(!launch.path().join("second.txt").exists());
+        drop(sessions);
+    }
+
+    #[tokio::test]
+    async fn acp_denied_write_does_not_change_session_workspace() {
+        let launch = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut cli =
+            Cli::try_parse_from(["okeanos", "--acp", "--approval-policy", "deny"]).unwrap();
+        cli.root = Some(launch.path().to_path_buf());
+        let mut config = Config::default();
+        config.model = Some(okeanos::config::ModelSection {
+            tier: Some("frontier".into()),
+            ..Default::default()
+        });
+        let (model_name, capabilities, _) = apply_cli_overrides(&cli, &config);
+        let mock = MockModel::new(capabilities, model_name);
+        mock.push_response(MockModel::tool_call_response(
+            "",
+            vec![call(
+                "write",
+                "write",
+                serde_json::json!({"path":"denied.txt","content":"must not persist"}),
+            )],
+        ));
+        mock.push_response(MockModel::text_response("done"));
+
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_, session) = acp_new_session(
+            &cli,
+            &config,
+            Some(workspace.path().to_string_lossy().into_owned()),
+            out_tx,
+            Arc::default(),
+            Some(Arc::new(ActiveModel::Mock(mock))),
+        )
+        .await
+        .unwrap();
+        session
+            .prompt_tx
+            .send(AcpPrompt {
+                id: serde_json::json!("denied-prompt"),
+                text: "try writing a file".into(),
+                images: Vec::new(),
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(message) = out_rx.recv().await {
+                if message.get("id") == Some(&serde_json::json!("denied-prompt")) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("denied ACP prompt should complete");
+
+        assert!(!workspace.path().join("denied.txt").exists());
+        assert!(!launch.path().join("denied.txt").exists());
+        drop(session);
+    }
+
+    #[tokio::test]
+    async fn acp_background_run_uses_session_scope() {
+        let launch = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let mut cli =
+            Cli::try_parse_from(["okeanos", "--acp", "--approval-policy", "auto"]).unwrap();
+        cli.root = Some(launch.path().to_path_buf());
+        let mut config = Config::default();
+        config.model = Some(okeanos::config::ModelSection {
+            tier: Some("frontier".into()),
+            ..Default::default()
+        });
+        let (model_name, capabilities, _) = apply_cli_overrides(&cli, &config);
+        let mock = MockModel::new(capabilities, model_name);
+        mock.push_response(MockModel::tool_call_response(
+            "",
+            vec![call(
+                "run",
+                "run",
+                if cfg!(windows) {
+                    serde_json::json!({
+                        "command":"cmd",
+                        "args":["/C","cd > background-cwd.txt & echo done"],
+                        "background":true
+                    })
+                } else {
+                    serde_json::json!({
+                        "command":"sh",
+                        "args":["-c","pwd > background-cwd.txt; echo done"],
+                        "background":true
+                    })
+                },
+            )],
+        ));
+        mock.push_response(MockModel::tool_call_response(
+            "",
+            vec![call(
+                "output",
+                "job_output",
+                serde_json::json!({"id":1,"wait_secs":5}),
+            )],
+        ));
+        mock.push_response(MockModel::text_response("done"));
+
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (_, session) = acp_new_session(
+            &cli,
+            &config,
+            Some(workspace.path().to_string_lossy().into_owned()),
+            out_tx,
+            Arc::default(),
+            Some(Arc::new(ActiveModel::Mock(mock))),
+        )
+        .await
+        .unwrap();
+        session
+            .prompt_tx
+            .send(AcpPrompt {
+                id: serde_json::json!("background-prompt"),
+                text: "run a background process in this workspace".into(),
+                images: Vec::new(),
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(message) = out_rx.recv().await {
+                if message.get("id") == Some(&serde_json::json!("background-prompt")) {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("background ACP prompt should complete");
+
+        let process_cwd =
+            std::fs::read_to_string(workspace.path().join("background-cwd.txt")).unwrap();
+        let canonical_workspace = workspace.path().canonicalize().unwrap();
+        let canonical_workspace = canonical_workspace.to_string_lossy();
+        assert_eq!(
+            process_cwd.trim(),
+            canonical_workspace.trim_start_matches(r"\\?\")
+        );
+        assert!(!launch.path().join("background-cwd.txt").exists());
+        drop(session);
+    }
+
+    #[tokio::test]
+    async fn acp_session_scope_fails_closed() {
+        let launch = tempfile::tempdir().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let bad_root = workspace.path().join("not-a-directory");
+        std::fs::write(&bad_root, "file").unwrap();
+        let cli = Cli::try_parse_from(["okeanos", "--acp"]).unwrap();
+        let (out_tx, _) = mpsc::unbounded_channel();
+        let pending: AcpPending = Arc::default();
+
+        let missing = workspace.path().join("missing");
+        let error = acp_new_session(
+            &cli,
+            &Config::default(),
+            Some(missing.to_string_lossy().into_owned()),
+            out_tx.clone(),
+            pending.clone(),
+            None,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(format!("{error:#}").contains("failed to resolve session cwd"));
+
+        let error = acp_new_session(
+            &cli,
+            &Config::default(),
+            Some(bad_root.to_string_lossy().into_owned()),
+            out_tx.clone(),
+            pending.clone(),
+            None,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(format!("{error:#}").contains("not a directory"));
+
+        let mut config = Config::default();
+        config.permissions = Some(okeanos::config::PermissionsSection {
+            extra_write_roots: Some(vec![bad_root.to_string_lossy().into_owned()]),
+            ..Default::default()
+        });
+        let error = acp_new_session(
+            &cli,
+            &config,
+            Some(workspace.path().to_string_lossy().into_owned()),
+            out_tx,
+            pending,
+            None,
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(format!("{error:#}").contains("not a directory"));
+        assert!(!launch.path().join("created.txt").exists());
+    }
 }

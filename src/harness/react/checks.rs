@@ -71,7 +71,10 @@ impl<M: Model + 'static> ReactLoop<M> {
                 }),
                 status: ToolCallStatus::Pending,
             };
-            let run_tool = RunTool::new().with_working_dir(project_root.clone());
+            let run_tool = match &self.workspace_scope {
+                Some(scope) => RunTool::new().with_workspace_scope(scope.clone()),
+                None => RunTool::new().with_working_dir(project_root.clone()),
+            };
             let spec = run_tool.spec();
             crate::tool::schema_check::check_args(&spec, &mut call.args)
                 .map_err(ReactError::Tool)?;

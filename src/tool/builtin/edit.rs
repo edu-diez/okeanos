@@ -67,6 +67,7 @@ pub struct EditTool {
     default_format: EditFormat,
     /// Advertise only the fields of `default_format` (one format, no `oneOf`).
     simple_schema: bool,
+    scope: Option<std::sync::Arc<crate::tool::workspace::WorkspaceScope>>,
 }
 
 impl EditTool {
@@ -74,6 +75,7 @@ impl EditTool {
         Self {
             default_format: EditFormat::Diff,
             simple_schema: false,
+            scope: None,
         }
     }
 
@@ -82,6 +84,7 @@ impl EditTool {
         Self {
             default_format: format,
             simple_schema: false,
+            scope: None,
         }
     }
 
@@ -89,6 +92,14 @@ impl EditTool {
     /// fields, no `format` selector, no `oneOf`. Other formats are still accepted.
     pub fn simplified(mut self) -> Self {
         self.simple_schema = true;
+        self
+    }
+
+    pub fn with_workspace_scope(
+        mut self,
+        scope: std::sync::Arc<crate::tool::workspace::WorkspaceScope>,
+    ) -> Self {
+        self.scope = Some(scope);
         self
     }
 
@@ -180,9 +191,11 @@ impl Tool for EditTool {
 
     async fn execute(&self, args: Value) -> Result<ToolExecutionResult, ToolError> {
         let default_format = self.default_format;
-        let plan = tokio::task::spawn_blocking(move || plan_edit(default_format, &args))
-            .await
-            .map_err(|e| ToolError::ExecutionFailed(format!("read task failed: {e}")))??;
+        let scope = self.scope.clone();
+        let plan =
+            tokio::task::spawn_blocking(move || plan_edit(default_format, &args, scope.as_deref()))
+                .await
+                .map_err(|e| ToolError::ExecutionFailed(format!("read task failed: {e}")))??;
         let EditPlan {
             path,
             original,
@@ -229,21 +242,33 @@ impl Tool for EditTool {
 
     fn preview(&self, args: &Value) -> Option<FileChange> {
         let path = args.get("path").and_then(|v| v.as_str())?;
-        Some(match plan_edit(self.default_format, args) {
-            Ok(plan) => {
-                let before = if plan.existed {
-                    Snapshot::Text(plan.original)
-                } else {
-                    Snapshot::Absent
-                };
-                FileChange::new(path, before, Snapshot::Text(plan.new_content))
-            }
-            Err(e) => FileChange::failed(path, ChangeKind::Modify, e.to_string()),
-        })
+        Some(
+            match plan_edit(self.default_format, args, self.scope.as_deref()) {
+                Ok(plan) => {
+                    let before = if plan.existed {
+                        Snapshot::Text(plan.original)
+                    } else {
+                        Snapshot::Absent
+                    };
+                    FileChange::new(path, before, Snapshot::Text(plan.new_content))
+                }
+                Err(e) => FileChange::failed(path, ChangeKind::Modify, e.to_string()),
+            },
+        )
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+
+    fn with_workspace_scope(
+        &self,
+        scope: std::sync::Arc<crate::tool::workspace::WorkspaceScope>,
+    ) -> Option<std::sync::Arc<dyn Tool>> {
+        let mut tool = Self::with_format(self.default_format);
+        tool.simple_schema = self.simple_schema;
+        tool.scope = Some(scope);
+        Some(std::sync::Arc::new(tool))
     }
 }
 
@@ -262,14 +287,24 @@ struct EditPlan {
 }
 
 /// Validate and apply an edit in memory (blocking: reads the file).
-fn plan_edit(default_format: EditFormat, args: &Value) -> Result<EditPlan, ToolError> {
+fn plan_edit(
+    default_format: EditFormat,
+    args: &Value,
+    scope: Option<&crate::tool::workspace::WorkspaceScope>,
+) -> Result<EditPlan, ToolError> {
     let path = args
         .get("path")
         .and_then(|v| v.as_str())
         .ok_or_else(|| ToolError::InvalidArgs("missing required argument 'path'".into()))?;
 
-    let path = Path::new(path);
-    crate::tool::workspace::guard_write(path)?;
+    let path = scope.map_or_else(
+        || std::path::PathBuf::from(path),
+        |s| s.resolve_path(Path::new(path)),
+    );
+    match scope {
+        Some(scope) => scope.guard_write(&path)?,
+        None => crate::tool::workspace::guard_write(&path)?,
+    }
 
     // Determine the edit format. Without an explicit `format`, the fields supplied decide
     // it, so `old_str`/`new_str` never fail for lack of `content`.
@@ -335,10 +370,10 @@ fn plan_edit(default_format: EditFormat, args: &Value) -> Result<EditPlan, ToolE
     };
 
     // Read existing file content for diff/str_replace
-    let (original, text_format, existed) = match fsio::read_existing(path)? {
+    let (original, text_format, existed) = match fsio::read_existing(&path)? {
         Some(bytes) => {
-            fsio::check_unchanged(path, &bytes)?;
-            let (text, text_format) = fsio::decode(path, bytes)?;
+            fsio::check_unchanged(&path, &bytes)?;
+            let (text, text_format) = fsio::decode(&path, bytes)?;
             (text, text_format, true)
         }
         None => (String::new(), fsio::TextFormat::plain(), false),
@@ -357,7 +392,7 @@ fn plan_edit(default_format: EditFormat, args: &Value) -> Result<EditPlan, ToolE
     };
 
     Ok(EditPlan {
-        path: path.to_path_buf(),
+        path,
         original,
         existed,
         new_content,

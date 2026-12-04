@@ -81,7 +81,7 @@ pub fn apply(program: &str, args: &[String]) -> Result<Wrapped, ToolError> {
     apply_with(platform_sandbox().as_ref(), &policy, program, args)
 }
 
-fn apply_with(
+pub(crate) fn apply_with(
     sandbox: &dyn Sandbox,
     policy: &SandboxPolicy,
     program: &str,
@@ -122,7 +122,7 @@ pub fn availability() -> (bool, String) {
     }
 }
 
-fn platform_sandbox() -> Box<dyn Sandbox> {
+pub(crate) fn platform_sandbox() -> Box<dyn Sandbox> {
     if cfg!(target_os = "linux") {
         Box::new(Bwrap)
     } else if cfg!(target_os = "macos") {

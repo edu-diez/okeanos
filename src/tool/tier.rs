@@ -23,24 +23,70 @@ pub fn builtin_registry(
     edit_format: EditFormat,
     todo_list: &TodoList,
 ) -> ToolRegistry {
+    builtin_registry_inner(tier, edit_format, todo_list, None)
+}
+
+/// Build the tier-appropriate built-ins bound to one session's execution scope.
+pub fn builtin_registry_with_workspace(
+    tier: ModelTier,
+    edit_format: EditFormat,
+    todo_list: &TodoList,
+    scope: std::sync::Arc<crate::tool::workspace::WorkspaceScope>,
+) -> ToolRegistry {
+    builtin_registry_inner(tier, edit_format, todo_list, Some(scope))
+}
+
+fn builtin_registry_inner(
+    tier: ModelTier,
+    edit_format: EditFormat,
+    todo_list: &TodoList,
+    scope: Option<std::sync::Arc<crate::tool::workspace::WorkspaceScope>>,
+) -> ToolRegistry {
     let mut tools = ToolRegistry::new();
-    tools.register(ReadTool::new());
-    let edit = EditTool::with_format(edit_format);
+    tools.register(match &scope {
+        Some(scope) => ReadTool::new().with_workspace_scope(scope.clone()),
+        None => ReadTool::new(),
+    });
+    let edit = match &scope {
+        Some(scope) => EditTool::with_format(edit_format).with_workspace_scope(scope.clone()),
+        None => EditTool::with_format(edit_format),
+    };
     tools.register(if tier == ModelTier::Small {
         edit.simplified()
     } else {
         edit
     });
-    tools.register(RunTool::new());
-    tools.register(GrepTool::new());
-    tools.register(GlobTool::new());
+    tools.register(match &scope {
+        Some(scope) => RunTool::new().with_workspace_scope(scope.clone()),
+        None => RunTool::new(),
+    });
+    tools.register(match &scope {
+        Some(scope) => GrepTool::new().with_workspace_scope(scope.clone()),
+        None => GrepTool::new(),
+    });
+    tools.register(match &scope {
+        Some(scope) => GlobTool::new().with_workspace_scope(scope.clone()),
+        None => GlobTool::new(),
+    });
     if tier != ModelTier::Small {
         tools.register(TodoTool::new(todo_list.clone()));
         tools.register(AskTool::new());
-        tools.register(WriteTool::new());
-        tools.register(DeleteTool::new());
-        tools.register(JobOutputTool::new());
-        tools.register(JobKillTool::new());
+        tools.register(match &scope {
+            Some(scope) => WriteTool::new().with_workspace_scope(scope.clone()),
+            None => WriteTool::new(),
+        });
+        tools.register(match &scope {
+            Some(scope) => DeleteTool::new().with_workspace_scope(scope.clone()),
+            None => DeleteTool::new(),
+        });
+        tools.register(match &scope {
+            Some(scope) => JobOutputTool::with_manager(scope.jobs().clone()),
+            None => JobOutputTool::new(),
+        });
+        tools.register(match &scope {
+            Some(scope) => JobKillTool::with_manager(scope.jobs().clone()),
+            None => JobKillTool::new(),
+        });
         tools.register(WebFetchTool::new());
     }
     tools

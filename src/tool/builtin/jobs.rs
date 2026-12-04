@@ -6,7 +6,7 @@
 //! for the lifetime of the process: dropping the runtime drops the supervisors, whose tree
 //! guards kill any job still running, so nothing outlives the session.
 
-use crate::tool::builtin::run::{CAPTURE_PART, DRAIN_GRACE_MS, TreeGuard, spawn_piped, terminate};
+use crate::tool::builtin::run::{CAPTURE_PART, DRAIN_GRACE_MS, TreeGuard, terminate};
 use crate::tool::builtin::{MAX_OUTPUT_BYTES, truncate_output_with_spill};
 use crate::tool::tool_trait::{Tool, ToolCategory, ToolError, ToolExecutionResult, ToolSpec};
 use async_trait::async_trait;
@@ -152,6 +152,26 @@ impl JobManager {
         args: &[String],
         timeout: Option<Duration>,
     ) -> Result<u64, ToolError> {
+        self.start_inner(command, args, timeout, None).await
+    }
+
+    pub(crate) async fn start_scoped(
+        &self,
+        command: &str,
+        args: &[String],
+        timeout: Option<Duration>,
+        scope: &crate::tool::workspace::WorkspaceScope,
+    ) -> Result<u64, ToolError> {
+        self.start_inner(command, args, timeout, Some(scope)).await
+    }
+
+    async fn start_inner(
+        &self,
+        command: &str,
+        args: &[String],
+        timeout: Option<Duration>,
+        scope: Option<&crate::tool::workspace::WorkspaceScope>,
+    ) -> Result<u64, ToolError> {
         let job = {
             let mut jobs = self.jobs();
             let running = jobs.values().filter(|j| j.status().is_running()).count();
@@ -160,7 +180,12 @@ impl JobManager {
                     "too many background jobs running ({MAX_RUNNING_JOBS}); stop one with job_kill"
                 )));
             }
-            let (child, guard, rx, readers) = spawn_piped(command, args)?;
+            let (child, guard, rx, readers) = crate::tool::builtin::run::spawn_piped_in_dir(
+                command,
+                args,
+                scope.map(|scope| scope.base_dir()),
+                scope,
+            )?;
             let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
             let mut line = command.to_string();
             for a in args {
@@ -236,6 +261,15 @@ impl JobManager {
             .map(|j| header(j, j.status()))
             .collect::<Vec<_>>()
             .join("\n")
+    }
+}
+
+impl Drop for JobManager {
+    fn drop(&mut self) {
+        let jobs = self.jobs.get_mut().unwrap_or_else(|e| e.into_inner());
+        for job in jobs.values().filter(|job| job.status().is_running()) {
+            job.kill.notify_one();
+        }
     }
 }
 
@@ -321,11 +355,19 @@ fn job_id(args: &Value) -> Result<u64, ToolError> {
 
 /// `job_output` — read new output from a background job (or list jobs when `id` is omitted).
 #[derive(Debug, Default)]
-pub struct JobOutputTool;
+pub struct JobOutputTool {
+    manager: Option<Arc<JobManager>>,
+}
 
 impl JobOutputTool {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    pub(crate) fn with_manager(manager: Arc<JobManager>) -> Self {
+        Self {
+            manager: Some(manager),
+        }
     }
 }
 
@@ -352,32 +394,56 @@ impl Tool for JobOutputTool {
     }
 
     async fn execute(&self, args: Value) -> Result<ToolExecutionResult, ToolError> {
-        let manager = JobManager::global();
         if args.get("id").is_none() {
-            return Ok(ToolExecutionResult::output(manager.list()));
+            let listing = self
+                .manager
+                .as_ref()
+                .map_or_else(|| JobManager::global().list(), |manager| manager.list());
+            return Ok(ToolExecutionResult::output(listing));
         }
         let wait = args
             .get("wait_secs")
             .and_then(|v| v.as_u64())
             .unwrap_or(0)
             .min(MAX_WAIT_SECS);
-        manager
-            .output(job_id(&args)?, Duration::from_secs(wait))
-            .await
+        let id = job_id(&args)?;
+        match &self.manager {
+            Some(manager) => manager.output(id, Duration::from_secs(wait)).await,
+            None => {
+                JobManager::global()
+                    .output(id, Duration::from_secs(wait))
+                    .await
+            }
+        }
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+
+    fn with_workspace_scope(
+        &self,
+        scope: Arc<crate::tool::workspace::WorkspaceScope>,
+    ) -> Option<Arc<dyn Tool>> {
+        Some(Arc::new(Self::with_manager(scope.jobs().clone())))
+    }
 }
 
 /// `job_kill` — stop a background job and its process tree.
 #[derive(Debug, Default)]
-pub struct JobKillTool;
+pub struct JobKillTool {
+    manager: Option<Arc<JobManager>>,
+}
 
 impl JobKillTool {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    pub(crate) fn with_manager(manager: Arc<JobManager>) -> Self {
+        Self {
+            manager: Some(manager),
+        }
     }
 }
 
@@ -399,11 +465,22 @@ impl Tool for JobKillTool {
     }
 
     async fn execute(&self, args: Value) -> Result<ToolExecutionResult, ToolError> {
-        JobManager::global().kill(job_id(&args)?).await
+        let id = job_id(&args)?;
+        match &self.manager {
+            Some(manager) => manager.kill(id).await,
+            None => JobManager::global().kill(id).await,
+        }
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+
+    fn with_workspace_scope(
+        &self,
+        scope: Arc<crate::tool::workspace::WorkspaceScope>,
+    ) -> Option<Arc<dyn Tool>> {
+        Some(Arc::new(Self::with_manager(scope.jobs().clone())))
     }
 }
 

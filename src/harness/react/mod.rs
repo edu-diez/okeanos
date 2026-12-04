@@ -106,6 +106,8 @@ pub struct ReactLoop<M: Model> {
     event_index: usize,
     /// Project root for selective context inclusion.
     project_root: Option<std::path::PathBuf>,
+    /// Session-owned tool execution scope, when one is explicitly installed.
+    workspace_scope: Option<Arc<crate::tool::workspace::WorkspaceScope>>,
     /// Agent registry for sub-agent delegation.
     agent_registry: Option<Arc<crate::config::AgentRegistry>>,
     /// MCP availability reported in status events.

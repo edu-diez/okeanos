@@ -195,6 +195,14 @@ pub trait Tool: Send + Sync {
 
     /// Get the tool as `&dyn Any` for downcasting.
     fn as_any(&self) -> &dyn std::any::Any;
+
+    /// Rebuild this tool with a child session's workspace scope when supported.
+    fn with_workspace_scope(
+        &self,
+        _scope: Arc<crate::tool::workspace::WorkspaceScope>,
+    ) -> Option<Arc<dyn Tool>> {
+        None
+    }
 }
 
 /// Shared state for tools whose schemas are withheld from the model until it
@@ -360,6 +368,15 @@ impl ToolRegistry {
             }
         }
         filtered
+    }
+
+    /// Rebind workspace-aware built-ins without changing tier membership or custom tools.
+    pub fn rebind_workspace_scope(&mut self, scope: Arc<crate::tool::workspace::WorkspaceScope>) {
+        for tool in self.tools.values_mut() {
+            if let Some(rebound) = tool.with_workspace_scope(scope.clone()) {
+                *tool = rebound;
+            }
+        }
     }
 
     /// Check if a tool exists.

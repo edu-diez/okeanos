@@ -13,11 +13,21 @@ use std::path::{Path, PathBuf};
 
 /// Built-in tool for writing file contents.
 #[derive(Debug, Default)]
-pub struct WriteTool;
+pub struct WriteTool {
+    scope: Option<std::sync::Arc<crate::tool::workspace::WorkspaceScope>>,
+}
 
 impl WriteTool {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    pub fn with_workspace_scope(
+        mut self,
+        scope: std::sync::Arc<crate::tool::workspace::WorkspaceScope>,
+    ) -> Self {
+        self.scope = Some(scope);
+        self
     }
 }
 
@@ -46,7 +56,8 @@ impl Tool for WriteTool {
     }
 
     async fn execute(&self, args: Value) -> Result<ToolExecutionResult, ToolError> {
-        let plan = tokio::task::spawn_blocking(move || plan_write(&args))
+        let scope = self.scope.clone();
+        let plan = tokio::task::spawn_blocking(move || plan_write(&args, scope.as_deref()))
             .await
             .map_err(|e| ToolError::ExecutionFailed(format!("write task failed: {e}")))??;
         let WritePlan {
@@ -85,7 +96,7 @@ impl Tool for WriteTool {
 
     fn preview(&self, args: &Value) -> Option<FileChange> {
         let path = args.get("path").and_then(|v| v.as_str())?;
-        Some(match plan_write(args) {
+        Some(match plan_write(args, self.scope.as_deref()) {
             Ok(plan) => FileChange::new(path, plan.before, Snapshot::Text(plan.content)),
             Err(e) => FileChange::failed(path, ChangeKind::Create, e.to_string()),
         })
@@ -93,6 +104,13 @@ impl Tool for WriteTool {
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+
+    fn with_workspace_scope(
+        &self,
+        scope: std::sync::Arc<crate::tool::workspace::WorkspaceScope>,
+    ) -> Option<std::sync::Arc<dyn Tool>> {
+        Some(std::sync::Arc::new(Self::new().with_workspace_scope(scope)))
     }
 }
 
@@ -105,7 +123,10 @@ struct WritePlan {
 }
 
 /// Check a `write` call against the workspace roots and the stale-read guard (blocking).
-fn plan_write(args: &Value) -> Result<WritePlan, ToolError> {
+fn plan_write(
+    args: &Value,
+    scope: Option<&crate::tool::workspace::WorkspaceScope>,
+) -> Result<WritePlan, ToolError> {
     let path = args
         .get("path")
         .and_then(|v| v.as_str())
@@ -115,11 +136,14 @@ fn plan_write(args: &Value) -> Result<WritePlan, ToolError> {
         .and_then(|v| v.as_str())
         .ok_or_else(|| ToolError::InvalidArgs("missing required argument 'content'".into()))?;
 
-    let path = Path::new(path);
-    crate::tool::workspace::guard_write(path)?;
-    let before = match fsio::read_existing(path)? {
+    let path = scope.map_or_else(|| PathBuf::from(path), |s| s.resolve_path(Path::new(path)));
+    match scope {
+        Some(scope) => scope.guard_write(&path)?,
+        None => crate::tool::workspace::guard_write(&path)?,
+    }
+    let before = match fsio::read_existing(&path)? {
         Some(existing) => {
-            fsio::check_unchanged(path, &existing)?;
+            fsio::check_unchanged(&path, &existing)?;
             match String::from_utf8(existing) {
                 Ok(text) => Snapshot::Text(text),
                 Err(e) => Snapshot::Opaque(format!(
@@ -131,7 +155,7 @@ fn plan_write(args: &Value) -> Result<WritePlan, ToolError> {
         None => Snapshot::Absent,
     };
     Ok(WritePlan {
-        path: path.to_path_buf(),
+        path,
         content: content.to_string(),
         before,
     })

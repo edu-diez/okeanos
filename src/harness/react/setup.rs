@@ -38,6 +38,7 @@ impl<M: Model + 'static> ReactLoop<M> {
             tool_cache: None,
             event_index: 0,
             project_root: None,
+            workspace_scope: None,
             agent_registry: None,
             mcp_summary: None,
             subagent_handles: Vec::new(),
@@ -70,6 +71,19 @@ impl<M: Model + 'static> ReactLoop<M> {
     pub fn with_project_root(mut self, project_root: std::path::PathBuf) -> Self {
         self.project_root = Some(project_root);
         self
+    }
+
+    /// Bind session-local file and process execution to one workspace.
+    pub fn with_workspace_scope(
+        mut self,
+        scope: Arc<crate::tool::workspace::WorkspaceScope>,
+    ) -> Self {
+        self.workspace_scope = Some(scope);
+        self
+    }
+
+    pub(crate) fn workspace_scope(&self) -> Option<&Arc<crate::tool::workspace::WorkspaceScope>> {
+        self.workspace_scope.as_ref()
     }
 
     /// Get the event sender for emitting events.

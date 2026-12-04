@@ -10,11 +10,164 @@
 
 use crate::tool::tool_trait::ToolError;
 use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 static ROOTS: RwLock<Option<Vec<PathBuf>>> = RwLock::new(None);
 static PROTECT_SECRETS: AtomicBool = AtomicBool::new(true);
+
+/// Immutable execution settings owned by one agent session.
+#[derive(Debug)]
+pub struct WorkspaceScope {
+    base_dir: PathBuf,
+    roots: Vec<PathBuf>,
+    sandbox: crate::tool::sandbox::SandboxPolicy,
+    protect_secrets: bool,
+    env_allowlist: Option<Vec<String>>,
+    jobs: Arc<crate::tool::builtin::jobs::JobManager>,
+}
+
+impl WorkspaceScope {
+    /// Create a scope after validating every required directory.
+    pub fn new(
+        base_dir: &Path,
+        extra_write_roots: impl IntoIterator<Item = PathBuf>,
+        sandbox: crate::tool::sandbox::SandboxPolicy,
+        protect_secrets: bool,
+        env_allowlist: Option<Vec<String>>,
+    ) -> Result<Arc<Self>, String> {
+        let base_dir = canonical_directory(base_dir)?;
+        let mut roots = vec![base_dir.clone()];
+        for root in extra_write_roots {
+            roots.push(canonical_directory(&root)?);
+        }
+        let mut sandbox = sandbox;
+        sandbox.roots = roots.clone();
+        Ok(Arc::new(Self {
+            base_dir,
+            roots,
+            sandbox,
+            protect_secrets,
+            env_allowlist,
+            jobs: Arc::new(crate::tool::builtin::jobs::JobManager::new()),
+        }))
+    }
+
+    pub fn base_dir(&self) -> &Path {
+        &self.base_dir
+    }
+
+    pub fn for_workspace(&self, base_dir: &Path) -> Result<Arc<Self>, String> {
+        let extra_roots = self
+            .roots
+            .iter()
+            .filter(|root| **root != self.base_dir)
+            .cloned()
+            .collect::<Vec<_>>();
+        Self::new(
+            base_dir,
+            extra_roots,
+            self.sandbox.clone(),
+            self.protect_secrets,
+            self.env_allowlist.clone(),
+        )
+    }
+
+    pub fn resolve_path(&self, path: &Path) -> PathBuf {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            self.base_dir.join(path)
+        }
+    }
+
+    pub fn guard_write(&self, path: &Path) -> Result<(), ToolError> {
+        check_write_in(&self.roots, &self.resolve_path(path))
+    }
+
+    pub fn guard_read(&self, path: &Path) -> Result<(), ToolError> {
+        if !self.protect_secrets {
+            return Ok(());
+        }
+        let path = self.resolve_path(path);
+        let target = std::fs::canonicalize(&path).ok();
+        if is_secret_path(&path) || target.as_deref().is_some_and(is_secret_path) {
+            return Err(ToolError::ExecutionFailed(format!(
+                "read of '{}' blocked: it looks like a credentials file \
+                 (set permissions.protect_secrets = false to allow)",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn guard_run(&self, program: &str, args: &[String]) -> Result<(), ToolError> {
+        let name = Path::new(program)
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let operands = || {
+            args.iter()
+                .filter(|a| !a.starts_with('-') && !a.is_empty())
+                .map(String::as_str)
+        };
+        let targets: Vec<&str> = match name.as_str() {
+            "tee" | "touch" | "mkdir" | "truncate" | "rm" | "rmdir" | "del" | "erase" | "rd"
+            | "ren" | "rename" | "mv" | "move" => operands().collect(),
+            "cp" | "copy" | "ln" | "rsync" | "install" => {
+                operands().next_back().into_iter().collect()
+            }
+            "chmod" | "chown" | "chgrp" => operands().skip(1).collect(),
+            "sed"
+                if args
+                    .iter()
+                    .any(|a| a == "--in-place" || a.starts_with("-i")) =>
+            {
+                operands().skip(1).collect()
+            }
+            "dd" => args.iter().filter_map(|a| a.strip_prefix("of=")).collect(),
+            _ => return Ok(()),
+        };
+        for target in targets {
+            self.guard_write(Path::new(target))
+                .map_err(|e| ToolError::ExecutionFailed(format!("`{name}` blocked: {e}")))?;
+        }
+        Ok(())
+    }
+
+    pub fn sandbox(&self) -> &crate::tool::sandbox::SandboxPolicy {
+        &self.sandbox
+    }
+
+    pub fn env_allowlist(&self) -> Option<&[String]> {
+        self.env_allowlist.as_deref()
+    }
+
+    pub fn protects_secrets(&self) -> bool {
+        self.protect_secrets
+    }
+
+    pub(crate) fn jobs(&self) -> &Arc<crate::tool::builtin::jobs::JobManager> {
+        &self.jobs
+    }
+}
+
+fn canonical_directory(path: &Path) -> Result<PathBuf, String> {
+    let canonical = std::fs::canonicalize(path).map_err(|e| {
+        format!(
+            "cannot resolve workspace directory '{}': {e}",
+            path.display()
+        )
+    })?;
+    if !canonical.is_dir() {
+        return Err(format!(
+            "workspace path '{}' is not a directory",
+            path.display()
+        ));
+    }
+    Ok(canonical)
+}
 
 /// Enable or disable the credential-file read guard (default: enabled).
 pub fn set_protect_secrets(on: bool) {
@@ -244,6 +397,81 @@ mod tests {
         let r = roots(dir.path());
         assert!(check_write_in(&r, &other.path().join("x.txt")).is_err());
         assert!(check_write_in(&r, &dir.path().join("missing/../../x.txt")).is_err());
+    }
+
+    #[test]
+    fn session_scopes_keep_roots_and_relative_paths_independent() {
+        let launch = tempdir().unwrap();
+        let first = tempdir().unwrap();
+        let second = tempdir().unwrap();
+        let scope = |root: &Path| {
+            WorkspaceScope::new(
+                root,
+                [],
+                crate::tool::sandbox::SandboxPolicy::default(),
+                true,
+                None,
+            )
+            .unwrap()
+        };
+        let a = scope(first.path());
+        let b = scope(second.path());
+        let target = second.path().join("created.txt");
+
+        assert_eq!(
+            a.resolve_path(Path::new("created.txt")),
+            first.path().canonicalize().unwrap().join("created.txt")
+        );
+        assert!(a.guard_write(&target).is_err());
+        assert!(b.guard_write(Path::new("created.txt")).is_ok());
+        assert!(!launch.path().join("created.txt").exists());
+    }
+
+    #[test]
+    fn child_scope_rebinds_base_without_inheriting_parent_workspace() {
+        let parent = tempdir().unwrap();
+        let child = tempdir().unwrap();
+        let extra = tempdir().unwrap();
+        let scope = WorkspaceScope::new(
+            parent.path(),
+            [extra.path().to_path_buf()],
+            crate::tool::sandbox::SandboxPolicy::default(),
+            true,
+            None,
+        )
+        .unwrap();
+        let child_scope = scope.for_workspace(child.path()).unwrap();
+
+        assert!(child_scope.guard_write(&child.path().join("file")).is_ok());
+        assert!(
+            child_scope
+                .guard_write(&parent.path().join("file"))
+                .is_err()
+        );
+        assert!(child_scope.guard_write(&extra.path().join("file")).is_ok());
+        assert_eq!(child_scope.sandbox().roots.len(), 2);
+        assert!(
+            child_scope
+                .sandbox()
+                .roots
+                .contains(&child.path().canonicalize().unwrap())
+        );
+    }
+
+    #[test]
+    fn session_scope_rejects_non_directory_roots() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("not-a-directory");
+        std::fs::write(&file, "").unwrap();
+        let error = WorkspaceScope::new(
+            &file,
+            [],
+            crate::tool::sandbox::SandboxPolicy::default(),
+            true,
+            None,
+        )
+        .unwrap_err();
+        assert!(error.contains("not a directory"));
     }
 
     #[test]

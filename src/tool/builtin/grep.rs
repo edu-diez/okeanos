@@ -17,11 +17,21 @@ const DEFAULT_HEAD_LIMIT: usize = 200;
 
 /// Built-in tool for searching file contents with a regex pattern.
 #[derive(Debug, Default)]
-pub struct GrepTool;
+pub struct GrepTool {
+    scope: Option<std::sync::Arc<crate::tool::workspace::WorkspaceScope>>,
+}
 
 impl GrepTool {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    pub fn with_workspace_scope(
+        mut self,
+        scope: std::sync::Arc<crate::tool::workspace::WorkspaceScope>,
+    ) -> Self {
+        self.scope = Some(scope);
+        self
     }
 }
 
@@ -81,7 +91,14 @@ impl Tool for GrepTool {
             .ok_or_else(|| ToolError::InvalidArgs("missing required argument 'pattern'".into()))?
             .to_string();
         let params = Params {
-            path: PathBuf::from(args.get("path").and_then(|v| v.as_str()).unwrap_or(".")),
+            path: self.scope.as_ref().map_or_else(
+                || PathBuf::from(args.get("path").and_then(|v| v.as_str()).unwrap_or(".")),
+                |scope| {
+                    scope.resolve_path(Path::new(
+                        args.get("path").and_then(|v| v.as_str()).unwrap_or("."),
+                    ))
+                },
+            ),
             glob: args.get("glob").and_then(|v| v.as_str()).map(String::from),
             context: args.get("context").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
             ignore_case: args
@@ -114,7 +131,13 @@ impl Tool for GrepTool {
             params.pattern,
             params.path.display()
         );
-        let (lines, capped) = tokio::task::spawn_blocking(move || search(&params))
+        let protect_secrets = self
+            .scope
+            .as_ref()
+            .map_or_else(crate::tool::workspace::protects_secrets, |s| {
+                s.protects_secrets()
+            });
+        let (lines, capped) = tokio::task::spawn_blocking(move || search(&params, protect_secrets))
             .await
             .map_err(|e| ToolError::ExecutionFailed(format!("search task failed: {e}")))??;
 
@@ -141,9 +164,16 @@ impl Tool for GrepTool {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+
+    fn with_workspace_scope(
+        &self,
+        scope: std::sync::Arc<crate::tool::workspace::WorkspaceScope>,
+    ) -> Option<std::sync::Arc<dyn Tool>> {
+        Some(std::sync::Arc::new(Self::new().with_workspace_scope(scope)))
+    }
 }
 
-fn search(p: &Params) -> Result<(Vec<String>, bool), ToolError> {
+fn search(p: &Params, protect_secrets: bool) -> Result<(Vec<String>, bool), ToolError> {
     let regex = RegexBuilder::new(&p.pattern)
         .case_insensitive(p.ignore_case)
         .build()
@@ -167,12 +197,11 @@ fn search(p: &Params) -> Result<(Vec<String>, bool), ToolError> {
     let mut matches = 0usize;
     let mut capped = false;
 
-    let protect = crate::tool::workspace::protects_secrets();
     'files: for entry in walker.build().flatten() {
         if !entry.file_type().is_some_and(|t| t.is_file()) {
             continue;
         }
-        if protect && crate::tool::workspace::is_secret_path(entry.path()) {
+        if protect_secrets && crate::tool::workspace::is_secret_path(entry.path()) {
             continue;
         }
         let Ok(bytes) = std::fs::read(entry.path()) else {

@@ -13,11 +13,21 @@ const MAX_RESULTS: usize = 500;
 
 /// Built-in tool for listing files that match a glob pattern.
 #[derive(Debug, Default)]
-pub struct GlobTool;
+pub struct GlobTool {
+    scope: Option<std::sync::Arc<crate::tool::workspace::WorkspaceScope>>,
+}
 
 impl GlobTool {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    pub fn with_workspace_scope(
+        mut self,
+        scope: std::sync::Arc<crate::tool::workspace::WorkspaceScope>,
+    ) -> Self {
+        self.scope = Some(scope);
+        self
     }
 }
 
@@ -51,7 +61,11 @@ impl Tool for GlobTool {
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolError::InvalidArgs("missing required argument 'pattern'".into()))?
             .to_string();
-        let root = PathBuf::from(args.get("path").and_then(|v| v.as_str()).unwrap_or("."));
+        let raw_root = args.get("path").and_then(|v| v.as_str()).unwrap_or(".");
+        let root = self.scope.as_ref().map_or_else(
+            || PathBuf::from(raw_root),
+            |scope| scope.resolve_path(std::path::Path::new(raw_root)),
+        );
         if !root.is_dir() {
             return Err(ToolError::ExecutionFailed(format!(
                 "'{}' is not a directory",
@@ -90,6 +104,13 @@ impl Tool for GlobTool {
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+
+    fn with_workspace_scope(
+        &self,
+        scope: std::sync::Arc<crate::tool::workspace::WorkspaceScope>,
+    ) -> Option<std::sync::Arc<dyn Tool>> {
+        Some(std::sync::Arc::new(Self::new().with_workspace_scope(scope)))
     }
 }
 

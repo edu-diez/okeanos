@@ -2,7 +2,7 @@
 
 Where okeanos is, how work is organized, and what is next. For the full release history see [CHANGELOG.md](../CHANGELOG.md); for requirements see [design/product-spec.md](design/product-spec.md).
 
-**Current version:** `0.43.2` (pre-1.0: any minor release may contain breaking changes).
+**Current version:** `0.43.3` (pre-1.0: any minor release may contain breaking changes).
 
 ## How we work
 
@@ -72,6 +72,7 @@ Where okeanos is, how work is organized, and what is next. For the full release 
 | 0.43.0 | — | Distribution: npm installs the prebuilt binary for the host OS and architecture without install scripts |
 | 0.43.1 | — | Session cost estimates are shown by default, using provider-reported usage and known model pricing |
 | 0.43.2 | M51 | ReAct implementation and behavioral tests split into concern-oriented modules; no runtime behavior change |
+| 0.43.3 | M52 | ACP session CWD controls relative file and process execution, with isolated roots, sandbox settings, environment policy and background jobs |
 
 ## Next
 
@@ -79,7 +80,7 @@ The conversation-pane milestones (M40, M41, M42, M43) have all shipped, and so h
 
 ### Shipped: smaller ReAct change contexts (M51 in 0.43.2)
 
-M51 split the ReAct implementation and its tests by change concern, without changing runtime behavior, public import paths, prompts, schemas or serialized events. The actual module map and state-lifetime decisions are in [architecture.md](architecture.md#react-module-organization-and-planned-workspace-maintenance-m51m52). The read-set measurement is UTF-8 bytes from the same file-size method before and after; shared loop code and test fixtures are included.
+M51 split the ReAct implementation and its tests by change concern, without changing runtime behavior, public import paths, prompts, schemas or serialized events. The actual module map and state-lifetime decisions are in [architecture.md](architecture.md#react-modules-and-session-workspace-execution-m51m52). The read-set measurement is UTF-8 bytes from the same file-size method before and after; shared loop code and test fixtures are included.
 
 | Representative change | Before | After (all required files) | Reduction |
 |---|---:|---:|---:|
@@ -89,21 +90,13 @@ M51 split the ReAct implementation and its tests by change concern, without chan
 
 The measurements use the complete `react/mod.rs` as the pre-extraction read set and the current loop, concern module, test index, focused test file and shared fixtures afterward. These three representative sets all improved; no file-count or line-count proxy is used. Existing focused tests remain under `tests/` by concern (`ask`, `checks`, `parallel`, `steering`, `turns`, in addition to the measured sets). `cargo fmt --check`, all-target/all-feature Clippy and the full test suite are required release checks.
 
-### Planned: correct ACP workspace scope (M52)
+### Shipped: correct ACP workspace scope (M52 in 0.43.3)
 
-M52 is independent of M51. Its code map and intended boundaries are in [architecture.md](architecture.md#react-module-organization-and-planned-workspace-maintenance-m51m52).
+M52 is independent of M51. Its code map and implementation boundaries are in [architecture.md](architecture.md#react-modules-and-session-workspace-execution-m51m52).
 
-Goal: a session created with `session/new.cwd` uses that workspace for file and process execution, even when it differs from the launch directory; another live session cannot replace its execution roots.
+`session/new.cwd` is canonicalized and captured in an immutable per-session execution scope. Relative reads/searches and writes resolve there; writes are checked only against that session's validated roots; foreground and background processes capture its CWD, sandbox settings, environment allowlist and job manager. Per-project exec-policy rules are loaded for that session without mutating launch-global rules. Child `inherit`, `share` and `branch` workspaces are explicitly rebound. Project config loading remains at startup, as before; M52 does not add per-session config reload.
 
-Evidence so far: the existing `tool::workspace::tests::blocks_outside_root_and_dotdot_escape` test passed, confirming that the confinement check rejects a target outside the supplied roots. Code inspection found roots installed once in `modes::run_with_prompt`, whereas `acp_new_session` accepts a separate `cwd`. This is not yet a full ACP reproduction; begin with a failing mock-provider integration test, not a live paid model call.
-
-Acceptance (proposed regression cases, not existing tests):
-- `acp_session_cwd_controls_tools`: launch from A, create a session in unrelated B, and have a mock model call the real tools. Approved write/edit/delete operations affect B, not A; relative reads resolve in B, and `run` reports B as its working directory.
-- `acp_sessions_keep_independent_roots`: create sessions in B and C, interleave their tool calls, and verify that neither acquires the other's write roots or changes the other's process working directory. Exercise the normal approval gate, including a denied call that makes no change.
-- `acp_session_scope_fails_closed`: invalid/non-directory `cwd` or invalid required roots return an actionable error without weakening another session's confinement; explicit extra write roots, protected paths and symlink/`..` checks retain their intended behavior.
-- File guards and foreground/background process execution use the same session-scoped roots. Test sandbox command construction without platform helpers; where a backend is available, also verify actual workspace-write confinement with a bounded local process.
-- Existing non-ACP modes and sub-agent workspace modes retain their intended roots and policy/approval semantics. No process-global CWD or root mutation is used to switch between concurrent sessions.
-- Update the relevant existing requirements (FR-13, FR-19, FR-48 and FR-50) and their test mapping when implementing; update architecture's current-state descriptions and the changelog then. No visual change or new event is expected. Required fmt, all-target/all-feature Clippy and tests pass; treat correction of existing workspace behavior as a patch.
+Regression coverage: `acp_session_cwd_controls_tools` exercises real read/write/edit/delete/foreground-run tools using a mock provider; `acp_background_run_uses_session_scope` covers background process CWD and per-session job lookup; `acp_sessions_keep_independent_roots` interleaves separate live sessions; `acp_denied_write_does_not_change_session_workspace` exercises denial through the ACP approval policy. `acp_session_scope_fails_closed`, `session_scopes_keep_roots_and_relative_paths_independent` and `child_scope_rebinds_base_without_inheriting_parent_workspace` cover invalid roots and isolation. FR-13, FR-19, FR-48 and FR-50 now map to these tests. No visual change or new event was introduced.
 
 ### Planned: per-model reasoning levels (M53)
 

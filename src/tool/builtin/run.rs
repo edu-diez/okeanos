@@ -42,6 +42,7 @@ const LIVE_CAP: usize = 256 * 1024; // Max bytes streamed per call
 #[derive(Debug, Default)]
 pub struct RunTool {
     cwd: Option<std::path::PathBuf>,
+    scope: Option<std::sync::Arc<crate::tool::workspace::WorkspaceScope>>,
 }
 
 impl RunTool {
@@ -51,6 +52,15 @@ impl RunTool {
 
     pub fn with_working_dir(mut self, cwd: std::path::PathBuf) -> Self {
         self.cwd = Some(cwd);
+        self
+    }
+
+    pub fn with_workspace_scope(
+        mut self,
+        scope: std::sync::Arc<crate::tool::workspace::WorkspaceScope>,
+    ) -> Self {
+        self.cwd = Some(scope.base_dir().to_path_buf());
+        self.scope = Some(scope);
         self
     }
 }
@@ -130,16 +140,30 @@ impl Tool for RunTool {
                 .get("timeout_secs")
                 .and_then(|v| v.as_u64())
                 .map(|s| Duration::from_secs(s.clamp(1, MAX_TIMEOUT_SECS)));
-            let id = crate::tool::builtin::jobs::JobManager::global()
-                .start(command, &args_vec, timeout)
-                .await?;
+            let id = match &self.scope {
+                Some(scope) => {
+                    scope
+                        .jobs()
+                        .start_scoped(command, &args_vec, timeout, scope)
+                        .await?
+                }
+                None => {
+                    crate::tool::builtin::jobs::JobManager::global()
+                        .start(command, &args_vec, timeout)
+                        .await?
+                }
+            };
             return Ok(ToolExecutionResult::output(format!(
                 "Started background job {id} ({command}). Check it with job_output {{\"id\": {id}}}; stop it with job_kill {{\"id\": {id}}}."
             )));
         }
 
-        let (mut child, mut guard, mut rx, readers) =
-            spawn_piped_in_dir(command, &args_vec, self.cwd.as_deref())?;
+        let (mut child, mut guard, mut rx, readers) = spawn_piped_in_dir(
+            command,
+            &args_vec,
+            self.cwd.as_deref(),
+            self.scope.as_deref(),
+        )?;
 
         let mut capture = Capture::default();
         let mut live = LiveOutput::new(sink);
@@ -209,6 +233,16 @@ impl Tool for RunTool {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+
+    fn with_workspace_scope(
+        &self,
+        scope: std::sync::Arc<crate::tool::workspace::WorkspaceScope>,
+    ) -> Option<std::sync::Arc<dyn Tool>> {
+        Some(std::sync::Arc::new(Self {
+            cwd: Some(scope.base_dir().to_path_buf()),
+            scope: Some(scope),
+        }))
+    }
 }
 
 /// Child, tree guard (kills the tree when dropped while armed), chunk receiver and reader tasks.
@@ -220,17 +254,26 @@ pub(super) type Spawned = (
 );
 
 /// Spawn `command` with piped, merged-order output.
-pub(super) fn spawn_piped(command: &str, args: &[String]) -> Result<Spawned, ToolError> {
-    spawn_piped_in_dir(command, args, None)
-}
-
-fn spawn_piped_in_dir(
+pub(super) fn spawn_piped_in_dir(
     command: &str,
     args: &[String],
     cwd: Option<&std::path::Path>,
+    scope: Option<&crate::tool::workspace::WorkspaceScope>,
 ) -> Result<Spawned, ToolError> {
-    crate::tool::workspace::guard_run(command, args)?;
-    let wrapped = crate::tool::sandbox::apply(command, args)?;
+    if let Some(scope) = scope {
+        scope.guard_run(command, args)?;
+    } else {
+        crate::tool::workspace::guard_run(command, args)?;
+    }
+    let wrapped = match scope {
+        Some(scope) => crate::tool::sandbox::apply_with(
+            crate::tool::sandbox::platform_sandbox().as_ref(),
+            scope.sandbox(),
+            command,
+            args,
+        )?,
+        None => crate::tool::sandbox::apply(command, args)?,
+    };
     let mut cmd = Command::new(&wrapped.program);
     cmd.args(&wrapped.args);
     if let Some(cwd) = cwd {
@@ -239,7 +282,7 @@ fn spawn_piped_in_dir(
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
-    scrub_env(&mut cmd);
+    scrub_env(&mut cmd, scope.map(|scope| scope.env_allowlist()));
 
     // Backstop in case the guard below cannot run.
     cmd.kill_on_drop(true);
@@ -551,8 +594,12 @@ pub(super) async fn terminate(child: &mut Child, guard: &TreeGuard) {
 
 /// Restrict the child's environment: to the allowlist when one is configured,
 /// otherwise by removing credentials.
-fn scrub_env(cmd: &mut Command) {
-    if let Some(list) = crate::tool::run_env::allowlist() {
+fn scrub_env(cmd: &mut Command, scope_allowlist: Option<Option<&[String]>>) {
+    let allowlist = match scope_allowlist {
+        Some(list) => list.map(<[String]>::to_vec),
+        None => crate::tool::run_env::allowlist(),
+    };
+    if let Some(list) = allowlist {
         for (name, _) in std::env::vars_os() {
             let allowed = name
                 .to_str()

@@ -4,6 +4,10 @@ All notable changes to okeanos are documented here. The format follows [Keep a C
 
 Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](docs/roadmap.md).
 
+## [0.43.3]
+### Fixed
+- M52: ACP sessions now use their `session/new.cwd` for relative file access and child-process CWD. Writable roots, sandbox policy, environment allowlist, exec-policy rules and background jobs are captured per session, so concurrent sessions cannot replace one another's execution scope. Invalid session directories and extra writable roots fail closed; sub-agent workspace modes rebind tools to their selected workspace.
+
 ## [0.43.2]
 ### Changed
 - M51: split the ReAct loop's setup, prompt construction, model calls, text-tool adaptation, recording and tests into concern-oriented modules. No runtime behavior or public API paths changed.

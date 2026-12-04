@@ -20,7 +20,7 @@ pub mod mcp;
 
 pub use builtin::{DeleteTool, GrepTool, MAX_OUTPUT_BYTES, ReadTool, RunTool, WriteTool};
 pub use cache::{CacheConfig, ToolResultCache};
-pub use tier::builtin_registry;
+pub use tier::{builtin_registry, builtin_registry_with_workspace};
 pub use todo::{TodoArgs, TodoItem, TodoList, TodoTool};
 pub use tool_trait::{
     Tool, ToolError, ToolExecutionResult, ToolOutputSink, ToolRegistry, ToolSpec,

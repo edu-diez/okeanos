@@ -12,11 +12,21 @@ use std::path::Path;
 
 /// Built-in tool for deleting files or directories.
 #[derive(Debug, Default)]
-pub struct DeleteTool;
+pub struct DeleteTool {
+    scope: Option<std::sync::Arc<crate::tool::workspace::WorkspaceScope>>,
+}
 
 impl DeleteTool {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    pub fn with_workspace_scope(
+        mut self,
+        scope: std::sync::Arc<crate::tool::workspace::WorkspaceScope>,
+    ) -> Self {
+        self.scope = Some(scope);
+        self
     }
 }
 
@@ -46,18 +56,24 @@ impl Tool for DeleteTool {
             .and_then(|v| v.as_str())
             .ok_or_else(|| ToolError::InvalidArgs("missing required argument 'path'".into()))?;
 
-        let path = Path::new(path);
-        crate::tool::workspace::guard_write(path)?;
+        let path = self.scope.as_ref().map_or_else(
+            || std::path::PathBuf::from(path),
+            |s| s.resolve_path(Path::new(path)),
+        );
+        match &self.scope {
+            Some(scope) => scope.guard_write(&path)?,
+            None => crate::tool::workspace::guard_write(&path)?,
+        }
 
         if path.is_dir() {
-            std::fs::remove_dir_all(path).map_err(|e| {
+            std::fs::remove_dir_all(&path).map_err(|e| {
                 ToolError::ExecutionFailed(format!(
                     "failed to delete directory '{}': {e}",
                     path.display()
                 ))
             })?;
         } else {
-            std::fs::remove_file(path).map_err(|e| {
+            std::fs::remove_file(&path).map_err(|e| {
                 ToolError::ExecutionFailed(format!(
                     "failed to delete file '{}': {e}",
                     path.display()
@@ -80,7 +96,11 @@ impl Tool for DeleteTool {
 
     fn preview(&self, args: &Value) -> Option<FileChange> {
         let raw = args.get("path").and_then(|v| v.as_str())?;
-        Some(match plan_delete(Path::new(raw)) {
+        let path = self.scope.as_ref().map_or_else(
+            || std::path::PathBuf::from(raw),
+            |s| s.resolve_path(Path::new(raw)),
+        );
+        Some(match plan_delete(&path, self.scope.as_deref()) {
             Ok(before) => FileChange::new(raw, before, Snapshot::Absent),
             Err(e) => FileChange::failed(raw, ChangeKind::Delete, e.to_string()),
         })
@@ -89,6 +109,13 @@ impl Tool for DeleteTool {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+
+    fn with_workspace_scope(
+        &self,
+        scope: std::sync::Arc<crate::tool::workspace::WorkspaceScope>,
+    ) -> Option<std::sync::Arc<dyn Tool>> {
+        Some(std::sync::Arc::new(Self::new().with_workspace_scope(scope)))
+    }
 }
 
 /// Directory entries visited when sizing a directory for the preview.
@@ -96,8 +123,14 @@ const MAX_DIR_ENTRIES: usize = 10_000;
 
 /// What deleting `path` removes: the text of a file, or a size for directories and files that
 /// cannot be shown as a diff. Fails like `execute` would when the path cannot be deleted.
-fn plan_delete(path: &Path) -> Result<Snapshot, ToolError> {
-    crate::tool::workspace::guard_write(path)?;
+fn plan_delete(
+    path: &Path,
+    scope: Option<&crate::tool::workspace::WorkspaceScope>,
+) -> Result<Snapshot, ToolError> {
+    match scope {
+        Some(scope) => scope.guard_write(path)?,
+        None => crate::tool::workspace::guard_write(path)?,
+    }
     let meta = std::fs::symlink_metadata(path).map_err(|e| {
         ToolError::ExecutionFailed(format!("cannot delete '{}': {e}", path.display()))
     })?;

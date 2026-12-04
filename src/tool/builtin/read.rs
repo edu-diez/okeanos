@@ -18,11 +18,21 @@ const MAX_READ_BYTES: usize = 50_000;
 
 /// Built-in tool for reading file contents.
 #[derive(Debug, Default)]
-pub struct ReadTool;
+pub struct ReadTool {
+    scope: Option<std::sync::Arc<crate::tool::workspace::WorkspaceScope>>,
+}
 
 impl ReadTool {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    pub fn with_workspace_scope(
+        mut self,
+        scope: std::sync::Arc<crate::tool::workspace::WorkspaceScope>,
+    ) -> Self {
+        self.scope = Some(scope);
+        self
     }
 }
 
@@ -78,8 +88,14 @@ impl Tool for ReadTool {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-        crate::tool::workspace::guard_read(std::path::Path::new(path))?;
-        let path_buf = std::path::PathBuf::from(path);
+        let path_buf = self.scope.as_ref().map_or_else(
+            || std::path::PathBuf::from(path),
+            |s| s.resolve_path(std::path::Path::new(path)),
+        );
+        match &self.scope {
+            Some(scope) => scope.guard_read(&path_buf)?,
+            None => crate::tool::workspace::guard_read(&path_buf)?,
+        }
         let read_path = path_buf.clone();
         let bytes = tokio::task::spawn_blocking(move || fsio::read_existing(&read_path))
             .await
@@ -134,6 +150,13 @@ impl Tool for ReadTool {
 
     fn as_any(&self) -> &dyn std::any::Any {
         self
+    }
+
+    fn with_workspace_scope(
+        &self,
+        scope: std::sync::Arc<crate::tool::workspace::WorkspaceScope>,
+    ) -> Option<std::sync::Arc<dyn Tool>> {
+        Some(std::sync::Arc::new(Self::new().with_workspace_scope(scope)))
     }
 }
 

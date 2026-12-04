@@ -123,6 +123,19 @@ async fn spawn_subagent_inner(
 
     // 7. Create WorkspaceHandle per profile.workspace_mode
     let workspace = create_workspace(&config, &profile).await?;
+    let child_scope = match config.parent_workspace_scope.as_ref() {
+        Some(scope) => match scope.for_workspace(workspace.cwd()) {
+            Ok(scope) => Some(scope),
+            Err(message) => {
+                let _ = workspace.cleanup().await;
+                return Err(SubAgentError::WorkspaceCreationFailed { message });
+            }
+        },
+        None => None,
+    };
+    if let Some(scope) = &child_scope {
+        tools.rebind_workspace_scope(scope.clone());
+    }
 
     // 8. Build ReactLoop with sub-agent's config
     let subagent_id = format!("subagent-{}-{}", todo_id, uuid::Uuid::new_v4().simple());
@@ -134,6 +147,7 @@ async fn spawn_subagent_inner(
         tools,
         cost_tracker,
         workspace.cwd().to_path_buf(),
+        child_scope,
         depth,
         &subagent_id,
     ) {
@@ -492,6 +506,8 @@ pub struct SpawnConfig {
     pub parent_cost_tracker: Option<CostTracker>,
     /// Parent's project root for selective context.
     pub project_root: Option<PathBuf>,
+    /// Parent's immutable execution scope, rebound to the chosen child workspace.
+    pub parent_workspace_scope: Option<Arc<crate::tool::workspace::WorkspaceScope>>,
     /// Parent's session manager (optional).
     pub session: Option<Arc<Mutex<SessionManager>>>,
     /// Parent's snapshot store (optional).
@@ -590,6 +606,7 @@ pub async fn spawn_subagent<M: Model + 'static>(
         parent_config: parent.config().clone(),
         parent_cost_tracker: parent.cost_tracker().cloned(),
         project_root: parent.project_root().cloned(),
+        parent_workspace_scope: parent.workspace_scope().cloned(),
         session: parent.session(),
         snapshot_store: parent.snapshot_store(),
         compaction_config: parent.compaction_config(),
@@ -820,6 +837,7 @@ fn build_subagent_loop(
     tools: ToolRegistry,
     cost_tracker: Option<CostTracker>,
     cwd: PathBuf,
+    workspace_scope: Option<Arc<crate::tool::workspace::WorkspaceScope>>,
     depth: u32,
     subagent_id: &str,
 ) -> Result<ReactLoop<DynModel>, SubAgentError>
@@ -846,6 +864,10 @@ where
     .with_project_root(cwd)
     .with_delegation_depth(depth + 1)
     .with_approval_prefix(format!("{subagent_id}/"));
+    let loop_ = match workspace_scope {
+        Some(scope) => loop_.with_workspace_scope(scope),
+        None => loop_,
+    };
     let loop_ = match cost_tracker {
         Some(tracker) => loop_.with_cost_tracker(tracker),
         None => loop_,
