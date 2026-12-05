@@ -97,6 +97,13 @@ impl ModelSource {
             },
         }
     }
+
+    pub(super) fn cached_display_name(&self, name: &str) -> Option<String> {
+        crate::model::list::cached_listing(&self.base_url)?
+            .into_iter()
+            .find(|entry| self.model_name(&entry.id).as_deref() == Some(name))
+            .map(|entry| entry.display_name().to_string())
+    }
 }
 
 #[derive(Debug)]
@@ -117,13 +124,14 @@ struct SourceState {
 struct Choice {
     provider: String,
     id: String,
+    display_name: String,
     /// Value for `model.name`.
     name: String,
 }
 
 impl Choice {
     fn text(&self) -> String {
-        format!("{} {}", self.provider, self.id)
+        format!("{} {} {}", self.provider, self.display_name, self.id)
     }
 }
 
@@ -256,6 +264,7 @@ impl ModelPicker {
                         Some(Choice {
                             provider: s.source.label.clone(),
                             id: entry.id.clone(),
+                            display_name: entry.display_name().to_string(),
                             name: s.source.model_name(&entry.id)?,
                         })
                     })
@@ -450,7 +459,7 @@ impl ModelPicker {
             lines.push(Line::from(vec![
                 Span::styled(if selected { "▸ " } else { "  " }, style),
                 Span::styled(format!("{} · ", c.provider), muted),
-                Span::styled(c.id.clone(), style),
+                Span::styled(c.display_name.clone(), style),
                 Span::styled(marker, muted),
             ]));
         }
@@ -538,6 +547,43 @@ mod tests {
         press(&mut picker, KeyCode::Esc);
         assert_eq!(picker.take_selection(), None);
         assert!(!picker.is_visible());
+    }
+
+    #[test]
+    fn friendly_names_render_and_filter_but_selection_keeps_provider_routing() {
+        for (width, height) in [(80, 24), (120, 40)] {
+            let mut picker = picker_with(
+                vec![
+                    ("first", Some("first"), vec!["opaque-id"]),
+                    ("second", Some("second"), vec!["opaque-id"]),
+                ],
+                &[],
+            );
+            for (source, name) in picker
+                .sources
+                .iter_mut()
+                .zip(["Friendly Chat", "Other Chat"])
+            {
+                if let Fetch::Loaded(entries) = &mut source.fetch {
+                    entries[0].name = Some(name.into());
+                }
+            }
+            picker.rebuild();
+            let area = RRect::new(0, 0, width, height);
+            let mut buf = Buffer::empty(area);
+            picker.render(area, &mut buf);
+            let text: String = buf.content().iter().map(|cell| cell.symbol()).collect();
+            assert!(text.contains("Friendly Chat"));
+            assert!(text.contains("Other Chat"));
+            assert!(!text.contains("opaque-id"));
+            picker.paste("second opaque-id");
+            assert_eq!(picker.matches(), [1]);
+            picker.query.clear();
+            picker.paste("friendly chat");
+            assert_eq!(picker.matches(), [0]);
+            press(&mut picker, KeyCode::Enter);
+            assert_eq!(picker.take_selection().as_deref(), Some("first/opaque-id"));
+        }
     }
 
     #[cfg(feature = "config-file")]

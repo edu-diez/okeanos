@@ -3,6 +3,7 @@
 //! One row, left to right: model name, tokens in/out, cost estimate, retry count (only
 //! when there were retries), MCP chip, permission mode.
 
+use super::model_picker::ModelSource;
 use crate::events::Status;
 use crate::ui::theme::{SemanticRole, Theme};
 use ratatui::{
@@ -27,6 +28,10 @@ pub struct StatusBar {
     last_render: Instant,
     permission: Option<crate::harness::ModeHandle>,
     width: u16,
+    model_sources: Vec<ModelSource>,
+    current_model: Option<String>,
+    model_display: Option<(String, String)>,
+    model_refresh: Instant,
 }
 
 impl StatusBar {
@@ -39,6 +44,10 @@ impl StatusBar {
             last_render: Instant::now(),
             permission: None,
             width: 80,
+            model_sources: Vec::new(),
+            current_model: None,
+            model_display: None,
+            model_refresh: Instant::now(),
         }
     }
 
@@ -71,6 +80,29 @@ impl StatusBar {
     /// Update the status from an event.
     pub fn update(&mut self, status: Status) {
         self.status = Some(status);
+        self.refresh_model_display();
+    }
+
+    pub fn set_model_sources(&mut self, sources: Vec<ModelSource>) {
+        self.model_sources = sources;
+        self.refresh_model_display();
+    }
+
+    pub fn set_current_model(&mut self, name: &str) {
+        self.current_model = Some(name.to_string());
+        self.refresh_model_display();
+    }
+
+    fn refresh_model_display(&mut self) {
+        self.model_refresh = Instant::now();
+        self.model_display = self.status.as_ref().and_then(|status| {
+            let selected = self.current_model.as_deref().unwrap_or(&status.model);
+            self.model_sources.iter().find_map(|source| {
+                source
+                    .cached_display_name(selected)
+                    .map(|display| (status.model.clone(), display))
+            })
+        });
     }
 
     /// Set the width for layout calculations.
@@ -81,6 +113,9 @@ impl StatusBar {
     /// Render the status bar.
     pub fn render(&mut self, area: RRect, buf: &mut Buffer) {
         self.last_render = Instant::now();
+        if self.model_refresh.elapsed() >= std::time::Duration::from_secs(1) {
+            self.refresh_model_display();
+        }
 
         let Some(status) = &self.status else {
             return;
@@ -96,7 +131,10 @@ impl StatusBar {
     fn build_line(&self, status: &Status) -> Line<'static> {
         let muted = self.theme.style(SemanticRole::CanvasMuted);
         let mut spans = vec![Span::styled(
-            status.model.clone(),
+            self.model_display
+                .as_ref()
+                .filter(|(id, _)| id == &status.model)
+                .map_or_else(|| status.model.clone(), |(_, name)| name.clone()),
             self.theme
                 .style(SemanticRole::Tool)
                 .add_modifier(Modifier::BOLD),
@@ -254,6 +292,63 @@ mod tests {
         let mut s = status();
         s.cache_read_tokens = 3;
         assert!(text(&bar.build_line(&s)).starts_with("m  tokens: 10 (3 cached)/2"));
+    }
+
+    #[test]
+    fn status_uses_selected_provider_label_and_refreshes_without_changing_event_ids() {
+        use crate::config::{Config, ProviderSection};
+        use crate::model::list::{ListedModel, listing_cache_file_path, write_cached_listing};
+        let urls = ["first", "second"]
+            .map(|name| format!("https://status-{name}-{}.example/v1", uuid::Uuid::new_v4()));
+        let section = |url: &str| ProviderSection {
+            kind: Some("openai-compatible".into()),
+            base_url: Some(url.into()),
+            api_key: Some("test-key".into()),
+            ..Default::default()
+        };
+        let config = Config {
+            provider: Some(section(&urls[0])),
+            providers: std::collections::HashMap::from([("second".into(), section(&urls[1]))]),
+            ..Default::default()
+        };
+        let mut bar = StatusBar::default();
+        bar.set_model_sources(ModelSource::from_config(&config));
+        bar.set_current_model("second/opaque-id");
+        let mut s = status();
+        s.model = "opaque-id".into();
+        bar.update(s.clone());
+        assert!(text(&bar.build_line(&s)).starts_with("opaque-id "));
+        for (url, name) in urls.iter().zip(["Wrong Provider", "Friendly Model"]) {
+            write_cached_listing(
+                url,
+                &[ListedModel {
+                    id: "opaque-id".into(),
+                    name: Some(name.into()),
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+        }
+        bar.model_refresh = Instant::now() - std::time::Duration::from_secs(2);
+        for (width, height) in [(80, 24), (120, 40)] {
+            let area = RRect::new(0, height - 1, width, 1);
+            let mut buf = Buffer::empty(area);
+            bar.render(area, &mut buf);
+            let rendered: String = buf.content().iter().map(|cell| cell.symbol()).collect();
+            assert!(rendered.starts_with("Friendly Model "));
+            assert!(!rendered.contains("Wrong Provider"));
+        }
+        assert_eq!(bar.status.as_ref().unwrap().model, "opaque-id");
+        bar.set_current_model("opaque-id");
+        bar.update(s.clone());
+        assert!(text(&bar.build_line(&s)).starts_with("Wrong Provider "));
+        s.model = "unknown".into();
+        bar.set_current_model("unknown");
+        bar.update(s.clone());
+        assert!(text(&bar.build_line(&s)).starts_with("unknown "));
+        for url in urls {
+            std::fs::remove_file(listing_cache_file_path(&url).unwrap()).unwrap();
+        }
     }
 
     #[test]

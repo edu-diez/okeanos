@@ -4,6 +4,11 @@ All notable changes to okeanos are documented here. The format follows [Keep a C
 
 Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](docs/roadmap.md).
 
+## [Unreleased]
+### Fixed
+- Provider setup fields show a visible, horizontally scrolling cursor and support cursor-key editing, full-key Ctrl+V/Shift+Insert paste and right-click paste.
+- Model selection and the status bar use provider-reported display names across provider families, falling back to IDs when no name is supplied. Filtering still accepts IDs, and API requests/configuration keep the original IDs.
+
 ## [0.45.0]
 ### Added
 - M54: model listings retain provider-reported capabilities and prices, with configurable field paths for OpenAI-compatible gateways. `/model` can switch to models described by their listing, and missing context/tool capabilities fail closed. Provider listings are cached per base URL with background refresh and a bounded startup fetch when required.

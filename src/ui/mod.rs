@@ -452,6 +452,9 @@ impl TerminalApp {
         self.provider_reload_requested = true;
         self.welcome_screen.set_config_status(true, None);
         self.welcome_screen.hide();
+        if let Some(sources) = &self.model_sources {
+            self.status_bar.set_model_sources(sources());
+        }
         self.input_composer
             .set_placeholder("Type your prompt…".to_string());
     }
@@ -464,12 +467,14 @@ impl TerminalApp {
 
     /// Provide the providers `/model` lists; called each time the picker opens.
     pub fn set_model_sources(&mut self, sources: ModelSourcesFn) {
+        self.status_bar.set_model_sources(sources());
         self.model_sources = Some(sources);
     }
 
     /// Record the running model's `model.name` (marked in the `/model` picker).
     pub fn set_current_model(&mut self, name: &str) {
         self.current_model = name.to_string();
+        self.status_bar.set_current_model(name);
     }
 
     pub fn set_reasoning_options(
@@ -478,7 +483,7 @@ impl TerminalApp {
         levels: Vec<String>,
         current: Option<String>,
     ) {
-        self.current_model = model.to_string();
+        self.set_current_model(model);
         self.reasoning_levels = levels;
         self.current_reasoning = current;
     }
@@ -516,6 +521,7 @@ impl TerminalApp {
             .await;
             return;
         }
+        self.status_bar.set_model_sources(sources.clone());
         self.model_picker.show(sources, &self.current_model);
     }
 
@@ -789,7 +795,7 @@ impl TerminalApp {
             self.model_picker.paste(text);
         } else if self.reasoning_picker.is_visible() {
             let _ = text;
-        } else if self.question_card.is_visible() {
+        } else if self.question_card.is_visible() && !self.command_palette.is_visible() {
             self.question_card.paste(text);
         } else if !self.welcome_screen.is_visible()
             && !self.approval_modal.is_visible()
@@ -805,7 +811,8 @@ impl TerminalApp {
         use crossterm::event::MouseEventKind;
 
         if self.config_modal.is_visible() {
-            self.config_modal.handle_mouse(mouse);
+            self.config_modal
+                .handle_mouse_with_clipboard(mouse, &mut self.clipboard);
             return;
         }
 
@@ -900,7 +907,15 @@ impl TerminalApp {
     pub async fn handle_key(&mut self, key: KeyEvent) -> Result<bool> {
         // If config modal is visible, route keys to it first
         if self.config_modal.is_visible() {
-            self.config_modal.handle_key(key);
+            self.config_modal
+                .handle_key_with_clipboard(key, &mut self.clipboard);
+            return Ok(true);
+        }
+
+        if clipboard::is_paste_key(key) {
+            if let Some(text) = self.clipboard.get_text() {
+                self.handle_paste(&text);
+            }
             return Ok(true);
         }
 
