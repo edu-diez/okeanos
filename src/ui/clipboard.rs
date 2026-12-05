@@ -5,6 +5,12 @@
 //! Copied text is also kept in-process, so copy → paste inside okeanos keeps working when
 //! the system clipboard is unavailable.
 
+pub fn is_paste_key(key: crossterm::event::KeyEvent) -> bool {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    matches!(key.code, KeyCode::Char('v' | 'V')) && key.modifiers.contains(KeyModifiers::CONTROL)
+        || key.code == KeyCode::Insert && key.modifiers == KeyModifiers::SHIFT
+}
+
 /// Clipboard with an in-process fallback.
 pub struct Clipboard {
     system: Option<arboard::Clipboard>,
