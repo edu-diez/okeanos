@@ -135,7 +135,7 @@ impl TerminalApp {
 
         // Initialize crossterm backend
         let backend = CrosstermBackend::new(io::stdout());
-        let terminal = Terminal::new(backend)
+        let mut terminal = Terminal::new(backend)
             .map_err(|e| anyhow::anyhow!("failed to create terminal backend: {}", e))?;
 
         // Enable raw mode and alternate screen
@@ -159,6 +159,12 @@ impl TerminalApp {
             .map_err(|e| anyhow::anyhow!("failed to get terminal size: {}", e))?;
         let width = size.width;
         let height = size.height;
+
+        // Ensure the terminal hardware cursor is visible so frame.set_cursor_position
+        // (used by the config modal) actually draws a caret.
+        terminal
+            .show_cursor()
+            .map_err(|e| anyhow::anyhow!("failed to show terminal cursor: {}", e))?;
 
         // Create event channel (shared with harness)
         let (event_tx, event_rx) = event_channel();
@@ -470,6 +476,26 @@ impl TerminalApp {
     /// Record the running model's `model.name` (marked in the `/model` picker).
     pub fn set_current_model(&mut self, name: &str) {
         self.current_model = name.to_string();
+        // Look up the provider-listing verbatim name for the status bar.
+        if let Some(name) = self.model_display_name_for(name) {
+            self.status_bar.set_model_display_name(Some(name));
+        } else {
+            self.status_bar.set_model_display_name(None);
+        }
+    }
+
+    /// Look up the provider-listing verbatim display name for a model id,
+    /// checking every configured source's cached listing.
+    fn model_display_name_for(&self, model_id: &str) -> Option<String> {
+        let sources = self.model_sources.as_ref()?;
+        for source in sources() {
+            if let Some(entry) = crate::model::list::cached_entry(&source.base_url, model_id) {
+                if let Some(name) = &entry.name {
+                    return Some(name.clone());
+                }
+            }
+        }
+        None
     }
 
     pub fn set_reasoning_options(
@@ -1280,6 +1306,17 @@ impl TerminalApp {
 
             // Update status bar
             if let Event::Status(status) = &event {
+                // When the model switches (e.g. via /model), the status bar's model name
+                // only changes once a model call emits a new Status event. Refresh the
+                // provider-listing display name here so it updates immediately.
+                if status.model != self.current_model {
+                    self.current_model = status.model.clone();
+                    if let Some(name) = self.model_display_name_for(&status.model) {
+                        self.status_bar.set_model_display_name(Some(name));
+                    } else {
+                        self.status_bar.set_model_display_name(None);
+                    }
+                }
                 self.status_bar.update(status.clone());
                 self.current_reasoning = status.reasoning.clone();
                 // Track provider_configured from status events

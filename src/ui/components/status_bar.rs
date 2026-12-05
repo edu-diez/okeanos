@@ -28,6 +28,9 @@ pub struct StatusBar {
     last_render: Instant,
     permission: Option<crate::harness::ModeHandle>,
     width: u16,
+    /// Verbatim model display name from the provider listing, when known.
+    /// Takes precedence over formatting `status.model` from the ID.
+    model_display_name: Option<String>,
 }
 
 impl StatusBar {
@@ -40,6 +43,7 @@ impl StatusBar {
             last_render: Instant::now(),
             permission: None,
             width: 80,
+            model_display_name: None,
         }
     }
 
@@ -69,6 +73,12 @@ impl StatusBar {
         self.reduced_motion = enabled;
     }
 
+    /// Set the verbatim model display name from the provider listing, when known.
+    /// Takes precedence over formatting `status.model` from the ID.
+    pub fn set_model_display_name(&mut self, name: Option<String>) {
+        self.model_display_name = name;
+    }
+
     /// Update the status from an event.
     pub fn update(&mut self, status: Status) {
         self.status = Some(status);
@@ -96,8 +106,13 @@ impl StatusBar {
     /// shown: they are in the `status` event for headless/RPC consumers.
     fn build_line(&self, status: &Status) -> Line<'static> {
         let muted = self.theme.style(SemanticRole::CanvasMuted);
+        // Use the provider-listing verbatim name when known, otherwise format the ID.
+        let model_name = self
+            .model_display_name
+            .clone()
+            .unwrap_or_else(|| model_display_name(None, &status.model));
         let mut spans = vec![Span::styled(
-            model_display_name(None, &status.model),
+            model_name,
             self.theme
                 .style(SemanticRole::Tool)
                 .add_modifier(Modifier::BOLD),
