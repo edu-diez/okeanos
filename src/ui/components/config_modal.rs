@@ -15,6 +15,7 @@ use ratatui::{
 };
 use std::path::PathBuf;
 use std::sync::Arc;
+use unicode_width::UnicodeWidthStr;
 
 /// Provider kind options.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,6 +162,11 @@ pub struct ConfigModal {
     /// `(first screen row, first visible list position, rows shown)` of the model list
     /// from the last render, for mouse hit-testing.
     model_list_hit: std::cell::Cell<(u16, usize, usize)>,
+    /// Cursor position (char index) inside the active text field's text.
+    cursor: usize,
+    /// Screen cell of the cursor from the last render, so the app can place the
+    /// terminal caret there. Only set on text-input steps.
+    cursor_cell: std::cell::Cell<Option<(u16, u16)>>,
 }
 
 impl ConfigModal {
@@ -227,6 +233,8 @@ impl ConfigModal {
             models_for: None,
             model_highlight: None,
             model_list_hit: std::cell::Cell::new((0, 0, 0)),
+            cursor: 0,
+            cursor_cell: std::cell::Cell::new(None),
         }
     }
 
@@ -379,6 +387,8 @@ impl ConfigModal {
         self.form.base_url = ProviderKind::all()[self.provider_selected]
             .default_base_url()
             .to_string();
+        self.cursor = 0;
+        self.cursor_cell.set(None);
     }
 
     /// Hide the modal.
@@ -445,10 +455,44 @@ impl ConfigModal {
         // Field-specific input handling
         match self.step {
             ConfigStep::Provider => self.handle_provider_key(key),
-            ConfigStep::BaseUrl => Self::handle_text_input(key, &mut self.form.base_url),
-            ConfigStep::ApiKey => Self::handle_text_input(key, &mut self.form.api_key),
+            ConfigStep::BaseUrl => {
+                if self.handle_cursor_key(key, self.form.base_url.chars().count()) {
+                    return true;
+                }
+                Self::handle_text_input(key, &mut self.form.base_url, &mut self.cursor)
+            }
+            ConfigStep::ApiKey => {
+                if self.handle_cursor_key(key, self.form.api_key.chars().count()) {
+                    return true;
+                }
+                Self::handle_text_input(key, &mut self.form.api_key, &mut self.cursor)
+            }
             ConfigStep::Model => self.handle_model_key(key),
             ConfigStep::Confirm => false, // no text input on confirm
+        }
+    }
+
+    /// Move the cursor within the active text field. Returns true if `key` moved it.
+    fn handle_cursor_key(&mut self, key: crossterm::event::KeyEvent, len: usize) -> bool {
+        use crossterm::event::KeyCode;
+        match key.code {
+            KeyCode::Left => {
+                self.cursor = self.cursor.saturating_sub(1);
+                true
+            }
+            KeyCode::Right => {
+                self.cursor = (self.cursor + 1).min(len);
+                true
+            }
+            KeyCode::Home => {
+                self.cursor = 0;
+                true
+            }
+            KeyCode::End => {
+                self.cursor = len;
+                true
+            }
+            _ => false,
         }
     }
 
@@ -462,12 +506,17 @@ impl ConfigModal {
             KeyCode::Up => self.move_model_highlight(-1),
             KeyCode::PageDown => self.move_model_highlight(page),
             KeyCode::PageUp => self.move_model_highlight(-page),
+            // Left/Right/Home/End move the cursor within the typed text instead of
+            // navigating the list.
+            KeyCode::Left | KeyCode::Right | KeyCode::Home | KeyCode::End => {
+                return self.handle_cursor_key(key, self.form.model.chars().count());
+            }
             KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.start_model_fetch(true);
             }
             _ if key.modifiers.contains(KeyModifiers::CONTROL) => return false,
             _ => {
-                let handled = Self::handle_text_input(key, &mut self.form.model);
+                let handled = Self::handle_text_input(key, &mut self.form.model, &mut self.cursor);
                 if handled {
                     self.model_highlight = None;
                 }
@@ -500,38 +549,69 @@ impl ConfigModal {
         }
     }
 
-    /// Paste text into the focused text field (base URL, API key or model). Surrounding
-    /// whitespace and control characters, such as a trailing newline, are dropped.
+    /// Paste text into the focused text field (base URL, API key or model), inserted at
+    /// the cursor. Surrounding whitespace and control characters, such as a trailing
+    /// newline, are dropped.
     pub fn paste(&mut self, text: &str) {
         if !self.visible {
             return;
         }
         let clean: String = text.trim().chars().filter(|c| !c.is_control()).collect();
+        if clean.is_empty() {
+            return;
+        }
+        let added = clean.chars().count();
         match self.step {
-            ConfigStep::BaseUrl => self.form.base_url.push_str(&clean),
-            ConfigStep::ApiKey => self.form.api_key.push_str(&clean),
+            ConfigStep::BaseUrl => {
+                let byte = Self::byte_index(&self.form.base_url, self.cursor);
+                self.form.base_url.insert_str(byte, &clean);
+                self.cursor += added;
+            }
+            ConfigStep::ApiKey => {
+                let byte = Self::byte_index(&self.form.api_key, self.cursor);
+                self.form.api_key.insert_str(byte, &clean);
+                self.cursor += added;
+            }
             ConfigStep::Model => {
-                self.form.model.push_str(&clean);
+                let byte = Self::byte_index(&self.form.model, self.cursor);
+                self.form.model.insert_str(byte, &clean);
+                self.cursor += added;
                 self.model_highlight = None;
             }
             ConfigStep::Provider | ConfigStep::Confirm => {}
         }
     }
 
-    /// Handle text input for a single field (static to avoid borrow conflicts with &mut self).
-    fn handle_text_input(key: crossterm::event::KeyEvent, text: &mut String) -> bool {
+    /// Handle text input for a single field, inserting at the cursor.
+    fn handle_text_input(
+        key: crossterm::event::KeyEvent,
+        text: &mut String,
+        cursor: &mut usize,
+    ) -> bool {
         use crossterm::event::KeyCode;
         match key.code {
             KeyCode::Backspace => {
-                text.pop();
+                if *cursor > 0 {
+                    let start = Self::byte_index(text, *cursor - 1);
+                    let end = Self::byte_index(text, *cursor);
+                    text.replace_range(start..end, "");
+                    *cursor -= 1;
+                }
                 true
             }
             KeyCode::Char(c) => {
-                text.push(c);
+                let byte = Self::byte_index(text, *cursor);
+                text.insert(byte, c);
+                *cursor += 1;
                 true
             }
             _ => false,
         }
+    }
+
+    /// Byte index of the `n`-th character in `text` (clamped to `text.len()`).
+    fn byte_index(text: &str, n: usize) -> usize {
+        text.char_indices().nth(n).map_or(text.len(), |(i, _)| i)
     }
 
     fn next_step(&mut self) {
@@ -555,6 +635,15 @@ impl ConfigModal {
         if self.step == ConfigStep::Model {
             self.start_model_fetch(false);
         }
+        // Place the cursor at the end of the active text field's text.
+        let text = match self.step {
+            ConfigStep::BaseUrl => &self.form.base_url,
+            ConfigStep::ApiKey => &self.form.api_key,
+            ConfigStep::Model => &self.form.model,
+            _ => &String::new(),
+        };
+        self.cursor = text.chars().count();
+        self.cursor_cell.set(None);
         self.emit_step_event();
     }
 
@@ -567,6 +656,15 @@ impl ConfigModal {
             ConfigStep::Confirm => ConfigStep::Model,
         };
         self.error = None;
+        // Place the cursor at the end of the active text field's text.
+        let text = match self.step {
+            ConfigStep::BaseUrl => &self.form.base_url,
+            ConfigStep::ApiKey => &self.form.api_key,
+            ConfigStep::Model => &self.form.model,
+            _ => &String::new(),
+        };
+        self.cursor = text.chars().count();
+        self.cursor_cell.set(None);
         self.emit_step_event();
     }
 
@@ -666,10 +764,11 @@ impl ConfigModal {
         })
     }
 
-    /// Render the modal.
-    pub fn render(&self, area: RRect, buf: &mut Buffer) {
+    /// Render the modal. Returns the screen cell of the text cursor when a text-input
+    /// step is active, so the terminal caret can be placed there.
+    pub fn render(&self, area: RRect, buf: &mut Buffer) -> Option<(u16, u16)> {
         if !self.visible {
-            return;
+            return None;
         }
 
         Clear.render(area, buf);
@@ -701,6 +800,8 @@ impl ConfigModal {
 
         block.render(panel_area, buf);
         self.inner_area.set(inner);
+        // No cursor by default; text-input steps set it via render_text_field.
+        self.cursor_cell.set(None);
 
         let mut lines: Vec<Line> = Vec::new();
 
@@ -724,12 +825,12 @@ impl ConfigModal {
 
         match self.step {
             ConfigStep::Provider => self.render_provider_step(&mut lines),
-            ConfigStep::BaseUrl => self.render_base_url_step(&mut lines),
-            ConfigStep::ApiKey => self.render_api_key_step(&mut lines),
+            ConfigStep::BaseUrl => self.render_base_url_step(inner, &mut lines),
+            ConfigStep::ApiKey => self.render_api_key_step(inner, &mut lines),
             ConfigStep::Model => {
                 // Room for the list: the body minus the fixed lines around it.
                 let rows = inner.height.saturating_sub(9).clamp(1, 10) as usize;
-                self.render_model_step(&mut lines, rows)
+                self.render_model_step(inner, &mut lines, rows)
             }
             ConfigStep::Confirm => self.render_confirm_step(&mut lines),
         }
@@ -739,6 +840,53 @@ impl ConfigModal {
             .style(self.theme.style(SemanticRole::CanvasBg));
 
         paragraph.render(inner, buf);
+        self.cursor_cell.get()
+    }
+
+    /// Render a single-line text field (`> {text}`) with a reversed cursor cell, plus its
+    /// label, and record the cursor's screen cell. Only used on text-input steps.
+    fn render_text_field(
+        &self,
+        inner: RRect,
+        label: &'static str,
+        text: &str,
+        cursor: usize,
+        lines: &mut Vec<Line>,
+    ) {
+        let bold = self
+            .theme
+            .style(SemanticRole::CanvasFg)
+            .add_modifier(Modifier::BOLD);
+        lines.push(Line::from(vec![Span::styled(label, bold)]));
+        lines.push(Line::from(""));
+        let text_line_idx = lines.len() as u16;
+        let cursor_style = self
+            .theme
+            .style(SemanticRole::CanvasFg)
+            .add_modifier(Modifier::REVERSED);
+        let mut spans: Vec<Span> =
+            vec![Span::styled("> ", self.theme.style(SemanticRole::CanvasFg))];
+        let len = text.chars().count();
+        let cursor = cursor.min(len);
+        for (i, ch) in text.chars().enumerate() {
+            if i == cursor {
+                spans.push(Span::styled(ch.to_string(), cursor_style));
+            } else {
+                spans.push(Span::styled(
+                    ch.to_string(),
+                    self.theme.style(SemanticRole::CanvasFg),
+                ));
+            }
+        }
+        if cursor == len {
+            spans.push(Span::styled(" ", cursor_style));
+        }
+        lines.push(Line::from(spans));
+        // Record the cursor's screen cell: inner origin + "> " prefix + cells before cursor.
+        let before = &text[..Self::byte_index(text, cursor)];
+        let cursor_x = inner.x + 2 + before.width() as u16;
+        let cursor_y = inner.y + text_line_idx;
+        self.cursor_cell.set(Some((cursor_x, cursor_y)));
     }
 
     fn render_provider_step(&self, lines: &mut Vec<Line>) {
@@ -773,18 +921,8 @@ impl ConfigModal {
         )]));
     }
 
-    fn render_base_url_step(&self, lines: &mut Vec<Line>) {
-        lines.push(Line::from(vec![Span::styled(
-            "Base URL:",
-            self.theme
-                .style(SemanticRole::CanvasFg)
-                .add_modifier(Modifier::BOLD),
-        )]));
-        lines.push(Line::from(""));
-        lines.push(Line::from(vec![Span::styled(
-            format!("> {}", self.form.base_url),
-            self.theme.style(SemanticRole::CanvasFg),
-        )]));
+    fn render_base_url_step(&self, inner: RRect, lines: &mut Vec<Line>) {
+        self.render_text_field(inner, "Base URL:", &self.form.base_url, self.cursor, lines);
         if self.form.base_url.is_empty() {
             lines.push(Line::from(vec![Span::styled(
                 "  (default: https://openrouter.ai/api/v1)",
@@ -798,7 +936,7 @@ impl ConfigModal {
         )]));
     }
 
-    fn render_api_key_step(&self, lines: &mut Vec<Line>) {
+    fn render_api_key_step(&self, inner: RRect, lines: &mut Vec<Line>) {
         let kind = self.form.provider_kind.unwrap_or(ProviderKind::OpenRouter);
         if !kind.requires_api_key() {
             lines.push(Line::from(vec![Span::styled(
@@ -825,10 +963,7 @@ impl ConfigModal {
             } else {
                 self.form.api_key.clone()
             };
-            lines.push(Line::from(vec![Span::styled(
-                format!("> {display}"),
-                self.theme.style(SemanticRole::CanvasFg),
-            )]));
+            self.render_text_field(inner, "API Key:", &display, self.cursor, lines);
             lines.push(Line::from(vec![Span::styled(
                 "  (toggle masking not yet implemented; use {env:VAR} or {file:path} for secrets)",
                 self.theme.style(SemanticRole::CanvasMuted),
@@ -841,18 +976,8 @@ impl ConfigModal {
         )]));
     }
 
-    fn render_model_step(&self, lines: &mut Vec<Line>, max_rows: usize) {
-        lines.push(Line::from(vec![Span::styled(
-            "Model:",
-            self.theme
-                .style(SemanticRole::CanvasFg)
-                .add_modifier(Modifier::BOLD),
-        )]));
-        lines.push(Line::from(""));
-        lines.push(Line::from(vec![Span::styled(
-            format!("> {}", self.form.model),
-            self.theme.style(SemanticRole::CanvasFg),
-        )]));
+    fn render_model_step(&self, inner: RRect, lines: &mut Vec<Line>, max_rows: usize) {
+        self.render_text_field(inner, "Model:", &self.form.model, self.cursor, lines);
 
         let muted = self.theme.style(SemanticRole::CanvasMuted);
         let mut list_rows = Vec::new();
@@ -891,7 +1016,11 @@ impl ConfigModal {
                         self.theme.style(SemanticRole::CanvasFg)
                     };
                     list_rows.push(Line::from(vec![Span::styled(
-                        format!("{}{}", if selected { "▸ " } else { "  " }, entries[i].id),
+                        format!(
+                            "{}{}",
+                            if selected { "▸ " } else { "  " },
+                            crate::model::model_display_name(Some(&entries[i]), &entries[i].id)
+                        ),
                         style,
                     )]));
                 }
@@ -1322,10 +1451,10 @@ mod tests {
             .map(|(x, y)| buf[(x, y)].symbol().to_string())
             .collect();
         assert!(
-            text.contains("▸ model-29"),
+            text.contains("▸ Model 29"),
             "highlighted row must be visible"
         );
-        assert!(!text.contains("model-00"));
+        assert!(!text.contains("Model 00"));
     }
 
     #[test]
@@ -1634,5 +1763,76 @@ mod tests {
             modal.handle_mouse(mouse(MouseEventKind::ScrollDown, 0, 0));
         }
         assert_eq!(modal.provider_selected, ProviderKind::all().len() - 1);
+    }
+
+    #[test]
+    fn test_paste_inserts_full_key_into_api_key_field() {
+        let mut modal = ConfigModal::new(test_theme());
+        modal.show();
+        modal.step = ConfigStep::ApiKey;
+        modal.form.api_key = "sk-or-v1-".into();
+        modal.cursor = modal.form.api_key.chars().count();
+        let key = "abcdef1234567890abcdef1234567890abcdef1234567890";
+        modal.paste(key);
+        assert_eq!(modal.form.api_key, format!("sk-or-v1-{key}"));
+        assert_eq!(modal.cursor, modal.form.api_key.chars().count());
+    }
+
+    #[test]
+    fn test_paste_inserts_at_cursor() {
+        let mut modal = ConfigModal::new(test_theme());
+        modal.show();
+        modal.step = ConfigStep::ApiKey;
+        modal.form.api_key = "abc-end".into();
+        modal.cursor = 3; // at the '-' before "end"
+        modal.paste("mid");
+        assert_eq!(modal.form.api_key, "abcmid-end");
+        assert_eq!(modal.cursor, 6);
+    }
+
+    #[test]
+    fn test_cursor_movement_keys() {
+        use crossterm::event::KeyCode;
+        let mut modal = ConfigModal::new(test_theme());
+        modal.show();
+        modal.step = ConfigStep::ApiKey;
+        modal.form.api_key = "abcdef".into();
+        modal.cursor = 6;
+        press(&mut modal, KeyCode::Left);
+        assert_eq!(modal.cursor, 5);
+        press(&mut modal, KeyCode::Left);
+        assert_eq!(modal.cursor, 4);
+        press(&mut modal, KeyCode::Right);
+        assert_eq!(modal.cursor, 5);
+        press(&mut modal, KeyCode::Home);
+        assert_eq!(modal.cursor, 0);
+        press(&mut modal, KeyCode::End);
+        assert_eq!(modal.cursor, 6);
+    }
+
+    #[test]
+    fn test_insert_and_backspace_at_cursor() {
+        use crossterm::event::KeyCode;
+        let mut modal = ConfigModal::new(test_theme());
+        modal.show();
+        modal.step = ConfigStep::ApiKey;
+        modal.form.api_key = "hello world".into();
+        modal.cursor = 5; // after "hello", before " world"
+        press(&mut modal, KeyCode::Char(' '));
+        press(&mut modal, KeyCode::Char('b'));
+        press(&mut modal, KeyCode::Char('e'));
+        press(&mut modal, KeyCode::Char('a'));
+        press(&mut modal, KeyCode::Char('u'));
+        press(&mut modal, KeyCode::Char('t'));
+        press(&mut modal, KeyCode::Char('i'));
+        press(&mut modal, KeyCode::Char('f'));
+        press(&mut modal, KeyCode::Char('u'));
+        press(&mut modal, KeyCode::Char('l'));
+        assert_eq!(modal.form.api_key, "hello beautiful world");
+        assert_eq!(modal.cursor, 15);
+        // Backspace removes the char before the cursor ('l').
+        press(&mut modal, KeyCode::Backspace);
+        assert_eq!(modal.form.api_key, "hello beautifu world");
+        assert_eq!(modal.cursor, 14);
     }
 }

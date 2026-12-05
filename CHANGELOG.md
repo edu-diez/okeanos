@@ -4,6 +4,11 @@ All notable changes to okeanos are documented here. The format follows [Keep a C
 
 Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](docs/roadmap.md).
 
+## [Unreleased]
+### Fixed
+- Provider setup: the Base URL, API Key and Model fields now show a terminal cursor, support ←/→/Home/End and insert-at-cursor editing, and paste the full clipboard contents on Ctrl+V or right-click (previously Ctrl+V typed a literal "v" and no cursor was shown).
+- Provider setup: models are listed by their provider-listing display name (e.g. "Nemotron 3 Ultra (free)") instead of the raw id, with a title-cased id-derived fallback when no listing name is available. The raw id is still used for selection and headless/RPC parity. The same friendly name is shown in the `/model` picker and the TUI status bar.
+
 ## [0.45.0]
 ### Added
 - M54: model listings retain provider-reported capabilities and prices, with configurable field paths for OpenAI-compatible gateways. `/model` can switch to models described by their listing, and missing context/tool capabilities fail closed. Provider listings are cached per base URL with background refresh and a bounded startup fetch when required.

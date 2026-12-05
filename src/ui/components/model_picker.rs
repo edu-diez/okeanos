@@ -3,6 +3,7 @@
 
 use super::rect_contains;
 use crate::config::Config;
+use crate::model::model_display_name;
 use crate::model::registry::{ProviderKind, ProviderSpec};
 use crate::ui::theme::{SemanticRole, Theme};
 use ratatui::{
@@ -119,6 +120,8 @@ struct Choice {
     id: String,
     /// Value for `model.name`.
     name: String,
+    /// Human-friendly display name, from the provider listing when available.
+    display: String,
 }
 
 impl Choice {
@@ -257,6 +260,7 @@ impl ModelPicker {
                             provider: s.source.label.clone(),
                             id: entry.id.clone(),
                             name: s.source.model_name(&entry.id)?,
+                            display: model_display_name(Some(entry), &entry.id),
                         })
                     })
                     .collect(),
@@ -450,7 +454,7 @@ impl ModelPicker {
             lines.push(Line::from(vec![
                 Span::styled(if selected { "▸ " } else { "  " }, style),
                 Span::styled(format!("{} · ", c.provider), muted),
-                Span::styled(c.id.clone(), style),
+                Span::styled(c.display.clone(), style),
                 Span::styled(marker, muted),
             ]));
         }

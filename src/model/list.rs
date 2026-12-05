@@ -22,6 +22,9 @@ static CACHE_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ListedModel {
     pub id: String,
+    /// Human-readable display name from the provider's listing, when it differs
+    /// from the id and isn't a provider-specific resource path.
+    pub name: Option<String>,
     pub context: Option<usize>,
     pub max_output: Option<usize>,
     pub tool_calling: Option<bool>,
@@ -193,6 +196,21 @@ pub fn parse_model_entries(
                 })
         };
 
+        // A provider-listing display name, only when it is genuinely
+        // human-friendly: non-empty, different from the id, and not a
+        // provider-specific resource path (e.g. Google's `models/gemini-1.5`).
+        let usable_name = |value: &str| -> Option<String> {
+            let trimmed = value.trim();
+            if trimmed.is_empty()
+                || trimmed.eq_ignore_ascii_case(&id)
+                || trimmed.contains('/')
+                || trimmed.starts_with("models/")
+            {
+                return None;
+            }
+            Some(trimmed.to_string())
+        };
+
         let context = positive_integer(&[
             "max_input_tokens",
             "context_length",
@@ -249,8 +267,11 @@ pub fn parse_model_entries(
                 .map(|v| v * 1_000_000.0)
                 .filter(|v| v.is_finite() && *v >= 0.0)
         };
+        let listed_name = text(&["name", "display_name", "displayName"]).and_then(usable_name);
+
         entries.push(ListedModel {
             id,
+            name: listed_name,
             context,
             max_output,
             tool_calling,
@@ -618,6 +639,35 @@ mod tests {
         assert_eq!(google[0].max_output, Some(8192));
         assert_eq!(google[0].tool_calling, Some(true));
         assert_eq!(google[0].vision, Some(true));
+    }
+
+    #[test]
+    fn listing_captures_display_name_and_rejects_resource_paths() {
+        // OpenRouter-style `name` is captured verbatim.
+        let openrouter = json!({"data": [{
+            "id": "nvidia/nemotron-3-ultra-550b-a55b:free",
+            "name": "Nemotron 3 Ultra (free)",
+            "context_length": 128_000
+        }]});
+        let entries = parse_model_entries(ProviderKind::OpenAICompatible, &openrouter, None);
+        assert_eq!(entries[0].name.as_deref(), Some("Nemotron 3 Ultra (free)"));
+
+        // Anthropic-style `display_name` is captured.
+        let anthropic = json!({"data": [{
+            "id": "claude-3-5-sonnet",
+            "display_name": "Claude 3.5 Sonnet"
+        }]});
+        let entries = parse_model_entries(ProviderKind::Anthropic, &anthropic, None);
+        assert_eq!(entries[0].name.as_deref(), Some("Claude 3.5 Sonnet"));
+
+        // Google's `name` is a resource path, so it is rejected as a display name.
+        let google = json!({"models": [{
+            "name": "models/gemini-1.5-pro",
+            "supportedGenerationMethods": ["generateContent"]
+        }]});
+        let entries = parse_model_entries(ProviderKind::Google, &google, None);
+        assert_eq!(entries[0].id, "gemini-1.5-pro");
+        assert_eq!(entries[0].name, None);
     }
 
     #[test]

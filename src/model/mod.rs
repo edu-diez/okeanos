@@ -25,7 +25,7 @@ pub use anthropic::{AnthropicModel, DEFAULT_BASE_URL as ANTHROPIC_DEFAULT_BASE_U
 pub use cache::ModelCache;
 pub use classifier::{
     ModelClassification, classify_model, default_capabilities_for_tier, discover_and_classify,
-    merge_capabilities,
+    merge_capabilities, model_display_name,
 };
 pub use discovery::{
     DiscoveredModel, DiscoveryError, fetch_openrouter_models, minimal_fallback_models,

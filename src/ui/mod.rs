@@ -805,6 +805,16 @@ impl TerminalApp {
         use crossterm::event::MouseEventKind;
 
         if self.config_modal.is_visible() {
+            // Right-click pastes the clipboard into the active field.
+            if matches!(
+                mouse.kind,
+                crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Right)
+            ) {
+                if let Some(text) = self.clipboard.get_text() {
+                    self.config_modal.paste(&text);
+                }
+                return;
+            }
             self.config_modal.handle_mouse(mouse);
             return;
         }
@@ -900,6 +910,13 @@ impl TerminalApp {
     pub async fn handle_key(&mut self, key: KeyEvent) -> Result<bool> {
         // If config modal is visible, route keys to it first
         if self.config_modal.is_visible() {
+            // Ctrl+V pastes the clipboard into the active field instead of typing a "v".
+            if key.code == KeyCode::Char('v') && key.modifiers.contains(KeyModifiers::CONTROL) {
+                if let Some(text) = self.clipboard.get_text() {
+                    self.config_modal.paste(&text);
+                }
+                return Ok(true);
+            }
             self.config_modal.handle_key(key);
             return Ok(true);
         }
@@ -1369,8 +1386,10 @@ impl TerminalApp {
             welcome_screen.render(area, frame.buffer_mut());
         }
 
-        if config_modal.is_visible() {
-            config_modal.render(area, frame.buffer_mut());
+        if config_modal.is_visible()
+            && let Some((x, y)) = config_modal.render(area, frame.buffer_mut())
+        {
+            frame.set_cursor_position((x, y));
         }
 
         if model_picker.is_visible() {

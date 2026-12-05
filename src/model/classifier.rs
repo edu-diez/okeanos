@@ -107,6 +107,80 @@ pub fn classify_model(name: &str) -> ModelClassification {
     }
 }
 
+/// Return a human-friendly display name for a model.
+///
+/// The provider-listing name wins when available (e.g. OpenRouter's
+/// `"name": "Nemotron 3 Ultra (free)"`). Otherwise the name is derived from
+/// the model id by stripping the provider prefix, dropping parameter/hash
+/// tokens and trailing tags, and title-casing the remaining words. Raw
+/// `id`/`model.name` is left untouched; formatting is display-only.
+pub fn model_display_name(listed: Option<&crate::model::list::ListedModel>, id: &str) -> String {
+    if let Some(name) = listed.and_then(|entry| entry.name.as_deref())
+        && !name.is_empty()
+        && !name.eq_ignore_ascii_case(id)
+    {
+        return name.to_string();
+    }
+
+    // Strip provider prefixes (case-insensitive).
+    let mut rest = id.to_string();
+    for prefix in PROVIDER_PREFIXES {
+        if let Some(stripped) = rest.strip_prefix(prefix) {
+            rest = stripped.to_string();
+            break;
+        }
+    }
+
+    // Split off a trailing `:tag` (e.g. `:free`, `:paid`) and remember `:free`.
+    let (rest, free) = if let Some((base, tag)) = rest.rsplit_once(':') {
+        let tag_lower = tag.to_lowercase();
+        if tag_lower == "free" {
+            (base.to_string(), true)
+        } else {
+            (base.to_string(), false)
+        }
+    } else {
+        (rest, false)
+    };
+
+    // Split into words on separators; drop parameter counts and short hashes.
+    let words: Vec<&str> = rest
+        .split(['-', '_', '/', ':'])
+        .filter(|w| !w.is_empty())
+        .filter(|w| {
+            let lower = w.to_lowercase();
+            // Parameter count token like "550b", "70b", "3.5b".
+            if lower.ends_with('b') && lower.trim_end_matches('b').parse::<f32>().is_ok() {
+                return false;
+            }
+            // Short hash-like token ending in 'b' that isn't a parameter count,
+            // e.g. the "a55b" in "nemotron-3-ultra-550b-a55b".
+            if lower.ends_with('b')
+                && w.chars().count() <= 6
+                && w.chars().all(char::is_alphanumeric)
+                && lower.trim_end_matches('b').parse::<f32>().is_err()
+            {
+                return false;
+            }
+            true
+        })
+        .collect();
+
+    let mut parts: Vec<String> = Vec::new();
+    for word in words {
+        let mut chars = word.chars();
+        if let Some(first) = chars.next() {
+            parts.push(first.to_uppercase().collect::<String>() + chars.as_str());
+        }
+    }
+
+    let mut display = parts.join(" ");
+    if free {
+        display.push_str(" (free)");
+    }
+    display
+}
+
 /// Normalize model name for matching.
 fn normalize_model_name(name: &str) -> String {
     let mut s = name.to_lowercase();
@@ -390,6 +464,7 @@ fn extract_params_from_discovered(model: &discovery::DiscoveredModel) -> Option<
 mod tests {
     use super::*;
     use crate::model::ModelTier;
+    use crate::model::list::ListedModel;
 
     #[test]
     fn test_catalog_models_use_catalog_tier() {
@@ -471,5 +546,64 @@ mod tests {
         assert!(frontier.thinking);
         assert_eq!(frontier.max_context, 200000);
         assert_eq!(frontier.tier, ModelTier::Frontier);
+    }
+
+    #[test]
+    fn test_model_display_name_uses_endpoint_name() {
+        let listed = ListedModel {
+            id: "nvidia/nemotron-3-ultra-550b-a55b:free".into(),
+            name: Some("Nemotron 3 Ultra (free)".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            model_display_name(Some(&listed), &listed.id),
+            "Nemotron 3 Ultra (free)"
+        );
+    }
+
+    #[test]
+    fn test_model_display_name_derives_from_id_and_tags_free() {
+        let listed = ListedModel {
+            id: "nvidia/nemotron-3-ultra-550b-a55b:free".into(),
+            name: None,
+            ..Default::default()
+        };
+        assert_eq!(
+            model_display_name(Some(&listed), &listed.id),
+            "Nemotron 3 Ultra (free)"
+        );
+    }
+
+    #[test]
+    fn test_model_display_name_strips_provider_prefix_and_tag() {
+        assert_eq!(model_display_name(None, "openai/gpt-4o"), "Gpt 4o");
+        assert_eq!(
+            model_display_name(None, "anthropic/claude-3-5-sonnet"),
+            "Claude 3 5 Sonnet"
+        );
+        assert_eq!(
+            model_display_name(None, "google/gemini-2-5-pro"),
+            "Gemini 2 5 Pro"
+        );
+        // A trailing :paid tag is dropped without the (free) suffix.
+        assert_eq!(model_display_name(None, "openai/gpt-4o:paid"), "Gpt 4o");
+        // Unknown model with no listing falls back to id-derived name.
+        assert_eq!(
+            model_display_name(None, "nvidia/nemotron-3-ultra-550b-a55b:free"),
+            "Nemotron 3 Ultra (free)"
+        );
+    }
+
+    #[test]
+    fn test_model_display_name_endpoint_name_takes_precedence() {
+        let listed = ListedModel {
+            id: "vendor/weird-id-7b-xyz".into(),
+            name: Some("Friendly Model Name".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            model_display_name(Some(&listed), "vendor/weird-id-7b-xyz"),
+            "Friendly Model Name"
+        );
     }
 }

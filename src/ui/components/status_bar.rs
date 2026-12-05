@@ -4,6 +4,7 @@
 //! when there were retries), MCP chip, permission mode.
 
 use crate::events::Status;
+use crate::model::model_display_name;
 use crate::ui::theme::{SemanticRole, Theme};
 use ratatui::{
     buffer::Buffer,
@@ -96,7 +97,7 @@ impl StatusBar {
     fn build_line(&self, status: &Status) -> Line<'static> {
         let muted = self.theme.style(SemanticRole::CanvasMuted);
         let mut spans = vec![Span::styled(
-            status.model.clone(),
+            model_display_name(None, &status.model),
             self.theme
                 .style(SemanticRole::Tool)
                 .add_modifier(Modifier::BOLD),
@@ -242,7 +243,7 @@ mod tests {
         let mut s = status();
         assert_eq!(
             text(&bar.build_line(&s)),
-            "m  tokens: 10/2  cost est: $0.0000"
+            "M  tokens: 10/2  cost est: $0.0000"
         );
         s.retries = 2;
         assert!(text(&bar.build_line(&s)).ends_with("  retries: 2"));
@@ -253,7 +254,7 @@ mod tests {
         let bar = StatusBar::default();
         let mut s = status();
         s.cache_read_tokens = 3;
-        assert!(text(&bar.build_line(&s)).starts_with("m  tokens: 10 (3 cached)/2"));
+        assert!(text(&bar.build_line(&s)).starts_with("M  tokens: 10 (3 cached)/2"));
     }
 
     #[test]
@@ -263,12 +264,12 @@ mod tests {
         s.reasoning = Some("xhigh".into());
         for width in [80, 120] {
             bar.set_width(width);
-            assert!(text(&bar.build_line(&s)).starts_with("m (xhigh)  tokens:"));
+            assert!(text(&bar.build_line(&s)).starts_with("M (xhigh)  tokens:"));
         }
         s.reasoning = None;
         assert_eq!(
             text(&bar.build_line(&s)),
-            "m  tokens: 10/2  cost est: $0.0000"
+            "M  tokens: 10/2  cost est: $0.0000"
         );
     }
 
