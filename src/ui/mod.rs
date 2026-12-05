@@ -489,10 +489,10 @@ impl TerminalApp {
     fn model_display_name_for(&self, model_id: &str) -> Option<String> {
         let sources = self.model_sources.as_ref()?;
         for source in sources() {
-            if let Some(entry) = crate::model::list::cached_entry(&source.base_url, model_id) {
-                if let Some(name) = &entry.name {
-                    return Some(name.clone());
-                }
+            if let Some(entry) = crate::model::list::cached_entry(&source.base_url, model_id)
+                && let Some(name) = &entry.name
+            {
+                return Some(name.clone());
             }
         }
         None
