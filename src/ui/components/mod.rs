@@ -139,7 +139,12 @@ pub(crate) fn wrap_line<'a>(
                     continue; // no leading blanks on continuation rows
                 }
                 if used + word_w <= width {
-                    push(&mut rows, &mut used, token, style);
+                    let text = if used + token.width() > width {
+                        token.trim_end_matches(' ')
+                    } else {
+                        token
+                    };
+                    push(&mut rows, &mut used, text, style);
                     continue;
                 }
                 // Longer than a whole row: split it by characters.

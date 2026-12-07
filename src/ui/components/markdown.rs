@@ -10,6 +10,8 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 #[cfg(feature = "markdown")]
 use syntect::highlighting::Style as SyntectStyle;
+#[cfg(feature = "markdown")]
+use unicode_width::UnicodeWidthStr;
 
 /// Render mode for markdown content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -18,7 +20,7 @@ pub enum RenderMode {
     Plain,
     /// Always render with markdown formatting.
     Markdown,
-    /// Auto-detect markdown content.
+    /// Interpret Markdown when present, preserving ordinary prose.
     #[default]
     Auto,
 }
@@ -33,21 +35,6 @@ impl std::str::FromStr for RenderMode {
             _ => Err(format!("invalid render mode: {}", s)),
         }
     }
-}
-
-/// Check if content appears to contain markdown syntax.
-fn looks_like_markdown(content: &str) -> bool {
-    // Heuristic: check for common markdown patterns
-    content.contains("```")
-        || content.contains("# ")
-        || content.contains("## ")
-        || content.contains("### ")
-        || content.contains("**")
-        || content.contains("* ")
-        || content.contains("- ")
-        || content.contains("> ")
-        || content.contains("`")
-        || content.contains("[") && content.contains("](")
 }
 
 /// Main entry point: render markdown content to ratatui Lines.
@@ -68,13 +55,8 @@ pub fn render_markdown(
     {
         match mode {
             RenderMode::Plain => render_plain_text(content, theme),
-            RenderMode::Markdown => render_markdown_internal(content, theme, max_width),
-            RenderMode::Auto => {
-                if looks_like_markdown(content) {
-                    render_markdown_internal(content, theme, max_width)
-                } else {
-                    render_plain_text(content, theme)
-                }
+            RenderMode::Markdown | RenderMode::Auto => {
+                render_markdown_internal(content, theme, max_width)
             }
         }
     }
@@ -96,248 +78,358 @@ fn render_plain_text(content: &str, theme: &Theme) -> Vec<Line<'static>> {
 #[cfg(feature = "markdown")]
 fn render_markdown_internal(content: &str, theme: &Theme, max_width: u16) -> Vec<Line<'static>> {
     use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+    use std::sync::OnceLock;
     use syntect::{highlighting::ThemeSet, parsing::SyntaxSet};
 
-    let parser = Parser::new_ext(content, Options::all());
-    let mut lines = Vec::new();
-    let mut current_line_spans: Vec<Span<'static>> = Vec::new();
+    let mut flow = MarkdownFlow::default();
+    let (mut bold, mut italic, mut strike) = (0usize, 0usize, 0usize);
+    let mut lists: Vec<Option<u64>> = Vec::new();
+    let mut item_indents = Vec::new();
+    let mut code = None::<(String, String)>;
+    let mut link = None::<(String, String)>;
+    let mut table = None::<Vec<Vec<Line<'static>>>>;
+    let mut table_row = Vec::new();
 
-    // State for nested formatting
-    let mut bold_stack: usize = 0;
-    let mut italic_stack: usize = 0;
-    let mut code_stack: usize = 0;
-    let mut in_blockquote = false;
-    let mut list_depth: usize = 0;
-    let mut list_counters: Vec<usize> = Vec::new();
-
-    // Code block state
-    let mut in_code_block = false;
-    let mut code_block_lang = String::new();
-    let mut code_block_content = String::new();
-
-    // Link state
-    let mut in_link = false;
-    let mut link_url = String::new();
-
-    // Load syntect syntax set and theme once
-    let ps = SyntaxSet::load_defaults_newlines();
-    let ts = ThemeSet::load_defaults();
-    // Use a theme that works well for both light/dark - we'll map colors ourselves
-    let syntect_theme = &ts.themes["base16-ocean.dark"];
-
-    for event in parser {
+    for event in Parser::new_ext(
+        content,
+        Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS,
+    ) {
         match event {
             Event::Start(tag) => match tag {
                 Tag::Heading { level, .. } => {
-                    // Add heading prefix
-                    let prefix = "#".repeat(level as usize) + " ";
-                    current_line_spans
-                        .push(Span::styled(prefix, theme.style(SemanticRole::Assistant)));
+                    flow.separate();
+                    flow.push(Span::styled(
+                        format!("{} ", "#".repeat(level as usize)),
+                        theme.style(SemanticRole::Assistant),
+                    ));
                 }
-                Tag::Paragraph => {
-                    // Paragraph start - nothing special needed
-                }
+                Tag::Paragraph => {}
                 Tag::BlockQuote(_) => {
-                    in_blockquote = true;
+                    flow.flush();
+                    flow.quotes += 1;
                 }
-                Tag::List(_) => {
-                    list_depth += 1;
-                    list_counters.push(0);
+                Tag::List(start) => {
+                    flow.flush();
+                    lists.push(start);
                 }
                 Tag::Item => {
-                    if list_depth > 0 {
-                        *list_counters.last_mut().unwrap() += 1;
-                        let counter = *list_counters.last().unwrap();
-                        let indent = "  ".repeat(list_depth - 1);
-                        let bullet = if counter == 1 { "• " } else { "  " }; // simplified
-                        current_line_spans.push(Span::styled(
-                            format!("{}{} ", indent, bullet),
-                            theme.style(SemanticRole::CanvasMuted),
-                        ));
-                    }
+                    flow.flush();
+                    let marker = match lists.last_mut() {
+                        Some(Some(next)) => {
+                            let marker = format!("{next}. ");
+                            *next = next.saturating_add(1);
+                            marker
+                        }
+                        _ => "• ".to_string(),
+                    };
+                    flow.indent = item_indents.last().copied().unwrap_or(0);
+                    flow.push(Span::styled(
+                        marker.clone(),
+                        theme.style(SemanticRole::CanvasMuted),
+                    ));
+                    flow.indent += marker.width();
+                    item_indents.push(flow.indent);
                 }
                 Tag::CodeBlock(info) => {
-                    in_code_block = true;
-                    // info is CodeBlockKind which can be Fenced(String) or Indented
-                    code_block_lang = match info {
-                        pulldown_cmark::CodeBlockKind::Fenced(lang) => lang.to_string(),
+                    flow.flush();
+                    let lang = match info {
+                        pulldown_cmark::CodeBlockKind::Fenced(lang) => {
+                            lang.split_whitespace().next().unwrap_or("").to_string()
+                        }
                         pulldown_cmark::CodeBlockKind::Indented => String::new(),
                     };
-                    code_block_content.clear();
+                    code = Some((lang, String::new()));
                 }
-                Tag::Emphasis => {
-                    italic_stack += 1;
-                }
-                Tag::Strong => {
-                    bold_stack += 1;
-                }
-                Tag::Strikethrough => {
-                    // Not directly supported in ratatui easily, treat as italic
-                    italic_stack += 1;
-                }
+                Tag::Emphasis => italic += 1,
+                Tag::Strong => bold += 1,
+                Tag::Strikethrough => strike += 1,
                 Tag::Link { dest_url, .. } => {
-                    in_link = true;
-                    link_url = dest_url.to_string();
+                    link = Some((dest_url.to_string(), String::new()));
                 }
-                Tag::Image { .. } => {
-                    // Images not supported in TUI, skip
+                Tag::Table(_) => {
+                    flow.separate();
+                    table = Some(Vec::new());
+                    flow.in_table = true;
                 }
-                Tag::Table(_) | Tag::TableHead | Tag::TableRow | Tag::TableCell => {
-                    // Tables not supported, treat as plain text
-                }
-                Tag::FootnoteDefinition(_) | Tag::MetadataBlock(_) => {
-                    // Not supported
-                }
-                _ => {
-                    // HtmlBlock, DefinitionList, etc. - not supported
-                }
+                Tag::TableHead | Tag::TableRow => table_row.clear(),
+                _ => {}
             },
             Event::End(tag_end) => match tag_end {
-                TagEnd::Heading(_) => {
-                    lines.push(Line::from(std::mem::take(&mut current_line_spans)));
-                }
+                TagEnd::Heading(_) => flow.separate(),
                 TagEnd::Paragraph => {
-                    if !current_line_spans.is_empty() {
-                        lines.push(Line::from(std::mem::take(&mut current_line_spans)));
+                    flow.flush();
+                    if lists.is_empty() {
+                        flow.separate();
                     }
                 }
                 TagEnd::BlockQuote(_) => {
-                    in_blockquote = false;
+                    flow.flush();
+                    flow.quotes = flow.quotes.saturating_sub(1);
                 }
                 TagEnd::List(_) => {
-                    list_depth = list_depth.saturating_sub(1);
-                    list_counters.pop();
+                    flow.flush();
+                    lists.pop();
+                    if lists.is_empty() {
+                        flow.separate();
+                    }
                 }
                 TagEnd::Item => {
-                    if !current_line_spans.is_empty() {
-                        lines.push(Line::from(std::mem::take(&mut current_line_spans)));
-                    }
+                    flow.flush();
+                    item_indents.pop();
+                    flow.indent = item_indents.last().copied().unwrap_or(0);
                 }
                 TagEnd::CodeBlock => {
-                    in_code_block = false;
-                    // Render the code block with syntax highlighting
-                    let code_lines = render_code_block(
-                        &code_block_content,
-                        &code_block_lang,
-                        theme,
-                        &ps,
-                        syntect_theme,
-                        max_width,
-                    );
-                    lines.extend(code_lines);
-                    code_block_content.clear();
-                    code_block_lang.clear();
+                    if let Some((lang, text)) = code.take() {
+                        static SYNTAXES: OnceLock<SyntaxSet> = OnceLock::new();
+                        static THEMES: OnceLock<ThemeSet> = OnceLock::new();
+                        let ps = SYNTAXES.get_or_init(SyntaxSet::load_defaults_newlines);
+                        let ts = THEMES.get_or_init(ThemeSet::load_defaults);
+                        for line in render_code_block(
+                            &text,
+                            &lang,
+                            theme,
+                            ps,
+                            &ts.themes["base16-ocean.dark"],
+                            max_width,
+                        ) {
+                            for span in line.spans {
+                                flow.push(span);
+                            }
+                            flow.flush();
+                        }
+                        flow.separate();
+                    }
                 }
-                TagEnd::Emphasis => {
-                    italic_stack = italic_stack.saturating_sub(1);
-                }
-                TagEnd::Strong => {
-                    bold_stack = bold_stack.saturating_sub(1);
-                }
-                TagEnd::Strikethrough => {
-                    italic_stack = italic_stack.saturating_sub(1);
-                }
+                TagEnd::Emphasis => italic = italic.saturating_sub(1),
+                TagEnd::Strong => bold = bold.saturating_sub(1),
+                TagEnd::Strikethrough => strike = strike.saturating_sub(1),
                 TagEnd::Link => {
-                    in_link = false;
-                    link_url.clear();
+                    if let Some((url, label)) = link.take()
+                        && label != url
+                        && !url.is_empty()
+                    {
+                        // Keep destinations visible; terminal URL detection must not guess
+                        // a single target for a row containing several source labels.
+                        flow.push(Span::styled(
+                            format!(" ({url})"),
+                            theme.style(SemanticRole::System),
+                        ));
+                    }
                 }
-                TagEnd::Table | TagEnd::TableHead | TagEnd::TableRow | TagEnd::TableCell => {
-                    // Tables not supported
+                TagEnd::TableCell => {
+                    table_row.push(Line::from(std::mem::take(&mut flow.current)));
                 }
-                TagEnd::FootnoteDefinition | TagEnd::MetadataBlock(_) => {
-                    // Not supported
+                TagEnd::TableHead | TagEnd::TableRow => {
+                    if let Some(rows) = &mut table {
+                        rows.push(std::mem::take(&mut table_row));
+                    }
                 }
-                _ => {
-                    // HtmlBlock, DefinitionList, etc. - not supported
+                TagEnd::Table => {
+                    flow.in_table = false;
+                    if let Some(rows) = table.take() {
+                        let prefix = flow.prefix();
+                        let width = (max_width as usize).saturating_sub(prefix.width()).max(1);
+                        for line in render_table(rows, theme, width) {
+                            let mut spans = vec![Span::raw(prefix.clone())];
+                            spans.extend(line.spans);
+                            flow.lines.push(Line::from(spans));
+                        }
+                        flow.separate();
+                    }
                 }
+                _ => {}
             },
             Event::Text(text) => {
-                if in_code_block {
-                    code_block_content.push_str(&text);
+                if let Some((_, content)) = &mut code {
+                    content.push_str(&text);
                 } else {
-                    let mut style = theme.style(SemanticRole::CanvasFg);
-                    if bold_stack > 0 {
-                        style = style.add_modifier(Modifier::BOLD);
+                    let role = if link.is_some() {
+                        SemanticRole::Tool
+                    } else if flow.quotes > 0 {
+                        SemanticRole::CanvasMuted
+                    } else {
+                        SemanticRole::CanvasFg
+                    };
+                    if let Some((_, label)) = &mut link {
+                        label.push_str(&text);
                     }
-                    if italic_stack > 0 {
-                        style = style.add_modifier(Modifier::ITALIC);
+                    let mut style = theme.style(role);
+                    for (active, modifier) in [
+                        (bold, Modifier::BOLD),
+                        (italic, Modifier::ITALIC),
+                        (strike, Modifier::CROSSED_OUT),
+                    ] {
+                        if active > 0 {
+                            style = style.add_modifier(modifier);
+                        }
                     }
-                    if code_stack > 0 {
-                        style = theme.style(SemanticRole::Tool);
-                    }
-                    if in_blockquote {
-                        style = style.fg(theme.color(SemanticRole::CanvasMuted));
-                    }
-                    if in_link {
-                        style = style
-                            .fg(theme.color(SemanticRole::Tool))
-                            .add_modifier(Modifier::UNDERLINED);
-                    }
-
-                    // Handle blockquote prefix
-                    if in_blockquote && current_line_spans.is_empty() {
-                        current_line_spans
-                            .push(Span::styled("▕ ", theme.style(SemanticRole::CanvasMuted)));
-                    }
-
-                    current_line_spans.push(Span::styled(text.to_string(), style));
+                    flow.push(Span::styled(text.to_string(), style));
                 }
             }
             Event::Code(text) => {
-                if !in_code_block {
-                    code_stack += 1;
-                    current_line_spans.push(Span::styled(
-                        format!("`{}`", text),
-                        theme
-                            .style(SemanticRole::Tool)
-                            .bg(theme.color(SemanticRole::CanvasBg)),
-                    ));
-                    code_stack -= 1;
+                if let Some((_, label)) = &mut link {
+                    label.push_str(&text);
                 }
-            }
-            Event::Html(_) => {
-                // Raw HTML not supported in TUI
-            }
-            Event::FootnoteReference(_) => {
-                // Not supported
+                flow.push(Span::styled(
+                    text.to_string(),
+                    theme.style_bg(SemanticRole::Tool, SemanticRole::CodeBlockBg),
+                ));
             }
             Event::SoftBreak => {
-                if !in_code_block && !current_line_spans.is_empty() {
-                    lines.push(Line::from(std::mem::take(&mut current_line_spans)));
-                }
+                flow.push(Span::raw(" "));
             }
-            Event::HardBreak => {
-                if !in_code_block {
-                    lines.push(Line::from(std::mem::take(&mut current_line_spans)));
-                }
-            }
+            Event::HardBreak => flow.flush(),
             Event::Rule => {
-                // Horizontal rule
-                if !current_line_spans.is_empty() {
-                    lines.push(Line::from(std::mem::take(&mut current_line_spans)));
-                }
-                let rule = "─".repeat(max_width as usize);
-                lines.push(Line::from(vec![Span::styled(
-                    rule,
+                flow.separate();
+                flow.push(Span::styled(
+                    "─".repeat((max_width as usize).saturating_sub(flow.prefix().width())),
                     theme.style(SemanticRole::CanvasMuted),
-                )]));
+                ));
+                flow.separate();
             }
             Event::TaskListMarker(checked) => {
-                let marker = if checked { "☑ " } else { "☐ " };
-                current_line_spans
-                    .push(Span::styled(marker, theme.style(SemanticRole::CanvasMuted)));
+                flow.push(Span::styled(
+                    if checked { "[x] " } else { "[ ] " },
+                    theme.style(SemanticRole::CanvasMuted),
+                ));
             }
-            Event::InlineMath(_) | Event::DisplayMath(_) | Event::InlineHtml(_) => {
-                // Not supported in TUI
+            _ => {}
+        }
+    }
+    flow.flush();
+    while flow.lines.last().is_some_and(|line| line.spans.is_empty()) {
+        flow.lines.pop();
+    }
+    flow.lines
+}
+
+#[cfg(feature = "markdown")]
+#[derive(Default)]
+struct MarkdownFlow {
+    lines: Vec<Line<'static>>,
+    current: Vec<Span<'static>>,
+    indent: usize,
+    quotes: usize,
+    in_table: bool,
+}
+
+#[cfg(feature = "markdown")]
+impl MarkdownFlow {
+    fn prefix(&self) -> String {
+        format!("{}{}", "▕ ".repeat(self.quotes), " ".repeat(self.indent))
+    }
+
+    fn push(&mut self, span: Span<'static>) {
+        if self.current.is_empty() && !self.in_table {
+            let prefix = self.prefix();
+            if !prefix.is_empty() {
+                self.current.push(Span::raw(prefix));
             }
+        }
+        self.current.push(span);
+    }
+
+    fn flush(&mut self) {
+        if !self.current.is_empty() {
+            self.lines
+                .push(Line::from(std::mem::take(&mut self.current)));
         }
     }
 
-    // Flush any remaining content
-    if !current_line_spans.is_empty() {
-        lines.push(Line::from(current_line_spans));
+    fn separate(&mut self) {
+        self.flush();
+        if self.lines.last().is_some_and(|line| !line.spans.is_empty()) {
+            self.lines.push(Line::default());
+        }
+    }
+}
+
+#[cfg(feature = "markdown")]
+fn render_table(rows: Vec<Vec<Line<'static>>>, theme: &Theme, width: usize) -> Vec<Line<'static>> {
+    let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+    if columns == 0 {
+        return Vec::new();
+    }
+    let separator = || Span::styled(" │ ", theme.style(SemanticRole::CanvasMuted));
+    let available = width.saturating_sub((columns - 1) * 3);
+    let mut widths: Vec<usize> = (0..columns)
+        .map(|column| {
+            rows.iter()
+                .filter_map(|row| row.get(column))
+                .map(Line::width)
+                .max()
+                .unwrap_or(1)
+                .max(1)
+        })
+        .collect();
+    let mut total: usize = widths.iter().sum();
+    while total > available && widths.iter().any(|&w| w > 1) {
+        let widest = widths.iter().enumerate().max_by_key(|(_, w)| *w).unwrap().0;
+        widths[widest] -= 1;
+        total -= 1;
     }
 
+    // At very narrow widths, stack labelled cells rather than lose columns.
+    if available < columns * 8 {
+        let mut lines = Vec::new();
+        let headers = &rows[0];
+        for row in rows.iter().skip(1) {
+            for (column, cell) in row.iter().enumerate() {
+                let mut spans = headers.get(column).cloned().unwrap_or_default().spans;
+                spans.push(Span::styled(": ", theme.style(SemanticRole::CanvasMuted)));
+                spans.extend(cell.spans.clone());
+                lines.extend(super::wrap_line(Line::from(spans), width, 0, 2));
+            }
+            lines.push(Line::default());
+        }
+        if rows.len() == 1 {
+            for header in headers {
+                lines.extend(super::wrap_line(header.clone(), width, 0, 0));
+            }
+        }
+        return lines;
+    }
+
+    let mut lines = Vec::new();
+    for (row_index, row) in rows.into_iter().enumerate() {
+        let cells: Vec<_> = (0..columns)
+            .map(|column| {
+                super::wrap_line(
+                    row.get(column).cloned().unwrap_or_default(),
+                    widths[column],
+                    0,
+                    0,
+                )
+            })
+            .collect();
+        let height = cells.iter().map(Vec::len).max().unwrap_or(1);
+        for y in 0..height {
+            let mut spans = Vec::new();
+            for (column, cell) in cells.iter().enumerate() {
+                if column > 0 {
+                    spans.push(separator());
+                }
+                let line = cell.get(y).cloned().unwrap_or_default();
+                let padding = widths[column].saturating_sub(line.width());
+                spans.extend(line.spans);
+                spans.push(Span::raw(" ".repeat(padding)));
+            }
+            lines.push(Line::from(spans));
+        }
+        if row_index == 0 {
+            let mut spans = Vec::new();
+            for (column, &width) in widths.iter().enumerate() {
+                if column > 0 {
+                    spans.push(separator());
+                }
+                spans.push(Span::styled(
+                    "─".repeat(width),
+                    theme.style(SemanticRole::CanvasMuted),
+                ));
+            }
+            lines.push(Line::from(spans));
+        }
+    }
     lines
 }
 
@@ -490,18 +582,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_looks_like_markdown() {
-        assert!(looks_like_markdown("# Heading"));
-        assert!(looks_like_markdown("**bold**"));
-        assert!(looks_like_markdown("```code```"));
-        assert!(looks_like_markdown("- item"));
-        assert!(looks_like_markdown("> quote"));
-        assert!(looks_like_markdown("[link](url)"));
-        assert!(!looks_like_markdown("plain text"));
-        assert!(!looks_like_markdown(""));
-    }
-
     #[cfg(feature = "markdown")]
     #[test]
     fn test_render_plain_text_fallback() {
@@ -549,6 +629,7 @@ fn main() {
         let lines = render_markdown("Use `println!` macro", &theme, 80, RenderMode::Markdown);
         let line_text: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
         assert!(line_text.contains("println!"));
+        assert!(!line_text.contains('`'));
     }
 
     #[cfg(feature = "markdown")]
@@ -597,5 +678,112 @@ fn main() {
         let theme = test_theme();
         let lines = render_markdown("just plain text", &theme, 80, RenderMode::Auto);
         assert_eq!(lines.len(), 1);
+    }
+
+    fn text(lines: &[Line<'_>]) -> Vec<String> {
+        lines.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn paragraphs_headings_lists_and_nested_numbering_keep_their_boundaries() {
+        let lines = render_markdown(
+            "Intro\ncontinued.\n\n## Heading\n\n- first\n- second\n  1. nested\n  2. next\n\n3. third\n4. fourth\n\nAfter.",
+            &test_theme(),
+            80,
+            RenderMode::Auto,
+        );
+        assert_eq!(
+            text(&lines),
+            [
+                "Intro continued.",
+                "",
+                "## Heading",
+                "",
+                "• first",
+                "• second",
+                "  1. nested",
+                "  2. next",
+                "",
+                "3. third",
+                "4. fourth",
+                "",
+                "After."
+            ]
+        );
+    }
+
+    #[test]
+    fn auto_formats_numbered_lists_without_other_markdown_hints() {
+        let lines = render_markdown("7. seven\n8. eight", &test_theme(), 80, RenderMode::Auto);
+        assert_eq!(text(&lines), ["7. seven", "8. eight"]);
+    }
+
+    #[test]
+    fn tables_wrap_cells_and_stack_labelled_values_on_narrow_screens() {
+        let md = "| Competitor | Strength |\n| --- | --- |\n| Alpha | **Fast** and reliable with long explanations |\n| Beta | Simple |";
+        for width in [18, 50, 80] {
+            let lines = render_markdown(md, &test_theme(), width, RenderMode::Auto);
+            assert!(
+                lines.iter().all(|l| l.width() <= width as usize),
+                "{lines:?}"
+            );
+            let shown = text(&lines).join("\n");
+            for value in ["Competitor", "Strength", "Alpha", "Beta", "Fast", "Simple"] {
+                assert!(shown.contains(value), "{shown}");
+            }
+            if width == 18 {
+                assert!(shown.contains("Competitor: Alpha"), "{shown}");
+            } else {
+                assert!(shown.contains(" │ "), "{shown}");
+                assert!(shown.contains("──"), "{shown}");
+                let columns: Vec<_> = lines
+                    .iter()
+                    .filter(|l| l.to_string().contains('│'))
+                    .map(|l| l.to_string().chars().position(|c| c == '│').unwrap())
+                    .collect();
+                assert!(columns.iter().all(|&column| column == columns[0]));
+            }
+            assert!(
+                lines.iter().flat_map(|l| &l.spans).any(|s| {
+                    s.content == "Fast" && s.style.add_modifier.contains(Modifier::BOLD)
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn adjacent_source_links_expose_separate_targets_without_underlining_the_row() {
+        let md = "Sources: [One](https://one.example), [**Two**](https://two.example), and [Three](https://three.example).";
+        let lines = render_markdown(md, &test_theme(), 120, RenderMode::Markdown);
+        assert_eq!(
+            text(&lines),
+            [
+                "Sources: One (https://one.example), Two (https://two.example), and Three (https://three.example)."
+            ]
+        );
+        assert!(
+            lines
+                .iter()
+                .flat_map(|l| &l.spans)
+                .all(|s| { !s.style.add_modifier.contains(Modifier::UNDERLINED) })
+        );
+        let auto = render_markdown(
+            "<https://one.example>",
+            &test_theme(),
+            80,
+            RenderMode::Markdown,
+        );
+        assert_eq!(text(&auto), ["https://one.example"]);
+    }
+
+    #[test]
+    fn quote_prefixes_continue_after_inline_formatting_and_hard_breaks() {
+        let lines = render_markdown(
+            "> **Strong** `code`  \n> next\n\nOutside.",
+            &test_theme(),
+            80,
+            RenderMode::Markdown,
+        );
+        assert_eq!(text(&lines), ["▕ Strong code", "▕ next", "", "Outside."]);
     }
 }
