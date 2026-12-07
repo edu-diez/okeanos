@@ -5,6 +5,8 @@ All notable changes to okeanos are documented here. The format follows [Keep a C
 Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](docs/roadmap.md).
 
 ## [Unreleased]
+
+## [0.46.0]
 ### Changed
 - The status bar shows the active model before the first prompt, followed by estimated context usage and cost without labels. Context includes a percentage and cost uses two decimal places. Default permissions are hidden, and the MCP chip opens an enabled-server details popup (also available with `/mcp`).
 - The TUI hides the sidebar on narrow/minimum screens and keeps a slim, non-overlapping right rail on wider screens, including short terminals.
