@@ -106,7 +106,6 @@ fn render_markdown_internal(content: &str, theme: &Theme, max_width: u16) -> Vec
     let mut bold_stack: usize = 0;
     let mut italic_stack: usize = 0;
     let mut code_stack: usize = 0;
-    let mut heading_level: usize = 0;
     let mut in_blockquote = false;
     let mut list_depth: usize = 0;
     let mut list_counters: Vec<usize> = Vec::new();
@@ -130,15 +129,10 @@ fn render_markdown_internal(content: &str, theme: &Theme, max_width: u16) -> Vec
         match event {
             Event::Start(tag) => match tag {
                 Tag::Heading { level, .. } => {
-                    heading_level = level as usize;
                     // Add heading prefix
-                    let prefix = "█".repeat(heading_level) + " ";
-                    current_line_spans.push(Span::styled(
-                        prefix,
-                        theme
-                            .style(SemanticRole::Assistant)
-                            .add_modifier(Modifier::BOLD),
-                    ));
+                    let prefix = "#".repeat(level as usize) + " ";
+                    current_line_spans
+                        .push(Span::styled(prefix, theme.style(SemanticRole::Assistant)));
                 }
                 Tag::Paragraph => {
                     // Paragraph start - nothing special needed
@@ -200,7 +194,6 @@ fn render_markdown_internal(content: &str, theme: &Theme, max_width: u16) -> Vec
             },
             Event::End(tag_end) => match tag_end {
                 TagEnd::Heading(_) => {
-                    heading_level = 0;
                     lines.push(Line::from(std::mem::take(&mut current_line_spans)));
                 }
                 TagEnd::Paragraph => {
@@ -263,9 +256,6 @@ fn render_markdown_internal(content: &str, theme: &Theme, max_width: u16) -> Vec
                     code_block_content.push_str(&text);
                 } else {
                     let mut style = theme.style(SemanticRole::CanvasFg);
-                    if heading_level > 0 {
-                        style = style.add_modifier(Modifier::BOLD);
-                    }
                     if bold_stack > 0 {
                         style = style.add_modifier(Modifier::BOLD);
                     }
@@ -485,6 +475,22 @@ mod tests {
     }
 
     #[test]
+    fn only_explicit_strong_text_is_bold_not_headings_or_body() {
+        let lines = render_markdown(
+            "# Heading\n\nNormal **emphasis** normal",
+            &test_theme(),
+            80,
+            RenderMode::Markdown,
+        );
+        for span in lines.iter().flat_map(|line| &line.spans) {
+            assert_eq!(
+                span.style.add_modifier.contains(Modifier::BOLD),
+                span.content == "emphasis"
+            );
+        }
+    }
+
+    #[test]
     fn test_looks_like_markdown() {
         assert!(looks_like_markdown("# Heading"));
         assert!(looks_like_markdown("**bold**"));
@@ -517,7 +523,7 @@ mod tests {
         assert!(lines.len() >= 2);
         // Check that heading prefix is present
         let line_text: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
-        assert!(line_text.contains("█"));
+        assert!(line_text.contains("# "));
     }
 
     #[cfg(feature = "markdown")]

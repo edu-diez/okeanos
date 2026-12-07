@@ -191,6 +191,8 @@ pub struct RenderedToolResult {
 enum HeaderKind {
     /// Thinking block header: expand or collapse it.
     Thinking,
+    /// Consecutive read-only calls: reveal or hide the individual rows.
+    Group,
     /// Tool call header: expand or collapse it.
     Call,
     /// Tool result header: expand or collapse it.
@@ -227,8 +229,10 @@ const FAILURE_CHARS: usize = 100;
 #[derive(Debug)]
 pub struct ConversationPane {
     messages: VecDeque<RenderedMessage>,
-    /// Message that Enter acts on and that is highlighted.
+    /// Message that Enter acts on; marked in the gutter, not highlighted.
     selected: Option<usize>,
+    hover: Option<(u16, u16)>,
+    open_groups: std::collections::HashSet<String>,
     /// First visible row of the stacked messages, as of the last render.
     scroll: usize,
     /// Rows of all messages and rows on screen, as of the last render.
@@ -275,6 +279,8 @@ impl ConversationPane {
         Self {
             messages: VecDeque::with_capacity(MAX_MESSAGES),
             selected: None,
+            hover: None,
+            open_groups: std::collections::HashSet::new(),
             scroll: 0,
             total_rows: 0,
             view_rows: 0,
@@ -327,10 +333,7 @@ impl ConversationPane {
     /// (`queued`, `steering`) and the text.
     fn waiting_rows(&self, label: &str, text: &str, width: usize) -> Vec<Line<'static>> {
         let muted = self.theme.style(SemanticRole::CanvasMuted);
-        let chip = Style::default()
-            .fg(self.theme.color(SemanticRole::CanvasBg))
-            .bg(self.theme.color(SemanticRole::CanvasMuted))
-            .add_modifier(Modifier::BOLD);
+        let chip = muted;
         let line = Line::from(vec![
             Span::styled(" user ", chip),
             Span::raw(" "),
@@ -504,7 +507,11 @@ impl ConversationPane {
     fn push_item(&mut self, item: RenderedMessage) {
         self.messages.push_back(item);
         if self.messages.len() > MAX_MESSAGES {
-            self.messages.pop_front();
+            if let Some(old) = self.messages.pop_front() {
+                for tc in old.tool_calls {
+                    self.open_groups.remove(&tc.call.id);
+                }
+            }
             self.selected = self.selected.and_then(|i| i.checked_sub(1));
         }
         if self.auto_scroll {
@@ -862,13 +869,28 @@ impl ConversationPane {
     /// collapse them all again.
     pub fn toggle_selected(&mut self) {
         let mode = self.show_thinking;
-        let Some(msg) = self.selected.and_then(|i| self.messages.get_mut(i)) else {
+        let Some(idx) = self.selected else {
+            return;
+        };
+        let Some(msg) = self.messages.get(idx) else {
             return;
         };
         let has_thinking = mode != ShowThinking::Hidden && thinking_text(msg).is_some();
         if has_thinking && !thinking_is_open(msg, mode) {
-            msg.thinking_open = Some(true);
-        } else if msg.tool_calls.iter().any(|tc| !tc.expanded) {
+            self.toggle_thinking(idx);
+            return;
+        }
+        let groups = Self::read_only_groups(msg);
+        if let Some(&(start, _)) = groups.iter().find(|&&(start, _)| {
+            !self
+                .open_groups
+                .contains(&self.messages[idx].tool_calls[start].call.id)
+        }) {
+            self.toggle_group(idx, start);
+            return;
+        }
+        let msg = &mut self.messages[idx];
+        if msg.tool_calls.iter().any(|tc| !tc.expanded) {
             msg.tool_calls.iter_mut().for_each(|tc| tc.expanded = true);
         } else if msg.tool_calls.iter().any(|tc| tc.has_hidden_rows()) {
             msg.tool_calls.iter_mut().for_each(|tc| tc.show_all = true);
@@ -879,8 +901,27 @@ impl ConversationPane {
             for tc in &mut msg.tool_calls {
                 tc.expanded = false;
                 tc.show_all = false;
+                self.open_groups.remove(&tc.call.id);
             }
         }
+    }
+
+    fn toggle_group(&mut self, msg_idx: usize, call_idx: usize) {
+        if let Some(call) = self
+            .messages
+            .get(msg_idx)
+            .and_then(|m| m.tool_calls.get(call_idx))
+        {
+            let id = call.call.id.clone();
+            if !self.open_groups.remove(&id) {
+                self.open_groups.insert(id);
+            }
+        }
+    }
+
+    /// Track the pointer even when another pane consumes the mouse event.
+    pub fn update_hover(&mut self, column: u16, row: u16) {
+        self.hover = Some((column, row));
     }
 
     /// Open or close a message's thinking block.
@@ -919,6 +960,7 @@ impl ConversationPane {
     /// Returns true if the pointer was over this pane.
     pub fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) -> bool {
         use crossterm::event::{MouseButton, MouseEventKind};
+        self.update_hover(mouse.column, mouse.row);
         match mouse.kind {
             MouseEventKind::Drag(MouseButton::Left) if self.dragging_scrollbar => {
                 self.scroll_to_track(mouse.row);
@@ -962,6 +1004,7 @@ impl ConversationPane {
                     if let Some((kind, item)) = header {
                         match kind {
                             HeaderKind::Thinking => self.toggle_thinking(idx),
+                            HeaderKind::Group => self.toggle_group(idx, item),
                             HeaderKind::Call => self.toggle_expand(idx, true, item),
                             HeaderKind::Result => self.toggle_expand(idx, false, item),
                             HeaderKind::MoreRows => self.show_all_rows(idx, item),
@@ -1007,7 +1050,10 @@ impl ConversationPane {
             .borders(Borders::ALL)
             .padding(ratatui::widgets::Padding::horizontal(1))
             .border_style(self.theme.style(SemanticRole::CanvasBorder))
-            .style(self.theme.style(SemanticRole::CanvasBg));
+            .style(
+                self.theme
+                    .style_bg(SemanticRole::CanvasFg, SemanticRole::CanvasBg),
+            );
         let content = block.inner(area);
         block.render(area, buf);
 
@@ -1041,10 +1087,10 @@ impl ConversationPane {
         }
 
         // Draw the visible rows.
-        let canvas = self.theme.style(SemanticRole::CanvasBg);
-        let highlight = Style::default()
-            .bg(self.theme.color(SemanticRole::CanvasBorder))
-            .add_modifier(Modifier::BOLD);
+        let canvas = self
+            .theme
+            .style_bg(SemanticRole::CanvasFg, SemanticRole::CanvasBg);
+        let highlight = Style::default().bg(self.theme.color(SemanticRole::CanvasBorder));
         let text_x = content.x + 2;
         let text_width = content.width.saturating_sub(2);
         for (i, lines) in items.iter().enumerate() {
@@ -1070,7 +1116,9 @@ impl ConversationPane {
                     line.clone()
                         .render(RRect::new(text_x, y, text_width, 1), buf);
                 }
-                if selected == Some(i) {
+                if self.hover.is_some_and(|(x, hover_y)| {
+                    hover_y == y && super::rect_contains(content, x, hover_y)
+                }) {
                     buf.set_style(row_area, highlight);
                 }
             }
@@ -1209,7 +1257,25 @@ impl ConversationPane {
 
         // Tool calls, each with its result on the same row
         let mut lines = wrap_block(lines, width, true);
+        let groups = Self::read_only_groups(msg);
         for (tc_idx, tc) in msg.tool_calls.iter().enumerate() {
+            if let Some(&(start, end)) = groups
+                .iter()
+                .find(|&&(start, end)| tc_idx >= start && tc_idx < end)
+            {
+                let open = self.open_groups.contains(&msg.tool_calls[start].call.id);
+                if tc_idx == start {
+                    headers.push((lines.len(), HeaderKind::Group, start));
+                    lines.extend(wrap_block(
+                        vec![self.group_row(msg, start, end, open)],
+                        width,
+                        false,
+                    ));
+                }
+                if !open {
+                    continue;
+                }
+            }
             let result = msg.tool_results.iter().find(|r| r.result.id == tc.call.id);
             headers.push((lines.len(), HeaderKind::Call, tc_idx));
             lines.extend(wrap_block(self.render_tool_call(tc, result), width, false));
@@ -1254,6 +1320,60 @@ impl ConversationPane {
         }
 
         (lines, headers)
+    }
+
+    fn group_row(
+        &self,
+        msg: &RenderedMessage,
+        start: usize,
+        end: usize,
+        open: bool,
+    ) -> Line<'static> {
+        let calls = &msg.tool_calls[start..end];
+        let mut pending = 0;
+        let mut failed = 0;
+        let mut kinds = Vec::new();
+        for name in ["read", "grep", "glob"] {
+            let count = calls.iter().filter(|tc| tc.call.name == name).count();
+            if count > 0 {
+                kinds.push(format!("{count} {name}"));
+            }
+        }
+        for tc in calls {
+            let result = msg.tool_results.iter().find(|r| r.result.id == tc.call.id);
+            match result {
+                Some(r) if !r.result.ok => failed += 1,
+                None if tc.status == ToolCallStatus::Error => failed += 1,
+                None if tc.status == ToolCallStatus::Pending => pending += 1,
+                _ => {}
+            }
+        }
+        let (glyph, role) = if failed > 0 {
+            ("✗", SemanticRole::Error)
+        } else if pending > 0 {
+            (self.spinner_glyph(), SemanticRole::Pending)
+        } else {
+            ("✓", SemanticRole::Ok)
+        };
+        let mut status = String::new();
+        if pending > 0 {
+            status.push_str(&format!(" · {pending} running"));
+        }
+        if failed > 0 {
+            status.push_str(&format!(" · {failed} failed"));
+        }
+        Line::from(vec![
+            Span::raw("  │ "),
+            Span::styled(
+                if open { "▼ " } else { "▶ " },
+                self.theme.style(SemanticRole::CanvasMuted),
+            ),
+            Span::styled(glyph.to_string(), self.theme.style(role)),
+            Span::styled(
+                format!(" Explored · {}{status}", kinds.join(", ")),
+                self.theme.style(role),
+            ),
+        ])
     }
 
     /// Rows of an assistant message's text, without the role chip.
@@ -1598,17 +1718,36 @@ impl ConversationPane {
 
     /// Get chip style for a semantic role.
     fn chip_style(&self, role: SemanticRole) -> Style {
-        let (fg, bg) = match role {
-            SemanticRole::User => (SemanticRole::CanvasBg, SemanticRole::User),
-            SemanticRole::Assistant => (SemanticRole::CanvasBg, SemanticRole::Assistant),
-            SemanticRole::Tool => (SemanticRole::CanvasBg, SemanticRole::Tool),
-            SemanticRole::System => (SemanticRole::CanvasBg, SemanticRole::System),
-            _ => (SemanticRole::CanvasFg, SemanticRole::CanvasBg),
-        };
-        Style::default()
-            .fg(self.theme.color(fg))
-            .bg(self.theme.color(bg))
-            .add_modifier(Modifier::BOLD)
+        self.theme.style(role)
+    }
+
+    /// Only known read-only local tools are grouped; writes, processes and MCP calls stay visible.
+    fn read_only_groups(msg: &RenderedMessage) -> Vec<(usize, usize)> {
+        let mut groups = Vec::new();
+        let mut start = 0;
+        while start < msg.tool_calls.len() {
+            if !matches!(
+                msg.tool_calls[start].call.name.as_str(),
+                "read" | "grep" | "glob"
+            ) {
+                start += 1;
+                continue;
+            }
+            let mut end = start + 1;
+            while end < msg.tool_calls.len()
+                && matches!(
+                    msg.tool_calls[end].call.name.as_str(),
+                    "read" | "grep" | "glob"
+                )
+            {
+                end += 1;
+            }
+            if end - start > 1 {
+                groups.push((start, end));
+            }
+            start = end;
+        }
+        groups
     }
 
     /// Get the number of messages.
@@ -2137,6 +2276,7 @@ mod tests {
                 status: ToolCallStatus::Ok,
             }));
         }
+        pane.toggle_group(0, 0);
         let area = RRect::new(0, 0, 80, 12);
         let top_row = |pane: &mut ConversationPane| {
             let mut buf = Buffer::empty(area);
@@ -2152,7 +2292,7 @@ mod tests {
         pane.handle_mouse(mouse(MouseEventKind::ScrollDown, 10, 5));
         assert_eq!(pane.scroll, 3);
         let row = top_row(&mut pane);
-        assert!(row.contains("f2.rs"), "rows 0-2 scrolled off: {row}");
+        assert!(row.contains("f1.rs"), "rows 0-2 scrolled off: {row}");
         assert_eq!(pane.selected(), Some(0));
     }
 
@@ -2269,6 +2409,105 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn read_only_activity_groups_expand_and_preserve_failures_and_results() {
+        use crate::ui::components::test_util::click;
+        let mut pane = assistant_pane();
+        for (id, name) in [("r", "read"), ("g", "grep"), ("l", "glob")] {
+            running_call(
+                &mut pane,
+                id,
+                name,
+                serde_json::json!({"path": "src", "pattern": "TODO"}),
+            );
+        }
+        pane.handle_event(&finished("r", "read", true, "file contents", 5));
+        pane.handle_event(&finished("g", "grep", false, "search failed", 5));
+        let text = screen_text(&mut pane, 18);
+        assert!(
+            text.contains("▶ ✗ Explored · 1 read, 1 grep, 1 glob · 1 running · 1 failed"),
+            "{text}"
+        );
+        assert!(!text.contains("search failed"));
+        assert!(!text.contains("file contents"));
+        let (line, _, _) = pane.headers[0]
+            .iter()
+            .find(|(_, kind, _)| *kind == HeaderKind::Group)
+            .copied()
+            .unwrap();
+        assert!(pane.handle_mouse(click(8, line as u16 + 1)));
+        let text = screen_text(&mut pane, 18);
+        assert!(text.contains("▼ ✗ Explored"), "{text}");
+        assert!(text.contains("search failed"), "{text}");
+        assert!(text.contains("▶ ✓ read"), "{text}");
+        pane.toggle_expand(0, true, 0);
+        assert!(screen_text(&mut pane, 18).contains("file contents"));
+        pane.toggle_group(0, 0);
+        assert!(!screen_text(&mut pane, 18).contains("file contents"));
+        pane.handle_event(&finished("l", "glob", true, "src/lib.rs", 5));
+        let text = screen_text(&mut pane, 18);
+        assert!(!text.contains("running"), "{text}");
+        assert!(text.contains("1 failed"), "{text}");
+    }
+
+    #[test]
+    fn groups_do_not_hide_writes_processes_or_unknown_tools_and_enter_cycles_details() {
+        let mut pane = assistant_pane();
+        for (id, name) in [
+            ("a", "read"),
+            ("b", "glob"),
+            ("c", "edit"),
+            ("d", "run"),
+            ("e", "mcp_read"),
+            ("f", "grep"),
+        ] {
+            running_call(&mut pane, id, name, serde_json::json!({}));
+            pane.handle_event(&finished(id, name, true, "result", 1));
+        }
+        let text = screen_text(&mut pane, 18);
+        assert_eq!(text.matches("Explored").count(), 1, "{text}");
+        for name in ["edit", "run", "mcp_read", "grep"] {
+            assert!(text.contains(name), "{text}");
+        }
+        pane.toggle_selected();
+        assert_eq!(pane.open_groups.len(), 1);
+        assert!(pane.messages[0].tool_calls.iter().all(|tc| !tc.expanded));
+        pane.toggle_selected();
+        assert!(pane.messages[0].tool_calls.iter().all(|tc| tc.expanded));
+        pane.toggle_selected();
+        assert!(pane.open_groups.is_empty());
+        assert!(pane.messages[0].tool_calls.iter().all(|tc| !tc.expanded));
+    }
+
+    #[test]
+    fn selection_is_not_a_block_and_hover_changes_only_one_row_without_bold() {
+        let mut pane = assistant_pane();
+        pane.messages[0].message.content = "first line\nsecond line".to_string();
+        let area = RRect::new(0, 0, 80, 24);
+        let canvas = pane.theme.color(SemanticRole::CanvasBg);
+        let foreground = pane.theme.color(SemanticRole::CanvasFg);
+        let mut buf = Buffer::empty(area);
+        pane.render(area, &mut buf);
+        for y in 1..3 {
+            for x in 2..78 {
+                assert_eq!(buf[(x, y)].bg, canvas);
+                assert!(!buf[(x, y)].modifier.contains(Modifier::BOLD));
+            }
+        }
+        assert_eq!(buf[(16, 1)].fg, foreground);
+        pane.update_hover(20, 2);
+        pane.render(area, &mut buf);
+        assert_eq!(buf[(20, 1)].bg, canvas);
+        assert_eq!(
+            buf[(20, 2)].bg,
+            pane.theme.color(SemanticRole::CanvasBorder)
+        );
+        assert!(!buf[(20, 2)].modifier.contains(Modifier::BOLD));
+        pane.update_hover(20, 24);
+        pane.render(area, &mut buf);
+        assert_eq!(buf[(20, 2)].bg, canvas);
     }
 
     #[test]

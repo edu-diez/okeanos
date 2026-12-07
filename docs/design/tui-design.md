@@ -70,30 +70,32 @@ Requirements: box-drawing (`─ │ ┌ ┐ └ ┘`), block elements, and brail
 
 | Level | Size | Weight | Color (dark) | Use |
 |-------|------|--------|--------------|-----|
-| Heading | 1.1× body | bold | `#e2e8f0` | pane titles, modal titles |
-| Label | 0.9× body | bold | semantic role | chip labels ("tool", "ok") |
+| Heading | 1× body | regular | `#e2e8f0` | pane titles, Markdown headings |
+| Label | 1× body | regular | semantic role | role labels, tool names, status labels |
 | Body | 1× | regular | `#e2e8f0` | message text, args, results |
 | Mono-data | 0.9× | regular | `#cbd5e1` | JSON, file paths, diff hunks |
 | Muted | 0.9× | regular | `#94a3b8` | timestamps, retry counts, log tail |
 
 Terminal note: one character cell equals one grid unit; most terminals render cells at roughly 2:1 width-to-height, so vertical motion feels slower than horizontal. Design for cell grids, not pixels.
 
+Conversation and sidebar text use regular weight; bold is reserved for explicit Markdown emphasis of words or phrases. Role labels and tool names use semantic foreground colors, not filled rectangles. Markdown headings use `#` markers, not solid blocks. Approval and modal action focus remain high contrast.
+
 ## 4. Layout grid
 
-Grid unit: 1 terminal character cell. Regions stack vertically by default; columns appear when width allows.
+Grid unit: 1 terminal character cell. The right rail is a separate column when space allows; it never folds beneath or overlays the conversation.
 
 ### Breakpoints
 
 | Size | Mode | Layout |
 |------|------|--------|
-| 80×24 | minimum | Single column: header (1 row), conversation (rest − 5), **input composer (2–3 rows, always visible)**, status bar (1 row). Right-rail content folds into conversation bottom as collapsible sections. Welcome screen overlays as a centered modal; composer remains visible and focused beneath it. |
-| 120×40 | comfortable | 3 regions: conversation left (~60%), right rail (~40%: todos + FleetView + log tail), **input composer (1–10 rows)**, status bar bottom (1 row). |
-| < 100 cols | narrow | Right rail collapses; todos and logs show as inline sections below the conversation. |
-| < 40 rows | short | Todo panel hidden by default; input composer min 1 row; conversation shrinks. |
+| 80×24 | minimum | Single column: header (1 row), conversation (remaining space), **input composer (always visible)**, status bar (1 row). Sidebar hidden. Welcome screen overlays as a centered modal; composer remains visible and focused beneath it. |
+| 120×40 | comfortable | Conversation left, right rail (one quarter of the width, clamped to 25–36 columns: todos + FleetView + log tail), **input composer (1–10 rows)**, status bar bottom (1 row). |
+| < 100 cols | narrow | Sidebar hidden; the conversation keeps the full available width and height above the composer. |
+| < 40 rows | short | At 100+ columns and more than 24 rows, retain the narrow right rail beside the conversation. At 24 rows or fewer, hide it. Composer height is capped to leave at least 3 conversation rows. |
 
 **Input composer visibility**: The input composer is **always rendered** in the main layout (above status bar). The welcome screen renders as a centered modal overlay that does **not** replace the main layout. On first run with no config, the composer starts focused with placeholder "Describe what you want to do…" and key hints visible. The welcome modal offers a "Configure provider" action (Enter) alongside "Dismiss" (Esc).
 
-**Pane frames.** Every pane draws its border exactly on its region, so frames are flush with the screen edges and with each other (no inset, no gaps). Content is padded one cell horizontally inside the frame. The composer's height is subtracted from the conversation and right rail, so no pane is cut off by it. Pane titles use the foreground color in bold, not the dim border color. The right rail splits ~30% todos, ~20% FleetView and the rest logs (evenly when folded into a short layout). There is no separate tool-call panel: every call, its arguments and its result are in the conversation (item 1), and a running tool's live output shows under its row.
+**Pane frames.** Every pane draws its border exactly on its region, so frames are flush with the screen edges and with each other (no inset, no gaps). Content is padded one cell horizontally inside the frame. The composer's height is subtracted from the conversation and right rail, so no pane is cut off by it. Pane titles use the foreground color in regular weight, not the dim border color. The right rail splits ~30% todos, ~20% FleetView and the rest logs (evenly when short). There is no separate tool-call panel: every call, its arguments and its result are in the conversation (item 1), and a running tool's live output shows under its row when visible.
 
 **Text color.** Assistant message text uses the canvas foreground; the accent colors (ssistant, 	ool) are for highlights only: the role chip, tool names, inline code, links, heading markers.
 
@@ -101,14 +103,16 @@ Grid unit: 1 terminal character cell. Regions stack vertically by default; colum
 
 - **Header** (1 row): app name, mode indicator (interactive / headless / RPC), connection dot.
 - **Conversation pane** (main): scrollback of user/assistant/tool messages; assistant streams with typewriter cursor.
-- **Right rail** (comfortable only): todo panel, FleetView, log tail panel (stacked).
+- **Right rail** (wide, above minimum height): todo panel, FleetView, log tail panel (stacked).
 - **Status bar** (1 row, bottom): model (followed by the reasoning level in parentheses, e.g. `claude-sonnet-5.5 (high)`, only when a level other than `default` is set, M53), input tokens with cached-input subset, output tokens, estimated cost, retry count (only when non-zero), MCP chip, permission mode. Always visible. Cached input reads render as `tokens: 120 (40 cached)/8`; the count is cumulative across model calls. Estimated cost is labelled `cost est`. Elapsed time and the interactive/headless mode are not shown (both stay in the `status` event). The MCP chip (`mcp: ✓ 2/2 (14 tools)`; compact `mcp: ✓2/2`) shows servers with tools available (connected or cached) over enabled servers, and appears only when at least one MCP server is configured. Glyph/role: `✓` ok (all), `⚠` warn (some), `✗` error (none).
 - **Input composer** (1+ rows, above status bar): multi-line text area for user prompts; **always rendered in layout**; stays editable during an in-flight turn (prompts are queued, §5.9). Key hints, placeholder and slash commands: see §5.9.
 - **Modal layer** (overlay): approval/confirm, question card, command palette, welcome screen, configuration modal. Centered, dims background.
 - **Welcome overlay** (centered modal): shown on first run when no config; offers "Configure provider" and "Dismiss" actions; dims background; input composer stays visible and focused beneath.
 - **Command palette** (overlay): center-bottom, searchable command list (`/undo`, `/redo`, `/help`, …).
 
-Responsive behavior: on resize, regions reflow immediately; modal overlays re-center; conversation scroll position is preserved.
+Responsive behavior: on resize, regions reflow immediately; modal overlays re-center; conversation scroll position is preserved. Hidden panels keep receiving events but have no mouse hit regions.
+
+**Read-only activity and pointer feedback.** Consecutive runs of two or more local `read`/`grep`/`glob` calls within an assistant message collapse into one `▶ ✓ Explored · 3 read, 2 grep` row. The row reports running and failed counts; failures are never presented as success. Click the group or press Enter on its message to reveal individual call rows, then expand each for arguments/results as described below. Thinking opens first on Enter; subsequent presses reveal groups, expand calls, show full diffs and finally collapse everything. Writes, processes, unknown/MCP tools and isolated calls remain separate. Grouping changes only presentation, never events or session logs. The selected message has only a gutter marker, with no whole-message background or bold styling. The pointer highlights only its current conversation row, preserving the row's foreground colors and weight; moving outside removes that highlight.
 
 ## 5. Component hierarchy & wireframes (descriptions only)
 

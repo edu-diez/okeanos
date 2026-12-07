@@ -1,7 +1,7 @@
 //! Responsive layout grid per tui-design.md §4.
 //!
-//! Grid unit: 1 terminal character cell. Regions stack vertically by default;
-//! columns appear when width allows.
+//! Grid unit: 1 terminal character cell. The right rail stays beside the
+//! conversation when space allows and is otherwise hidden.
 
 use crate::ui::theme::Theme;
 pub use ratatui::layout::{Constraint, Direction, Layout, Rect};
@@ -9,13 +9,13 @@ pub use ratatui::layout::{Constraint, Direction, Layout, Rect};
 /// Layout mode based on terminal size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayoutMode {
-    /// 80×24 minimum: single column, right-rail content folds into conversation bottom
+    /// Minimum: single column, right rail hidden.
     Minimum,
     /// < 100 cols: narrow, right rail collapses
     Narrow,
-    /// < 40 rows: short, status bar compresses
+    /// < 40 rows: short, narrow right rail beside the conversation.
     Short,
-    /// 120×40 comfortable: 3 regions (conversation ~60%, right rail ~40%, status bar)
+    /// 120×40 comfortable: conversation, narrow right rail and status bar.
     Comfortable,
 }
 
@@ -71,7 +71,7 @@ impl LayoutRects {
         let height = area.height;
 
         // Check for minimum breakpoint first (80x24)
-        if width <= theme.breakpoints.width_min && height <= theme.breakpoints.height_min {
+        if width <= theme.breakpoints.width_min || height <= theme.breakpoints.height_min {
             LayoutMode::Minimum
         } else if width < 100 {
             LayoutMode::Narrow
@@ -93,8 +93,8 @@ impl LayoutRects {
         let status_bar_height = 1;
 
         match mode {
-            LayoutMode::Comfortable => {
-                // 3 regions: header (1), conversation (~60%), right rail (~40%), status bar (2)
+            LayoutMode::Comfortable | LayoutMode::Short => {
+                // Header, side-by-side panes and the persistent status bar.
                 let main_layout = Layout::default()
                     .direction(Direction::Vertical)
                     .constraints([
@@ -107,10 +107,13 @@ impl LayoutRects {
                 let header = main_layout[0];
                 let status_bar = main_layout[2];
 
-                // Split middle region horizontally: conversation (60%) | right rail (40%)
+                // Keep the rail slim even on very wide terminals.
                 let middle_layout = Layout::default()
                     .direction(Direction::Horizontal)
-                    .constraints([Constraint::Percentage(60), Constraint::Percentage(40)])
+                    .constraints([
+                        Constraint::Min(70),
+                        Constraint::Length((area.width / 4).clamp(25, 36)),
+                    ])
                     .split(main_layout[1]);
 
                 let conversation = middle_layout[0];
@@ -118,8 +121,8 @@ impl LayoutRects {
 
                 (header, conversation, right_rail, status_bar)
             }
-            LayoutMode::Minimum | LayoutMode::Narrow | LayoutMode::Short => {
-                // Single column: header (1), conversation (rest - status), status bar (1-2)
+            LayoutMode::Minimum | LayoutMode::Narrow => {
+                // Single column: header (1), conversation (rest), status bar (1).
                 let constraints = vec![
                     Constraint::Length(1),                 // Header
                     Constraint::Min(5),                    // Conversation
@@ -195,23 +198,14 @@ impl LayoutRects {
         self.right_rail.is_some()
     }
 
-    /// Get the conversation area (includes folded right-rail content in narrow mode).
+    /// Get the conversation area.
     pub fn conversation_area(&self) -> Rect {
         self.conversation
     }
 
-    /// Get the right rail area, or the bottom portion of conversation if folded.
+    /// Get the right rail area, or an empty rectangle when hidden.
     pub fn right_rail_area(&self) -> Rect {
-        self.right_rail.unwrap_or_else(|| {
-            // Fold into bottom of conversation: last 40% of conversation height
-            let fold_height = (self.conversation.height as f32 * 0.4) as u16;
-            Rect {
-                x: self.conversation.x,
-                y: self.conversation.y + self.conversation.height.saturating_sub(fold_height),
-                width: self.conversation.width,
-                height: fold_height.min(self.conversation.height),
-            }
-        })
+        self.right_rail.unwrap_or_default()
     }
 }
 
@@ -261,7 +255,7 @@ mod tests {
         let area = Rect::new(0, 0, 120, 30);
         let layout = LayoutRects::new(area, &theme);
         assert_eq!(layout.mode, LayoutMode::Short);
-        assert!(!layout.has_right_rail());
+        assert!(layout.has_right_rail());
     }
 
     #[test]
@@ -272,8 +266,8 @@ mod tests {
 
         assert_eq!(layout.header.height, 1);
         assert_eq!(layout.status_bar.height, 1);
-        assert_eq!(layout.conversation.width, 72); // 60% of 120
-        assert_eq!(layout.right_rail.unwrap().width, 48); // 40% of 120
+        assert_eq!(layout.conversation.width, 90);
+        assert_eq!(layout.right_rail.unwrap().width, 30);
     }
 
     #[test]
@@ -313,15 +307,12 @@ mod tests {
     }
 
     #[test]
-    fn test_right_rail_area_folded() {
+    fn test_hidden_right_rail_has_no_area() {
         let theme = Theme::default_dark();
         let area = Rect::new(0, 0, 80, 24);
         let layout = LayoutRects::new(area, &theme);
 
         let rail = layout.right_rail_area();
-        // Should be bottom 40% of conversation
-        assert_eq!(rail.width, 80);
-        assert_eq!(rail.height, 8); // 40% of 22 ≈ 8
-        assert_eq!(rail.y, layout.conversation.y + 14); // 22 - 8 = 14
+        assert_eq!(rail, Rect::default());
     }
 }

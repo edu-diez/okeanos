@@ -810,6 +810,7 @@ impl TerminalApp {
     pub async fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) {
         use crossterm::event::MouseEventKind;
 
+        self.conversation.update_hover(mouse.column, mouse.row);
         if self.config_modal.is_visible() {
             self.config_modal
                 .handle_mouse_with_clipboard(mouse, &mut self.clipboard);
@@ -886,7 +887,7 @@ impl TerminalApp {
             }
         }
 
-        // Right-rail panels next: in stacked layouts they are drawn over the conversation.
+        // Right-rail panels have their own non-overlapping regions.
         if self.todo_panel.handle_mouse(mouse)
             || self.fleet_view.handle_mouse(mouse)
             || self.log_tail.handle_mouse(mouse)
@@ -1365,14 +1366,11 @@ impl TerminalApp {
                 theme,
             );
         } else {
-            // Minimum/narrow/short layout: stacked
+            // Minimum/narrow layout: conversation only above the composer.
             Self::render_stacked(
                 frame,
                 layout,
                 conversation,
-                todo_panel,
-                fleet_view,
-                log_tail,
                 status_bar,
                 input_composer,
                 theme,
@@ -1428,7 +1426,9 @@ impl TerminalApp {
         Self::render_header(frame, layout.header, theme);
 
         // The composer sits above the status bar; the panes end where it begins.
-        let composer_height = input_composer.required_height();
+        let composer_height = input_composer
+            .required_height()
+            .min(layout.conversation.height.saturating_sub(3));
         let pane_height = |r: ratatui::layout::Rect| ratatui::layout::Rect {
             height: r.height.saturating_sub(composer_height),
             ..r
@@ -1462,15 +1462,11 @@ impl TerminalApp {
         status_bar.render(layout.status_bar, frame.buffer_mut());
     }
 
-    /// Render stacked layout (minimum/narrow/short) with input composer.
-    #[allow(clippy::too_many_arguments)]
+    /// Render single-column layout (minimum/narrow) with input composer.
     fn render_stacked(
         frame: &mut ratatui::Frame,
         layout: &LayoutRects,
         conversation: &mut ConversationPane,
-        todo_panel: &mut TodoPanel,
-        fleet_view: &mut FleetView,
-        log_tail: &mut LogTailPanel,
         status_bar: &mut StatusBar,
         input_composer: &mut InputComposer,
         theme: &Theme,
@@ -1479,7 +1475,9 @@ impl TerminalApp {
         Self::render_header(frame, layout.header, theme);
 
         // Calculate composer area (above status bar)
-        let composer_height = input_composer.required_height();
+        let composer_height = input_composer
+            .required_height()
+            .min(layout.conversation.height.saturating_sub(3));
         let composer_area = ratatui::layout::Rect {
             x: layout.status_bar.x,
             y: layout.status_bar.y.saturating_sub(composer_height),
@@ -1496,30 +1494,6 @@ impl TerminalApp {
         };
         conversation.render(conversation_area, frame.buffer_mut());
 
-        // Folded right rail content at bottom of conversation
-        if layout.mode != crate::ui::layout::LayoutMode::Minimum {
-            let rail_area = layout.right_rail_area();
-            if rail_area.height > 2 {
-                let rail_height = rail_area
-                    .height
-                    .min(conversation_area.height.saturating_sub(5));
-                let rail_area_adjusted = ratatui::layout::Rect {
-                    x: rail_area.x,
-                    y: conversation_area.y + conversation_area.height.saturating_sub(rail_height),
-                    width: rail_area.width,
-                    height: rail_height,
-                };
-                Self::render_right_rail(
-                    frame,
-                    rail_area_adjusted,
-                    todo_panel,
-                    fleet_view,
-                    log_tail,
-                    theme,
-                );
-            }
-        }
-
         // Input composer
         input_composer.render(composer_area, frame.buffer_mut());
 
@@ -1532,9 +1506,7 @@ impl TerminalApp {
         let line = ratatui::text::Line::from(vec![
             ratatui::text::Span::styled(
                 " okeanos ∼ ",
-                theme
-                    .style(crate::ui::theme::SemanticRole::Tool)
-                    .add_modifier(ratatui::style::Modifier::BOLD),
+                theme.style(crate::ui::theme::SemanticRole::Tool),
             ),
             ratatui::text::Span::styled(
                 "│",
@@ -1560,7 +1532,7 @@ impl TerminalApp {
         _theme: &Theme,
     ) {
         // Panes are flush with each other and with the screen edges. A tall rail gives the
-        // logs the most room; a short (folded) one splits it evenly.
+        // logs the most room; a short one splits it evenly.
         use ratatui::layout::Constraint::{Length, Min, Percentage};
         let constraints = if area.height >= 20 {
             [Percentage(30), Percentage(20), Min(4)]
@@ -1629,7 +1601,97 @@ pub fn current_timestamp() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use crate::events::{Message, MessageRole};
     use crate::ui::theme::ThemeVariant;
+
+    #[test]
+    fn responsive_frames_keep_conversation_composer_and_rail_disjoint_on_resize() {
+        use ratatui::{Terminal, backend::TestBackend, layout::Rect};
+        let theme = Theme::default_dark();
+        let mut conversation = ConversationPane::new(theme.clone());
+        conversation.set_reduced_motion(true);
+        conversation.handle_event(&Event::Message(Message {
+            role: MessageRole::Assistant,
+            content: (0..60).map(|i| format!("answer row {i}\n")).collect(),
+            thinking: None,
+            tool_calls: None,
+            tool_call_id: None,
+            ts: 0,
+            extras: Default::default(),
+        }));
+        let mut todos = TodoPanel::new(theme.clone());
+        let mut fleet = FleetView::new(theme.clone());
+        let mut logs = LogTailPanel::new(theme.clone());
+        let mut status = StatusBar::new(theme.clone());
+        let mut composer = InputComposer::new(theme.clone());
+        let mut welcome = WelcomeScreen::new(theme.clone(), "test".into());
+        welcome.hide();
+        for (width, height, has_rail) in [
+            (120, 40, true),
+            (80, 24, false),
+            (90, 40, false),
+            (100, 30, true),
+            (140, 24, false),
+            (120, 40, true),
+        ] {
+            let area = Rect::new(0, 0, width, height);
+            let layout = LayoutRects::new(area, &theme);
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| {
+                    TerminalApp::render_ui(
+                        frame,
+                        &layout,
+                        &mut conversation,
+                        &mut todos,
+                        &mut fleet,
+                        &mut status,
+                        &mut logs,
+                        &ApprovalModal::new(theme.clone()),
+                        &QuestionCard::new(theme.clone()),
+                        &CommandPalette::new(theme.clone()),
+                        &mut composer,
+                        &welcome,
+                        &ConfigModal::new(theme.clone()),
+                        &ModelPicker::new(theme.clone()),
+                        &ReasoningPicker::new(theme.clone()),
+                        &theme,
+                    );
+                })
+                .unwrap();
+            let buf = terminal.backend().buffer();
+            let row_text = |y| (0..width).map(|x| buf[(x, y)].symbol()).collect::<String>();
+            let text = (0..height).map(row_text).collect::<Vec<_>>().join("\n");
+            assert_eq!(
+                text.contains("FleetView"),
+                has_rail,
+                "{width}x{height}\n{text}"
+            );
+            assert_eq!(text.contains("Todos"), has_rail, "{text}");
+            assert_eq!(text.contains("Logs"), has_rail, "{text}");
+            let composer_y = height - 1 - composer.required_height();
+            assert!(row_text(composer_y).contains("Input"), "{text}");
+            assert_eq!(
+                buf[(layout.conversation.right() - 1, composer_y - 1)].symbol(),
+                "┘"
+            );
+            if let Some(rail) = layout.right_rail {
+                assert_eq!(rail.x, layout.conversation.right());
+                assert!(rail.width <= 36);
+                for y in layout.conversation.y..composer_y {
+                    let rail_text: String = (rail.x..rail.right())
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect();
+                    assert!(!rail_text.contains("answer row"), "{text}");
+                }
+            } else {
+                assert!(!todos.handle_mouse(crate::ui::components::test_util::click(10, 10)));
+                assert!(!fleet.handle_mouse(crate::ui::components::test_util::click(10, 10)));
+                assert!(!logs.handle_mouse(crate::ui::components::test_util::click(10, 10)));
+            }
+        }
+    }
 
     #[test]
     fn test_theme_variant() {

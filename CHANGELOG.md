@@ -5,7 +5,11 @@ All notable changes to okeanos are documented here. The format follows [Keep a C
 Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](docs/roadmap.md).
 
 ## [Unreleased]
+### Changed
+- The TUI hides the sidebar on narrow/minimum screens and keeps a slim, non-overlapping right rail on wider screens, including short terminals.
+- Consecutive read/grep/glob calls collapse into expandable activity groups with running/failure counts. Conversation and sidebar text use regular weight, role labels no longer have filled backgrounds, and only the pointer's current conversation row is highlighted.
 ### Fixed
+- Conversation content no longer renders underneath the todos, FleetView and logs panels.
 - Provider setup fields show a visible, horizontally scrolling cursor and support cursor-key editing, full-key Ctrl+V/Shift+Insert paste and right-click paste.
 - Model selection and the status bar use provider-reported display names across provider families, falling back to IDs when no name is supplied. Filtering still accepts IDs, and API requests/configuration keep the original IDs.
 - Model list rows with duplicate display names on the same provider append the model ID in parentheses so aliases can be distinguished.

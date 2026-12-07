@@ -9,7 +9,7 @@ use crate::ui::theme::{SemanticRole, Theme};
 use ratatui::{
     buffer::Buffer,
     layout::{Alignment, Rect as RRect},
-    style::{Modifier, Style},
+    style::Style,
     text::{Line, Span},
     widgets::{Paragraph, Widget},
 };
@@ -135,9 +135,7 @@ impl StatusBar {
                 .as_ref()
                 .filter(|(id, _)| id == &status.model)
                 .map_or_else(|| status.model.clone(), |(_, name)| name.clone()),
-            self.theme
-                .style(SemanticRole::Tool)
-                .add_modifier(Modifier::BOLD),
+            self.theme.style(SemanticRole::Tool),
         )];
         if let Some(reasoning) = &status.reasoning {
             spans.extend([
