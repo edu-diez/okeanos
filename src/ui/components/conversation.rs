@@ -2,7 +2,7 @@
 //!
 //! Per tui-design.md §5.1, §5.2:
 //! - User messages left-aligned with `user` chip
-//! - Assistant messages with `assistant` chip and streaming token render
+//! - One `assistant` header per response, with streaming token render
 //! - Tool results indented under assistant turn, collapsed by default
 //! - Newest message at bottom; autoscroll follows stream unless user scrolls up
 //! - Typewriter cursor blink; typing indicator (three pulsing dots) while model thinking
@@ -154,6 +154,17 @@ pub struct RenderedMessage {
     pub thinking_pending: bool,
     /// Set when this item is a notice rather than a message; `message.content` repeats its text.
     pub notice: Option<Notice>,
+}
+
+impl RenderedMessage {
+    fn is_visible(&self, show_thinking: ShowThinking) -> bool {
+        self.message.role != MessageRole::Assistant
+            || self.is_streaming
+            || !self.message.content.trim().is_empty()
+            || !self.tool_calls.is_empty()
+            || !self.tool_results.is_empty()
+            || (show_thinking != ShowThinking::Hidden && thinking_text(self).is_some())
+    }
 }
 
 /// A tool call being rendered.
@@ -654,6 +665,7 @@ impl ConversationPane {
             && let Some(last) = self.messages.get_mut(idx)
             && last.message.role == MessageRole::Assistant
         {
+            let was_visible = last.is_visible(self.show_thinking);
             // Find existing tool call or add new
             if let Some(existing) = last.tool_calls.iter_mut().find(|tc| tc.call.id == call.id) {
                 existing.call = call.clone();
@@ -669,6 +681,9 @@ impl ConversationPane {
                 });
             }
             last.last_update = Instant::now();
+            if !was_visible && self.auto_scroll {
+                self.scroll_to_bottom();
+            }
         }
     }
 
@@ -717,11 +732,15 @@ impl ConversationPane {
             && let Some(last) = self.messages.get_mut(idx)
             && last.message.role == MessageRole::Assistant
         {
+            let was_visible = last.is_visible(self.show_thinking);
             last.tool_results.push(RenderedToolResult {
                 result,
                 expanded: false,
             });
             last.last_update = Instant::now();
+            if !was_visible && self.auto_scroll {
+                self.scroll_to_bottom();
+            }
         }
     }
 
@@ -785,8 +804,13 @@ impl ConversationPane {
         let i = self
             .selected
             .unwrap_or(self.messages.len().saturating_sub(1));
-        if i > 0 {
-            self.selected = Some(i - 1);
+        if let Some(prev) = self
+            .messages
+            .iter()
+            .take(i)
+            .rposition(|m| m.is_visible(self.show_thinking))
+        {
+            self.selected = Some(prev);
         }
         self.reveal_selected = true;
     }
@@ -794,8 +818,14 @@ impl ConversationPane {
     /// Scroll down by one message: select the next one and bring it into view.
     pub fn scroll_down(&mut self) {
         let i = self.selected.unwrap_or(0);
-        if i + 1 < self.messages.len() {
-            self.selected = Some(i + 1);
+        if let Some((next, _)) = self
+            .messages
+            .iter()
+            .enumerate()
+            .skip(i + 1)
+            .find(|(_, m)| m.is_visible(self.show_thinking))
+        {
+            self.selected = Some(next);
             self.reveal_selected = true;
         } else {
             self.scroll_to_bottom();
@@ -1021,11 +1051,29 @@ impl ConversationPane {
     pub fn render(&mut self, area: RRect, buf: &mut Buffer) {
         // Borders (2) + horizontal padding (2) + the selection marker's column (2).
         let wrap_width = (area.width as usize).saturating_sub(6).max(1);
+        let mut assistant_started = false;
         let (mut items, mut headers): (Vec<Vec<Line>>, Vec<Vec<HeaderLine>>) = self
             .messages
             .iter()
             .enumerate()
-            .map(|(idx, msg)| self.render_message(idx, msg, wrap_width))
+            .map(|(idx, msg)| {
+                if !msg.is_visible(self.show_thinking) {
+                    return (Vec::new(), Vec::new());
+                }
+                let show_header = match msg.message.role {
+                    MessageRole::User => {
+                        assistant_started = false;
+                        true
+                    }
+                    MessageRole::Assistant if !assistant_started => {
+                        assistant_started = true;
+                        true
+                    }
+                    MessageRole::Assistant => false,
+                    _ => true,
+                };
+                self.render_message(idx, msg, wrap_width, show_header)
+            })
             .unzip();
         for (label, texts) in [("steering", &self.steering), ("queued", &self.queued)] {
             for text in texts {
@@ -1033,7 +1081,7 @@ impl ConversationPane {
                 headers.push(Vec::new());
             }
         }
-        let heights: Vec<usize> = items.iter().map(|lines| lines.len().max(1)).collect();
+        let heights: Vec<usize> = items.iter().map(Vec::len).collect();
         let starts: Vec<usize> = heights
             .iter()
             .scan(0, |sum, h| {
@@ -1062,7 +1110,13 @@ impl ConversationPane {
         let view = content.height as usize;
         let total: usize = heights.iter().sum();
         let max = total.saturating_sub(view);
-        let mut selected = self.selected.map(|s| s.min(items.len().saturating_sub(1)));
+        let mut selected = self.selected.and_then(|s| {
+            let s = s.min(items.len().saturating_sub(1));
+            (0..=s)
+                .rev()
+                .chain(s + 1..items.len())
+                .find(|&i| heights.get(i).is_some_and(|&h| h > 0))
+        });
         let mut scroll = if self.auto_scroll {
             max
         } else {
@@ -1079,9 +1133,12 @@ impl ConversationPane {
             } else if !self.auto_scroll {
                 // Scrolling moved the view off the selection: select what is in view.
                 if bottom <= scroll {
-                    selected = (0..items.len()).find(|&i| starts[i] + heights[i] > scroll);
+                    selected = (0..items.len())
+                        .find(|&i| heights[i] > 0 && starts[i] + heights[i] > scroll);
                 } else if top >= scroll + view {
-                    selected = (0..items.len()).rev().find(|&i| starts[i] < scroll + view);
+                    selected = (0..items.len())
+                        .rev()
+                        .find(|&i| heights[i] > 0 && starts[i] < scroll + view);
                 }
             }
         }
@@ -1183,7 +1240,13 @@ impl ConversationPane {
 
     /// Render a single message as its rows, plus the message-relative lines of its
     /// tool call/result headers as `(line, kind, index)` for mouse hit-testing.
-    fn render_message(&self, idx: usize, msg: &RenderedMessage, width: usize) -> MessageItem<'_> {
+    fn render_message(
+        &self,
+        idx: usize,
+        msg: &RenderedMessage,
+        width: usize,
+        show_header: bool,
+    ) -> MessageItem<'_> {
         if let Some(notice) = &msg.notice {
             return (self.notice_rows(notice, width), Vec::new());
         }
@@ -1191,18 +1254,20 @@ impl ConversationPane {
         let mut headers = Vec::new();
 
         let body_width = width.saturating_sub(2).max(1);
-        let (label, role) = match msg.message.role {
-            MessageRole::User => ("[user]", SemanticRole::User),
-            MessageRole::Assistant => ("[assistant]", SemanticRole::Assistant),
-            MessageRole::Tool => ("[tool]", SemanticRole::Tool),
-            MessageRole::System => ("[system]", SemanticRole::System),
-        };
-        lines.extend(super::wrap_line(
-            Line::from(Span::styled(label, self.chip_style(role))),
-            width,
-            0,
-            0,
-        ));
+        if show_header {
+            let (label, role) = match msg.message.role {
+                MessageRole::User => ("[user]", SemanticRole::User),
+                MessageRole::Assistant => ("[assistant]", SemanticRole::Assistant),
+                MessageRole::Tool => ("[tool]", SemanticRole::Tool),
+                MessageRole::System => ("[system]", SemanticRole::System),
+            };
+            lines.extend(super::wrap_line(
+                Line::from(Span::styled(label, self.chip_style(role))),
+                width,
+                0,
+                0,
+            ));
+        }
 
         match msg.message.role {
             MessageRole::User => {
@@ -1221,13 +1286,14 @@ impl ConversationPane {
             }
             MessageRole::Assistant => {
                 let thinking = self.thinking_rows(msg, body_width);
-                let has_thinking = !thinking.is_empty();
-                let content = self.assistant_lines(msg, body_width, has_thinking);
-                if has_thinking {
+                if !thinking.is_empty() {
                     headers.push((lines.len(), HeaderKind::Thinking, 0));
                     lines.extend(message_body(thinking, body_width));
                 }
-                lines.extend(message_body(content, body_width));
+                lines.extend(message_body(
+                    self.assistant_lines(msg, body_width),
+                    body_width,
+                ));
             }
             MessageRole::Tool | MessageRole::System => {
                 lines.extend(message_body(
@@ -1361,15 +1427,10 @@ impl ConversationPane {
     }
 
     /// Rows of an assistant message's text, without the role chip.
-    fn assistant_lines(
-        &self,
-        msg: &RenderedMessage,
-        width: usize,
-        has_thinking: bool,
-    ) -> Vec<Line<'static>> {
+    fn assistant_lines(&self, msg: &RenderedMessage, width: usize) -> Vec<Line<'static>> {
         #[cfg(not(feature = "markdown"))]
         let _ = width;
-        if msg.message.content.is_empty() && !msg.is_streaming && has_thinking {
+        if msg.message.content.trim().is_empty() && !msg.is_streaming {
             return Vec::new();
         }
         #[cfg(feature = "markdown")]
@@ -2071,7 +2132,7 @@ mod tests {
             delta: content.to_string(),
             ts: 1,
         }));
-        let streamed = pane.assistant_lines(&pane.messages[0], 70, false);
+        let streamed = pane.assistant_lines(&pane.messages[0], 70);
         let mut streamed_text = rows(&streamed);
         assert!(streamed_text.last_mut().unwrap().ends_with('|'));
         streamed_text.last_mut().unwrap().pop();
@@ -2086,12 +2147,12 @@ mod tests {
         }));
         assert_eq!(
             streamed_text,
-            rows(&pane.assistant_lines(&pane.messages[0], 70, false))
+            rows(&pane.assistant_lines(&pane.messages[0], 70))
         );
 
         pane.set_render_mode(RenderMode::Plain);
         assert_eq!(
-            rows(&pane.assistant_lines(&pane.messages[0], 70, false)),
+            rows(&pane.assistant_lines(&pane.messages[0], 70)),
             content.lines().collect::<Vec<_>>()
         );
     }
@@ -2953,6 +3014,112 @@ mod tests {
 
         fn text(pane: &mut ConversationPane, w: u16, h: u16) -> String {
             screen(pane, w, h).join("\n")
+        }
+
+        #[test]
+        fn one_header_covers_thinking_tools_and_streamed_text_across_a_notice() {
+            let mut pane = ConversationPane::new(test_theme());
+            pane.set_reduced_motion(true);
+            let user = |content| {
+                Event::Message(Message {
+                    role: MessageRole::User,
+                    ..answer(None, content)
+                })
+            };
+            pane.handle_event(&user("Run a check"));
+            think(&mut pane, "check first");
+            pane.handle_event(&Event::Message(answer(Some("check first"), "")));
+            running_call(
+                &mut pane,
+                "check",
+                "run",
+                serde_json::json!({"command": "check"}),
+            );
+            pane.handle_event(&finished("check", "run", false, "failed", 5));
+            pane.handle_event(&Event::context_warning(ContextWarning {
+                level: ContextWarningLevel::Warning,
+                used_tokens: 7_000,
+                max_tokens: 8_000,
+                ts: 2,
+            }));
+            think(&mut pane, "explain the failure");
+            pane.handle_event(&Event::token("The check failed.".to_string(), 3));
+
+            for (w, h) in [(80, 24), (120, 40)] {
+                let shown = text(&mut pane, w, h);
+                assert_eq!(shown.matches("[assistant]").count(), 1, "{shown}");
+                let at = |needle| shown.find(needle).unwrap_or_else(|| panic!("{shown}"));
+                assert!(
+                    at("[assistant]") < at("thinking · 2 words")
+                        && at("thinking · 2 words") < at("✗ run check")
+                        && at("✗ run check") < at("Context nearly full")
+                        && at("Context nearly full") < at("thinking · 3 words")
+                        && at("thinking · 3 words") < at("The check failed.")
+                );
+            }
+
+            pane.handle_event(&Event::Message(answer(
+                Some("explain the failure"),
+                "The check failed.",
+            )));
+            let row = screen(&mut pane, 80, 24)
+                .iter()
+                .position(|row| row.contains("thinking · 3 words"))
+                .unwrap();
+            assert!(pane.handle_mouse(click(10, row as u16)));
+            assert!(text(&mut pane, 80, 24).contains("explain the failure"));
+
+            pane.handle_event(&user("What next?"));
+            pane.handle_event(&Event::Message(answer(None, "Inspect the output.")));
+            let shown = text(&mut pane, 80, 24);
+            assert_eq!(shown.matches("[assistant]").count(), 2, "{shown}");
+            assert!(
+                shown
+                    .rsplit_once("[assistant]")
+                    .unwrap()
+                    .1
+                    .contains("Inspect the output.")
+            );
+        }
+
+        #[test]
+        fn no_header_or_hit_for_hidden_thinking_until_visible_activity() {
+            let mut pane = ConversationPane::new(test_theme());
+            pane.set_show_thinking(ShowThinking::Hidden);
+            let hidden = Event::Message(answer(Some("hidden thought"), ""));
+            pane.handle_event(&hidden);
+            pane.handle_event(&Event::Message(answer(None, "")));
+            assert!(!text(&mut pane, 80, 24).contains("[assistant]"));
+            assert_eq!(pane.total_rows, 0);
+
+            running_call(
+                &mut pane,
+                "run",
+                "run",
+                serde_json::json!({"command": "pwd"}),
+            );
+            let tool_row = screen(&mut pane, 80, 24)
+                .iter()
+                .position(|row| row.contains("run pwd"))
+                .unwrap();
+            assert_eq!(tool_row, 2, "the first visible item is the header");
+            assert!(pane.handle_mouse(click(10, tool_row as u16)));
+            assert!(pane.messages[1].tool_calls[0].expanded);
+
+            let mut resumed = ConversationPane::new(test_theme());
+            resumed.set_show_thinking(ShowThinking::Hidden);
+            resumed.load_events(&[
+                hidden,
+                Event::Message(answer(None, "First visible text.")),
+                Event::Message(answer(Some("more hidden thought"), "")),
+                Event::Message(answer(None, "More text.")),
+            ]);
+            let rows = screen(&mut resumed, 80, 24);
+            assert!(rows[1].contains("[assistant]"));
+            assert!(rows[2].contains("First visible text."));
+            assert!(rows[3].contains("More text."));
+            resumed.scroll_up();
+            assert_eq!(resumed.selected(), Some(1), "skip hidden history entries");
         }
 
         #[test]

@@ -367,9 +367,9 @@ mod tests {
     #[test]
     fn records_builtin_prompt_and_schema_baselines() {
         let budgets = [
-            (ModelTier::Small, 809),
-            (ModelTier::Mid, 1_692),
-            (ModelTier::Frontier, 1_692),
+            (ModelTier::Small, 871),
+            (ModelTier::Mid, 1_754),
+            (ModelTier::Frontier, 1_754),
         ];
         for (tier, schema_ceiling) in budgets {
             let prompt_tokens = TokenCounter.count_message("system", system_prompt_template(tier));

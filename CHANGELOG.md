@@ -9,7 +9,9 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 - The status bar shows the active model before the first prompt, followed by estimated context usage and cost without labels. Context includes a percentage and cost uses two decimal places. Default permissions are hidden, and the MCP chip opens an enabled-server details popup (also available with `/mcp`).
 - The TUI hides the sidebar on narrow/minimum screens and keeps a slim, non-overlapping right rail on wider screens, including short terminals.
 - Consecutive read/grep/glob calls collapse into expandable activity groups with running/failure counts. Conversation and sidebar text use regular weight, role labels no longer have filled backgrounds, and only the pointer's current conversation row is highlighted.
+- The conversation shows `[assistant]` once per response instead of repeating it between thinking, tool calls, and answer text.
 ### Fixed
+- `run` now teaches models to pass executable names and arguments separately, and returns corrective examples for not-found errors instead of leaving models to repeat full command lines as executable names. Shell execution remains explicit and approval-gated.
 - Conversation roles have separate bracketed headers and consistently indented bodies. Markdown renders during streaming and in default builds, with readable tables, complete bullet/numbered lists, paragraph spacing and inline code without literal backticks. Source links expose each destination instead of ambiguous label-only underlines.
 - Conversation content no longer renders underneath the todos, FleetView and logs panels.
 - Provider setup fields show a visible, horizontally scrolling cursor and support cursor-key editing, full-key Ctrl+V/Shift+Insert paste and right-click paste.

@@ -75,12 +75,12 @@ impl Tool for RunTool {
                 "properties": {
                     "command": {
                         "type": "string",
-                        "description": "Command to execute."
+                        "description": "Executable name or path only, without arguments or surrounding quotes. Example: \"ls\", not \"ls -la\"."
                     },
                     "args": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Command-line arguments."
+                        "description": "Separate arguments, e.g. [\"-la\"]. No shell expansion: for operators/pipes/redirection explicitly run sh with [\"-c\", \"script\"] on Unix, or cmd with [\"/C\", \"script\"] on Windows."
                     },
                     "timeout_secs": {
                         "type": "integer",
@@ -293,9 +293,27 @@ pub(super) fn spawn_piped_in_dir(
         cmd.process_group(0);
     }
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| ToolError::ExecutionFailed(format!("failed to spawn '{command}': {e}")))?;
+    let mut child = cmd.spawn().map_err(|e| {
+        let mut message = format!("failed to spawn '{command}': {e}");
+        if e.kind() == std::io::ErrorKind::NotFound {
+            message.push_str(
+                ". run treats 'command' as one executable name, not a command line. \
+                 Put arguments in 'args', e.g. {\"command\":\"ls\",\"args\":[\"-la\"]}. \
+                 Shell operators (&&, |, >) require an explicit shell invocation: ",
+            );
+            if cfg!(windows) {
+                message.push_str(r#"{"command":"cmd","args":["/C","echo hello && echo world"]}"#);
+            } else {
+                message.push_str(r#"{"command":"sh","args":["-c","echo hello && echo world"]}"#);
+            }
+            message.push_str(
+                ". Retry with corrected arguments through run; do not retry the same command line \
+                 as an executable. If already using an executable name/path, check that it is \
+                 installed, on PATH, and the working directory exists.",
+            );
+        }
+        ToolError::ExecutionFailed(message)
+    })?;
 
     // Kills the whole tree if the owning future is dropped (cancellation).
     let guard = TreeGuard::new(&child);
@@ -720,7 +738,76 @@ mod tests {
             }))
             .await;
 
-        assert!(result.is_err());
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("okeanos-nonexistent-command-12345"));
+        assert!(error.contains("installed, on PATH"));
+    }
+
+    #[tokio::test]
+    async fn test_run_tool_command_line_errors_explain_explicit_arguments() {
+        let tool = RunTool::new();
+        let example = if cfg!(windows) {
+            r#"{"command":"cmd","args":["/C","echo hello && echo world"]}"#
+        } else {
+            r#"{"command":"sh","args":["-c","echo hello && echo world"]}"#
+        };
+        for background in [false, true] {
+            for command in [
+                "ls -la",
+                "python3 --version",
+                "python3 --version && which python3",
+                "echo hello",
+            ] {
+                let error = tool
+                    .execute(json!({"command": command, "background": background}))
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(error.contains(command), "{error}");
+                assert!(
+                    error.contains(r#"{"command":"ls","args":["-la"]}"#),
+                    "{error}"
+                );
+                assert!(error.contains(example), "{error}");
+            }
+        }
+        let result = tool
+            .execute(serde_json::from_str(example).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(result.exit_code, Some(0));
+        assert!(result.output.contains("hello") && result.output.contains("world"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_run_tool_explicit_arguments_are_not_shell_expanded() {
+        let result = RunTool::new()
+            .execute(json!({
+                "command": "printf",
+                "args": ["%s", "hello world && echo $HOME | cat > file"]
+            }))
+            .await
+            .unwrap();
+        assert_eq!(result.exit_code, Some(0));
+        assert_eq!(result.output, "hello world && echo $HOME | cat > file");
+    }
+
+    #[tokio::test]
+    async fn test_run_tool_executable_path_with_spaces() {
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join(if cfg!(windows) {
+            "test runner.exe"
+        } else {
+            "test runner"
+        });
+        std::fs::copy(std::env::current_exe().unwrap(), &executable).unwrap();
+        let result = RunTool::new()
+            .execute(json!({"command": executable, "args": ["--help"]}))
+            .await
+            .unwrap();
+        assert_eq!(result.exit_code, Some(0));
+        assert!(result.output.contains("--help"));
     }
 
     #[tokio::test]
