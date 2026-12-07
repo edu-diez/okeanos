@@ -13,10 +13,29 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Paragraph, Widget},
 };
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::oneshot;
 
 type Listing = Result<Vec<crate::model::list::ListedModel>, String>;
+
+pub(super) fn model_list_labels(entries: &[crate::model::list::ListedModel]) -> Vec<String> {
+    let mut counts = HashMap::new();
+    for entry in entries {
+        *counts.entry(entry.display_name()).or_insert(0usize) += 1;
+    }
+    entries
+        .iter()
+        .map(|entry| {
+            let name = entry.display_name();
+            if counts[name] > 1 {
+                format!("{name} ({})", entry.id)
+            } else {
+                name.to_string()
+            }
+        })
+        .collect()
+}
 
 /// A configured provider whose models can be listed.
 #[derive(Debug, Clone)]
@@ -260,11 +279,12 @@ impl ModelPicker {
             .flat_map(|s| match &s.fetch {
                 Fetch::Loaded(entries) => entries
                     .iter()
-                    .filter_map(|entry| {
+                    .zip(model_list_labels(entries))
+                    .filter_map(|(entry, display_name)| {
                         Some(Choice {
                             provider: s.source.label.clone(),
                             id: entry.id.clone(),
-                            display_name: entry.display_name().to_string(),
+                            display_name,
                             name: s.source.model_name(&entry.id)?,
                         })
                     })
@@ -583,6 +603,58 @@ mod tests {
             assert_eq!(picker.matches(), [0]);
             press(&mut picker, KeyCode::Enter);
             assert_eq!(picker.take_selection().as_deref(), Some("first/opaque-id"));
+        }
+    }
+
+    #[test]
+    fn duplicate_model_names_show_alias_ids_only_within_the_same_provider() {
+        for (width, height) in [(80, 24), (120, 40)] {
+            let mut picker = picker_with(
+                vec![
+                    (
+                        "p",
+                        Some("p"),
+                        vec![
+                            "alias-a", "alias-b", "alias-c", "alias-d", "unique", "raw-id",
+                        ],
+                    ),
+                    ("q", Some("q"), vec!["alias-e"]),
+                ],
+                &[],
+            );
+            for source in &mut picker.sources {
+                if let Fetch::Loaded(entries) = &mut source.fetch {
+                    for entry in entries {
+                        entry.name = match entry.id.as_str() {
+                            "unique" => Some("Unique Chat".into()),
+                            "raw-id" => None,
+                            _ => Some("Shared Chat (provisioned)".into()),
+                        };
+                    }
+                }
+            }
+            picker.rebuild();
+            let area = RRect::new(0, 0, width, height);
+            let mut buf = Buffer::empty(area);
+            picker.render(area, &mut buf);
+            let text: String = buf.content().iter().map(|cell| cell.symbol()).collect();
+            for id in ["alias-a", "alias-b", "alias-c", "alias-d"] {
+                assert!(text.contains(&format!("Shared Chat (provisioned) ({id})")));
+            }
+            assert!(text.contains("Unique Chat"));
+            assert!(!text.contains("Unique Chat (unique)"));
+            assert!(text.contains("raw-id"));
+            assert!(!text.contains("raw-id (raw-id)"));
+            assert!(!text.contains("Shared Chat (provisioned) (alias-e)"));
+
+            picker.paste("p alias-b");
+            assert_eq!(picker.matches(), [1]);
+            let mut buf = Buffer::empty(area);
+            picker.render(area, &mut buf);
+            let text: String = buf.content().iter().map(|cell| cell.symbol()).collect();
+            assert!(text.contains("Shared Chat (provisioned) (alias-b)"));
+            press(&mut picker, KeyCode::Enter);
+            assert_eq!(picker.take_selection().as_deref(), Some("p/alias-b"));
         }
     }
 

@@ -8,6 +8,7 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 ### Fixed
 - Provider setup fields show a visible, horizontally scrolling cursor and support cursor-key editing, full-key Ctrl+V/Shift+Insert paste and right-click paste.
 - Model selection and the status bar use provider-reported display names across provider families, falling back to IDs when no name is supplied. Filtering still accepts IDs, and API requests/configuration keep the original IDs.
+- Model list rows with duplicate display names on the same provider append the model ID in parentheses so aliases can be distinguished.
 
 ## [0.45.0]
 ### Added

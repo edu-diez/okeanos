@@ -978,6 +978,7 @@ impl ConfigModal {
             )),
             ModelList::Loaded(entries) => {
                 let matches = self.filtered_models();
+                let labels = super::model_picker::model_list_labels(entries);
                 let text = if matches.is_empty() {
                     format!(
                         "{} models, none match. Enter uses what you typed.",
@@ -1004,11 +1005,7 @@ impl ConfigModal {
                         self.theme.style(SemanticRole::CanvasFg)
                     };
                     list_rows.push(Line::from(vec![Span::styled(
-                        format!(
-                            "{}{}",
-                            if selected { "▸ " } else { "  " },
-                            entries[i].display_name()
-                        ),
+                        format!("{}{}", if selected { "▸ " } else { "  " }, labels[i]),
                         style,
                     )]));
                 }
@@ -1828,6 +1825,42 @@ mod tests {
         modal.render(area, &mut buf);
         let text: String = buf.content().iter().map(|cell| cell.symbol()).collect();
         assert!(text.contains("Friendly Model (free)"));
+    }
+
+    #[test]
+    fn setup_duplicate_model_names_keep_alias_ids_visible_after_filtering() {
+        use crossterm::event::KeyCode;
+        for (width, height) in [(80, 24), (120, 40)] {
+            let mut modal = loaded_modal(&["alias-a", "alias-b", "alias-c", "alias-d", "unique"]);
+            if let ModelList::Loaded(entries) = &mut modal.models {
+                for entry in entries {
+                    entry.name = Some(if entry.id == "unique" {
+                        "Unique Chat".into()
+                    } else {
+                        "Shared Chat (provisioned)".into()
+                    });
+                }
+            }
+            let area = RRect::new(0, 0, width, height);
+            let mut buf = Buffer::empty(area);
+            modal.render(area, &mut buf);
+            let text: String = buf.content().iter().map(|cell| cell.symbol()).collect();
+            for id in ["alias-a", "alias-b", "alias-c", "alias-d"] {
+                assert!(text.contains(&format!("Shared Chat (provisioned) ({id})")));
+            }
+            assert!(text.contains("Unique Chat"));
+            assert!(!text.contains("Unique Chat (unique)"));
+
+            modal.paste("alias-c");
+            assert_eq!(modal.filtered_models(), [2]);
+            let mut buf = Buffer::empty(area);
+            modal.render(area, &mut buf);
+            let text: String = buf.content().iter().map(|cell| cell.symbol()).collect();
+            assert!(text.contains("Shared Chat (provisioned) (alias-c)"));
+            press(&mut modal, KeyCode::Down);
+            press(&mut modal, KeyCode::Enter);
+            assert_eq!(modal.form.model, "alias-c");
+        }
     }
 
     #[test]
