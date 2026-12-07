@@ -265,6 +265,9 @@ pub struct Status {
     #[serde(default)]
     pub cache_read_tokens: u64,
     pub tokens_out: u64,
+    /// Estimated tokens in the current request context, not cumulative session usage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ContextUsage>,
     pub cost_usd: f64,
     pub elapsed_ms: u64,
     pub retries: u32,
@@ -274,14 +277,30 @@ pub struct Status {
     pub mcp: Option<McpSummary>,
 }
 
-/// MCP server availability shown in the status bar.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContextUsage {
+    pub used_tokens: usize,
+    pub cap_tokens: usize,
+}
+
+/// MCP server availability shown in the status bar.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct McpSummary {
     /// Enabled servers in the resolved config.
     pub servers: u32,
     /// Servers whose tools are available (connected or loaded from cache).
     pub active: u32,
     /// Tools discovered across all servers.
+    pub tools: u32,
+    /// Enabled server names and their available tool counts; never credentials or commands.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enabled_servers: Vec<McpServerInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct McpServerInfo {
+    pub name: String,
+    /// Tools available from a live connection or the discovery cache.
     pub tools: u32,
 }
 

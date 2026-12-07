@@ -200,8 +200,17 @@ impl<M: Model + 'static> ReactLoop<M> {
         self.emit_event(Event::SubAgentError(event));
     }
 
-    /// Emit a status event.
-    pub(super) async fn emit_status(&mut self) {
+    /// Publish current status, including before the first user turn.
+    pub async fn emit_status(&mut self) {
+        let status = self.status_snapshot();
+        self.emit_event(Event::Status(status));
+    }
+
+    pub(super) fn status_snapshot(&self) -> crate::events::Status {
+        let context = self.context_breakdown();
+        if let Some(snapshot) = &self.context_snapshot {
+            *snapshot.write().unwrap_or_else(|e| e.into_inner()) = context.clone();
+        }
         let cost_usd = if let Some(tracker) = &self.cost_tracker {
             tracker.spent_usd()
         } else {
@@ -216,20 +225,23 @@ impl<M: Model + 'static> ReactLoop<M> {
             self.conversation.estimated_tokens() as u64
         };
 
-        let status = self.reasoning_control.update_status(crate::events::Status {
+        self.reasoning_control.update_status(crate::events::Status {
             model: self.model.model_id().to_string(),
             provider_configured: !self.model.model_id().is_empty(),
             tokens_in,
             cache_read_tokens: self.cache_read_tokens_total,
             tokens_out: self.tokens_out_total,
+            context: Some(crate::events::ContextUsage {
+                used_tokens: context.total_tokens,
+                cap_tokens: context.context_cap_tokens,
+            }),
             cost_usd,
             elapsed_ms: self.start_time.elapsed().as_millis() as u64,
             retries: self.retries,
             mode: self.policy.mode().as_str().to_string(),
-            mcp: self.mcp_summary,
+            mcp: self.mcp_summary.clone(),
             reasoning: None,
-        });
-        self.emit_event(Event::Status(status));
+        })
     }
 
     /// Emit an error event to the event stream.

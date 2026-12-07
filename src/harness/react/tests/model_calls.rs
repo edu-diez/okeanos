@@ -48,6 +48,11 @@ async fn second_mock_model_call_reports_cached_tokens_in_status() {
         _ => None,
     });
     assert_eq!(status.unwrap().cache_read_tokens, 40);
+    assert_eq!(
+        status.unwrap().context.unwrap().used_tokens,
+        loop_.context_breakdown().total_tokens,
+        "status includes the completed answer, not the previous request or cumulative usage"
+    );
     let calls: Vec<_> = received
         .iter()
         .filter_map(|event| match event {

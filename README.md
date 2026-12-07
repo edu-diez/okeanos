@@ -84,7 +84,7 @@ cd okeanos
 cargo install --path . --features "rpc mcp otel markdown"
 ```
 
-Without `--features`, only the defaults (`tui`, `config-file`) are built.
+Without `--features`, only the defaults (`tui`, `config-file`, `markdown`) are built.
 
 ## Quick start
 

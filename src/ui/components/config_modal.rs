@@ -146,6 +146,7 @@ pub struct ConfigModal {
     form: ConfigFormData,
     provider_selected: usize, // index into ProviderKind::all()
     api_key_masked: bool,
+    cursor: usize,
     /// Why the last save failed, shown on the confirm step.
     error: Option<String>,
     result_tx: Option<tokio::sync::mpsc::Sender<ConfigModalResult>>,
@@ -219,6 +220,7 @@ impl ConfigModal {
             form: ConfigFormData::default(),
             provider_selected: 0,
             api_key_masked: true,
+            cursor: 0,
             error: None,
             result_tx: None,
             inner_area: std::cell::Cell::new(RRect::default()),
@@ -294,7 +296,10 @@ impl ConfigModal {
     fn filtered_models(&self) -> Vec<usize> {
         match &self.models {
             ModelList::Loaded(entries) => {
-                let ids: Vec<String> = entries.iter().map(|entry| entry.id.clone()).collect();
+                let ids: Vec<String> = entries
+                    .iter()
+                    .map(|entry| format!("{} {}", entry.display_name(), entry.id))
+                    .collect();
                 crate::model::list::filter_models(&ids, &self.form.model)
             }
             _ => Vec::new(),
@@ -342,6 +347,7 @@ impl ConfigModal {
             && let Some(&i) = self.filtered_models().get(h)
         {
             self.form.model = entries[i].id.clone();
+            self.cursor = self.form.model.chars().count();
         }
         self.model_highlight = None;
     }
@@ -369,6 +375,7 @@ impl ConfigModal {
         self.form = ConfigFormData::default();
         self.provider_selected = 0;
         self.api_key_masked = true;
+        self.cursor = 0;
         self.error = None;
         self.models = ModelList::Idle;
         self.models_rx = None;
@@ -394,6 +401,38 @@ impl ConfigModal {
     /// Get current step.
     pub fn step(&self) -> ConfigStep {
         self.step
+    }
+
+    pub fn handle_key_with_clipboard(
+        &mut self,
+        key: crossterm::event::KeyEvent,
+        clipboard: &mut crate::ui::clipboard::Clipboard,
+    ) -> bool {
+        if self.visible && crate::ui::clipboard::is_paste_key(key) {
+            if let Some(text) = clipboard.get_text() {
+                self.paste(&text);
+            }
+            return true;
+        }
+        self.handle_key(key)
+    }
+
+    pub fn handle_mouse_with_clipboard(
+        &mut self,
+        mouse: crossterm::event::MouseEvent,
+        clipboard: &mut crate::ui::clipboard::Clipboard,
+    ) -> bool {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        if self.visible && mouse.kind == MouseEventKind::Down(MouseButton::Right) {
+            let inner = self.inner_area.get();
+            if super::rect_contains(inner, mouse.column, mouse.row)
+                && let Some(text) = clipboard.get_text()
+            {
+                self.paste(&text);
+            }
+            return true;
+        }
+        self.handle_mouse(mouse)
     }
 
     /// Handle keyboard input. Returns true if the key was handled.
@@ -445,8 +484,12 @@ impl ConfigModal {
         // Field-specific input handling
         match self.step {
             ConfigStep::Provider => self.handle_provider_key(key),
-            ConfigStep::BaseUrl => Self::handle_text_input(key, &mut self.form.base_url),
-            ConfigStep::ApiKey => Self::handle_text_input(key, &mut self.form.api_key),
+            ConfigStep::BaseUrl => {
+                Self::handle_text_input(key, &mut self.form.base_url, &mut self.cursor)
+            }
+            ConfigStep::ApiKey => {
+                Self::handle_text_input(key, &mut self.form.api_key, &mut self.cursor)
+            }
             ConfigStep::Model => self.handle_model_key(key),
             ConfigStep::Confirm => false, // no text input on confirm
         }
@@ -467,7 +510,7 @@ impl ConfigModal {
             }
             _ if key.modifiers.contains(KeyModifiers::CONTROL) => return false,
             _ => {
-                let handled = Self::handle_text_input(key, &mut self.form.model);
+                let handled = Self::handle_text_input(key, &mut self.form.model, &mut self.cursor);
                 if handled {
                     self.model_highlight = None;
                 }
@@ -507,27 +550,74 @@ impl ConfigModal {
             return;
         }
         let clean: String = text.trim().chars().filter(|c| !c.is_control()).collect();
-        match self.step {
-            ConfigStep::BaseUrl => self.form.base_url.push_str(&clean),
-            ConfigStep::ApiKey => self.form.api_key.push_str(&clean),
-            ConfigStep::Model => {
-                self.form.model.push_str(&clean);
-                self.model_highlight = None;
-            }
-            ConfigStep::Provider | ConfigStep::Confirm => {}
-        }
+        let text = match self.step {
+            ConfigStep::BaseUrl => &mut self.form.base_url,
+            ConfigStep::ApiKey => &mut self.form.api_key,
+            ConfigStep::Model => &mut self.form.model,
+            ConfigStep::Provider | ConfigStep::Confirm => return,
+        };
+        self.cursor = self.cursor.min(text.chars().count());
+        let byte = text
+            .char_indices()
+            .nth(self.cursor)
+            .map_or(text.len(), |(i, _)| i);
+        text.insert_str(byte, &clean);
+        self.cursor += clean.chars().count();
+        self.model_highlight = None;
     }
 
     /// Handle text input for a single field (static to avoid borrow conflicts with &mut self).
-    fn handle_text_input(key: crossterm::event::KeyEvent, text: &mut String) -> bool {
-        use crossterm::event::KeyCode;
+    fn handle_text_input(
+        key: crossterm::event::KeyEvent,
+        text: &mut String,
+        cursor: &mut usize,
+    ) -> bool {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        if key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            return false;
+        }
+        *cursor = (*cursor).min(text.chars().count());
+        let byte = text
+            .char_indices()
+            .nth(*cursor)
+            .map_or(text.len(), |(i, _)| i);
         match key.code {
             KeyCode::Backspace => {
-                text.pop();
+                if *cursor > 0 {
+                    let previous = text.char_indices().nth(*cursor - 1).unwrap().0;
+                    text.replace_range(previous..byte, "");
+                    *cursor -= 1;
+                }
                 true
             }
-            KeyCode::Char(c) => {
-                text.push(c);
+            KeyCode::Delete => {
+                if byte < text.len() {
+                    text.remove(byte);
+                }
+                true
+            }
+            KeyCode::Left => {
+                *cursor = cursor.saturating_sub(1);
+                true
+            }
+            KeyCode::Right => {
+                *cursor = (*cursor + 1).min(text.chars().count());
+                true
+            }
+            KeyCode::Home => {
+                *cursor = 0;
+                true
+            }
+            KeyCode::End => {
+                *cursor = text.chars().count();
+                true
+            }
+            KeyCode::Char(c) if !c.is_control() => {
+                text.insert(byte, c);
+                *cursor += 1;
                 true
             }
             _ => false,
@@ -552,6 +642,7 @@ impl ConfigModal {
             ConfigStep::Confirm => ConfigStep::Confirm,
         };
         self.error = None;
+        self.reset_cursor();
         if self.step == ConfigStep::Model {
             self.start_model_fetch(false);
         }
@@ -567,7 +658,17 @@ impl ConfigModal {
             ConfigStep::Confirm => ConfigStep::Model,
         };
         self.error = None;
+        self.reset_cursor();
         self.emit_step_event();
+    }
+
+    fn reset_cursor(&mut self) {
+        self.cursor = match self.step {
+            ConfigStep::BaseUrl => self.form.base_url.chars().count(),
+            ConfigStep::ApiKey => self.form.api_key.chars().count(),
+            ConfigStep::Model => self.form.model.chars().count(),
+            _ => 0,
+        };
     }
 
     fn next_field(&mut self) {
@@ -705,22 +806,14 @@ impl ConfigModal {
         let mut lines: Vec<Line> = Vec::new();
 
         // Hint line
-        lines.push(Line::from(vec![
-            Span::styled(
-                "Tab: next field · ",
-                self.theme.style(SemanticRole::CanvasMuted),
-            ),
-            Span::styled("Esc: back · ", self.theme.style(SemanticRole::CanvasMuted)),
-            Span::styled(
-                "Enter: next / save",
-                self.theme.style(SemanticRole::CanvasMuted),
-            ),
-            Span::styled(
-                "   Ctrl+C: abort",
-                self.theme.style(SemanticRole::CanvasMuted),
-            ),
-        ]));
-        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Enter: next/save · Esc: back · Ctrl+C: abort",
+            self.theme.style(SemanticRole::CanvasMuted),
+        )));
+        lines.push(Line::from(Span::styled(
+            "Ctrl+V / right click: paste",
+            self.theme.style(SemanticRole::CanvasMuted),
+        )));
 
         match self.step {
             ConfigStep::Provider => self.render_provider_step(&mut lines),
@@ -773,6 +866,40 @@ impl ConfigModal {
         )]));
     }
 
+    fn render_text_field(&self, text: &str, masked: bool) -> Line<'static> {
+        use unicode_width::UnicodeWidthChar;
+        let chars: Vec<char> = text.chars().map(|c| if masked { '*' } else { c }).collect();
+        let cursor = self.cursor.min(chars.len());
+        let available = self.inner_area.get().width.saturating_sub(4) as usize;
+        let mut start = cursor;
+        let mut width = 0;
+        while start > 0 {
+            let next = chars[start - 1].width().unwrap_or(0);
+            if width + next > available {
+                break;
+            }
+            width += next;
+            start -= 1;
+        }
+        let style = self.theme.style(SemanticRole::CanvasFg);
+        Line::from(vec![
+            Span::styled(
+                format!("> {}", chars[start..cursor].iter().collect::<String>()),
+                style,
+            ),
+            Span::styled(
+                chars.get(cursor).copied().unwrap_or(' ').to_string(),
+                style.add_modifier(Modifier::REVERSED),
+            ),
+            Span::styled(
+                chars[cursor.saturating_add(1).min(chars.len())..]
+                    .iter()
+                    .collect::<String>(),
+                style,
+            ),
+        ])
+    }
+
     fn render_base_url_step(&self, lines: &mut Vec<Line>) {
         lines.push(Line::from(vec![Span::styled(
             "Base URL:",
@@ -781,10 +908,7 @@ impl ConfigModal {
                 .add_modifier(Modifier::BOLD),
         )]));
         lines.push(Line::from(""));
-        lines.push(Line::from(vec![Span::styled(
-            format!("> {}", self.form.base_url),
-            self.theme.style(SemanticRole::CanvasFg),
-        )]));
+        lines.push(self.render_text_field(&self.form.base_url, false));
         if self.form.base_url.is_empty() {
             lines.push(Line::from(vec![Span::styled(
                 "  (default: https://openrouter.ai/api/v1)",
@@ -820,15 +944,7 @@ impl ConfigModal {
                     .add_modifier(Modifier::BOLD),
             )]));
             lines.push(Line::from(""));
-            let display = if self.api_key_masked {
-                "*".repeat(self.form.api_key.chars().count())
-            } else {
-                self.form.api_key.clone()
-            };
-            lines.push(Line::from(vec![Span::styled(
-                format!("> {display}"),
-                self.theme.style(SemanticRole::CanvasFg),
-            )]));
+            lines.push(self.render_text_field(&self.form.api_key, self.api_key_masked));
             lines.push(Line::from(vec![Span::styled(
                 "  (toggle masking not yet implemented; use {env:VAR} or {file:path} for secrets)",
                 self.theme.style(SemanticRole::CanvasMuted),
@@ -849,10 +965,7 @@ impl ConfigModal {
                 .add_modifier(Modifier::BOLD),
         )]));
         lines.push(Line::from(""));
-        lines.push(Line::from(vec![Span::styled(
-            format!("> {}", self.form.model),
-            self.theme.style(SemanticRole::CanvasFg),
-        )]));
+        lines.push(self.render_text_field(&self.form.model, false));
 
         let muted = self.theme.style(SemanticRole::CanvasMuted);
         let mut list_rows = Vec::new();
@@ -865,6 +978,7 @@ impl ConfigModal {
             )),
             ModelList::Loaded(entries) => {
                 let matches = self.filtered_models();
+                let labels = super::model_picker::model_list_labels(entries);
                 let text = if matches.is_empty() {
                     format!(
                         "{} models, none match. Enter uses what you typed.",
@@ -891,7 +1005,7 @@ impl ConfigModal {
                         self.theme.style(SemanticRole::CanvasFg)
                     };
                     list_rows.push(Line::from(vec![Span::styled(
-                        format!("{}{}", if selected { "▸ " } else { "  " }, entries[i].id),
+                        format!("{}{}", if selected { "▸ " } else { "  " }, labels[i]),
                         style,
                     )]));
                 }
@@ -958,7 +1072,13 @@ impl ConfigModal {
                     "***set***".to_string()
                 },
             ),
-            ("Model", self.form.model.clone()),
+            (
+                "Model",
+                self.selected_listing().map_or_else(
+                    || self.form.model.clone(),
+                    |entry| entry.display_name().to_string(),
+                ),
+            ),
         ];
 
         for (label, value) in fields {
@@ -1575,6 +1695,172 @@ mod tests {
         modal.next_step(); // ApiKey
         modal.paste("sk-abc\n");
         assert_eq!(modal.form.api_key, "sk-abc");
+    }
+
+    #[test]
+    fn clipboard_shortcuts_and_right_click_paste_the_entire_key_without_advancing() {
+        use crate::ui::clipboard::Clipboard;
+        use crate::ui::components::test_util::mouse;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
+        let mut modal = ConfigModal::new(test_theme());
+        modal.show();
+        let mut clipboard = Clipboard::in_memory();
+        clipboard.set_text(" https://example.com/v1\r\n").unwrap();
+        modal.next_step();
+        modal.form.base_url.clear();
+        modal.handle_key_with_clipboard(
+            KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL),
+            &mut clipboard,
+        );
+        assert_eq!(modal.form.base_url, "https://example.com/v1");
+        assert_eq!(modal.step(), ConfigStep::BaseUrl);
+        modal.next_step();
+        let key = format!("sk-test-{}", "x".repeat(120));
+        clipboard.set_text(&format!("{key}\r\n")).unwrap();
+        for code in [KeyCode::Char('v'), KeyCode::Insert] {
+            modal.form.api_key.clear();
+            modal.handle_key_with_clipboard(
+                KeyEvent::new(
+                    code,
+                    if code == KeyCode::Insert {
+                        KeyModifiers::SHIFT
+                    } else {
+                        KeyModifiers::CONTROL
+                    },
+                ),
+                &mut clipboard,
+            );
+            assert_eq!(modal.form.api_key, key);
+            assert_eq!(modal.step(), ConfigStep::ApiKey);
+        }
+        let area = RRect::new(0, 0, 80, 24);
+        modal.render(area, &mut Buffer::empty(area));
+        let inner = modal.inner_area.get();
+        modal.form.api_key.clear();
+        modal.handle_mouse_with_clipboard(
+            mouse(
+                MouseEventKind::Down(MouseButton::Right),
+                inner.x + 3,
+                inner.y + 4,
+            ),
+            &mut clipboard,
+        );
+        assert_eq!(modal.form.api_key, key);
+        assert_eq!(modal.step(), ConfigStep::ApiKey);
+        modal.handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::CONTROL));
+        assert_eq!(
+            modal.form.api_key, key,
+            "control shortcuts must not insert letters"
+        );
+    }
+
+    #[test]
+    fn setup_cursor_stays_visible_for_empty_and_long_masked_fields_at_both_sizes() {
+        for (width, height) in [(80, 24), (120, 40)] {
+            let mut modal = ConfigModal::new(test_theme());
+            modal.show();
+            modal.next_step();
+            for step in [ConfigStep::BaseUrl, ConfigStep::ApiKey, ConfigStep::Model] {
+                modal.step = step;
+                if step == ConfigStep::ApiKey {
+                    modal.form.api_key = "sk-test-do-not-display".repeat(10);
+                }
+                modal.reset_cursor();
+                let area = RRect::new(0, 0, width, height);
+                let mut buf = Buffer::empty(area);
+                modal.render(area, &mut buf);
+                let inner = modal.inner_area.get();
+                let row = inner.y + 4;
+                let cursor_cells: Vec<_> = (inner.x..inner.right())
+                    .filter(|&x| buf[(x, row)].modifier.contains(Modifier::REVERSED))
+                    .collect();
+                assert_eq!(cursor_cells.len(), 1, "{step:?} at {width}x{height}");
+                assert_eq!(buf[(cursor_cells[0], row)].symbol(), " ");
+                let text: String = (inner.x..inner.right())
+                    .map(|x| buf[(x, row)].symbol())
+                    .collect();
+                if step == ConfigStep::ApiKey {
+                    assert!(text.contains("*****"));
+                    assert!(!text.contains("sk-test"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn setup_fields_edit_and_paste_at_the_unicode_cursor() {
+        use crossterm::event::KeyCode;
+        let mut modal = ConfigModal::new(test_theme());
+        modal.show();
+        modal.step = ConfigStep::ApiKey;
+        modal.paste("aéz");
+        press(&mut modal, KeyCode::Left);
+        press(&mut modal, KeyCode::Backspace);
+        modal.paste("XY");
+        assert_eq!(modal.form.api_key, "aXYz");
+        press(&mut modal, KeyCode::Home);
+        press(&mut modal, KeyCode::Delete);
+        press(&mut modal, KeyCode::Right);
+        press(&mut modal, KeyCode::Char('!'));
+        assert_eq!(modal.form.api_key, "X!Yz");
+        press(&mut modal, KeyCode::End);
+        press(&mut modal, KeyCode::Char('?'));
+        assert_eq!(modal.form.api_key, "X!Yz?");
+    }
+
+    #[test]
+    fn setup_filters_display_names_and_selects_original_ids() {
+        use crossterm::event::KeyCode;
+        let mut modal = loaded_modal(&["vendor/opaque-id:free"]);
+        if let ModelList::Loaded(entries) = &mut modal.models {
+            entries[0].name = Some("Friendly Model (free)".into());
+        }
+        modal.paste("friendly free");
+        assert_eq!(modal.filtered_models(), [0]);
+        press(&mut modal, KeyCode::Down);
+        press(&mut modal, KeyCode::Enter);
+        assert_eq!(modal.form.model, "vendor/opaque-id:free");
+        let area = RRect::new(0, 0, 80, 24);
+        let mut buf = Buffer::empty(area);
+        modal.render(area, &mut buf);
+        let text: String = buf.content().iter().map(|cell| cell.symbol()).collect();
+        assert!(text.contains("Friendly Model (free)"));
+    }
+
+    #[test]
+    fn setup_duplicate_model_names_keep_alias_ids_visible_after_filtering() {
+        use crossterm::event::KeyCode;
+        for (width, height) in [(80, 24), (120, 40)] {
+            let mut modal = loaded_modal(&["alias-a", "alias-b", "alias-c", "alias-d", "unique"]);
+            if let ModelList::Loaded(entries) = &mut modal.models {
+                for entry in entries {
+                    entry.name = Some(if entry.id == "unique" {
+                        "Unique Chat".into()
+                    } else {
+                        "Shared Chat (provisioned)".into()
+                    });
+                }
+            }
+            let area = RRect::new(0, 0, width, height);
+            let mut buf = Buffer::empty(area);
+            modal.render(area, &mut buf);
+            let text: String = buf.content().iter().map(|cell| cell.symbol()).collect();
+            for id in ["alias-a", "alias-b", "alias-c", "alias-d"] {
+                assert!(text.contains(&format!("Shared Chat (provisioned) ({id})")));
+            }
+            assert!(text.contains("Unique Chat"));
+            assert!(!text.contains("Unique Chat (unique)"));
+
+            modal.paste("alias-c");
+            assert_eq!(modal.filtered_models(), [2]);
+            let mut buf = Buffer::empty(area);
+            modal.render(area, &mut buf);
+            let text: String = buf.content().iter().map(|cell| cell.symbol()).collect();
+            assert!(text.contains("Shared Chat (provisioned) (alias-c)"));
+            press(&mut modal, KeyCode::Down);
+            press(&mut modal, KeyCode::Enter);
+            assert_eq!(modal.form.model, "alias-c");
+        }
     }
 
     #[test]

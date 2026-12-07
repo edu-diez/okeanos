@@ -44,6 +44,7 @@ How okeanos is structured: subsystems, data flow, boundaries and dependency rule
 - **Tool execution owns:** Streaming output capture, timeout enforcement, cancellation signal handling (SIGTERM→grace→SIGKILL), drain-after-exit; no tool execution blocks the ReAct loop indefinitely.
 - **Cost budget owns:** Session cost cap enforcement (USD), per-turn soft warnings, fail-closed on unknown pricing; refuses new tool calls exceeding cap, lets in-flight work finish.
 - **Tool owns:** Its own JSON schema, argument validation, execution, and result shaping. The permission layer wraps tool execution; tools do not bypass it.
+- **Process arguments:** `run.command` is one executable name or unquoted path (including paths with spaces); `run.args` supplies separate literal arguments. The tool schema teaches this format and requires an explicit shell for shell syntax. Foreground and background spawn failures retain the OS error and, for not-found errors, return corrective argument/shell examples plus PATH/CWD guidance. Commands are never implicitly split or shell-wrapped, so retries pass through the normal permission boundary.
 - **Permission layer owns:** The allow-list and approval decisions. No tool executes a write/delete/network operation without policy approval.
 - **Session log owns:** Append-only durability. It is write-only after creation; snapshots reference log positions.
 - **Snapshot store owns:** Git object writes via gix; undo/redo cursor. It never mutates the working tree outside policy-approved operations.
@@ -59,7 +60,7 @@ How okeanos is structured: subsystems, data flow, boundaries and dependency rule
 - `ApprovalRequest` / `Approval` (id, tool, args, decision)
 - `Question` / `Answer` (id, question, options, allow_free_text / status, answer, option) — the `ask` tool's pause/resume pair, mirroring approvals
 - `Todo` (id, title, done)
-- `Status` (model, tokens_in, cache_read_tokens, tokens_out, cost, elapsed, retries, mode)
+- `Status` (model, tokens_in, cache_read_tokens, tokens_out, estimated context used/cap, cost, elapsed, retries, mode, MCP availability and enabled-server names/tool counts)
 - `Config` (model, provider, context_cap, max_iterations, max_elapsed_sec (per turn, no limit unless set), allow_list)
 - `ModelCapabilities` (tool_calling, structured_output, thinking, max_context, max_output, temperature_supported, tier)
 - `Tier` (small / frontier) — selects prompt template, tool subset, generation params
@@ -373,7 +374,9 @@ Requirement: FR-84 in [product-spec.md](design/product-spec.md); milestone notes
 | Runtime switch | `switch_model` in `src/modes/interactive.rs` uses the required-capability resolver; the picker (`src/ui/components/model_picker.rs`) excludes non-chat entries and refreshes the cache |
 | Prices | `ConfiguredPricingProvider` in `src/wiring.rs` overlays provider-specific listing prices above catalog prices and below `[models."<id>"]` rates |
 
-The harness `lib` still never depends on `ui`, `headless` or `cli`, and no dependency is added. A gateway with unusual field names is handled by `listing_fields`, so it needs a config edit and no code. Listings are untrusted: invalid integers, booleans and prices remain unknown, and an output limit larger than context is discarded. Startup uses cached data first, schedules stale refreshes in the background, and makes at most one bounded fetch for an uncached selected model whose required capabilities are missing.
+The harness `lib` still never depends on `ui`, `headless` or `cli`, and no dependency is added. A gateway with unusual field names is handled by `listing_fields`, so it needs a config edit and no code. Listings are untrusted: invalid integers, booleans and prices remain unknown, and an output limit larger than context is discarded. Startup uses cached data first, schedules missing/stale listings in the background, and makes at most one bounded fetch for an uncached selected model whose required capabilities are missing (without a duplicate background request).
+
+`ListedModel.name` retains an optional display label independently of `id`: common `display_name`/`displayName` aliases, Anthropic `display_name`, Google `displayName` (never its resource `name`), and OpenAI-compatible `name`. Custom paths use `listing_fields.display_name`. Empty/non-string names stay unknown and control characters are removed. Old cache files without names still deserialize. The TUI resolves status labels using its configured model selection (including any named-provider prefix), since `status.model` carries the wire ID. Labels come from the selected provider's cache, never another provider with a matching ID; JSON status and model routing remain ID-based. Visual and editing behavior is specified in tui-design.md §5.
 
 ## Security model
 
@@ -449,7 +452,7 @@ The harness `lib` still never depends on `ui`, `headless` or `cli`, and no depen
 - **No C dependencies** in the primary tree: avoid git2, openssl, rapidjson. Build with `--target x86_64-unknown-linux-musl` for full static.
 - **Platform process-control crates (M29):** `nix` (`signal`, Unix-only target dependency) for process-group signalling and `windows-sys` (Windows-only target dependency, features `Win32_Foundation`/`Security`/`System_IO`/`System_JobObjects`/`System_Threading`) for Job Objects. Both are raw-binding crates with no C code; neither is compiled on the other platform. tokio additionally enables `io-util` and `sync`.
 - **TUI input crates (`tui` feature):** `arboard` (`default-features = false`, so no image support) for the system clipboard in the input composer, and `unicode-width` (0.1, the version ratatui 0.28 uses) to map mouse columns to text columns. `arboard` is pure Rust on all targets (Win32 via `clipboard-win`, `objc2` on macOS, `x11rb` on Linux; no Wayland feature), so musl static builds stay C-free. Both are used only from `src/ui/`.
-- **Feature flags:** `tui` and `config-file` (default; `tui` also enables `toml` for theme files, and the `okeanos` binary requires `config-file`); `rpc` (jsonrpsee HTTP/WebSocket), `mcp` (MCP client), `otel` (OTLP export), `markdown` (pulldown-cmark + syntect rendering), `mock-provider` (test-only MockModel), `simd-json` (performance opt).
+- **Feature flags:** `tui`, `config-file` and `markdown` (default; `tui` also enables `toml` for theme files, and the `okeanos` binary requires `config-file`); `rpc` (jsonrpsee HTTP/WebSocket), `mcp` (MCP client), `otel` (OTLP export), `markdown` (pulldown-cmark + syntect rendering, with process-wide cached syntax/theme definitions), `mock-provider` (test-only MockModel), `simd-json` (performance opt). Builds without `markdown` retain literal assistant text.
 - **Config crate rule:** `toml` is added only for config parsing; it sits in the CLI/config layer, never in the harness `lib`.
 - **Layering rule:** `src/lib` (harness) depends only on model/tool/perm/context/session/snapshot/events — never on `ui`, `headless`, or `cli`. UI and headless depend on the harness, not vice versa. Sub-agent delegation (`src/harness/subagent.rs`) is part of the harness lib; it uses `ReactLoop`, `ToolRegistry`, `Policy`, `CostTracker`, `Conversation`, `SnapshotStore` — all harness-internal.
 - **No circular dependencies** between subsystems.

@@ -139,7 +139,12 @@ pub(crate) fn wrap_line<'a>(
                     continue; // no leading blanks on continuation rows
                 }
                 if used + word_w <= width {
-                    push(&mut rows, &mut used, token, style);
+                    let text = if used + token.width() > width {
+                        token.trim_end_matches(' ')
+                    } else {
+                        token
+                    };
+                    push(&mut rows, &mut used, text, style);
                     continue;
                 }
                 // Longer than a whole row: split it by characters.
@@ -206,6 +211,7 @@ impl ListHits {
 
     /// Like [`record`](Self::record) for a list scrolled by whole rows: `scroll` rows of
     /// the stacked items are above `area`, so the first visible item may be cut at the top.
+    /// Zero-height items have no hit region, but retain their item index.
     pub fn record_scrolled(
         &mut self,
         area: ratatui::layout::Rect,
@@ -217,7 +223,6 @@ impl ListHits {
         let end = scroll + area.height as usize;
         let mut start = 0;
         for (idx, height) in heights.into_iter().enumerate() {
-            let height = height.max(1);
             let (from, to) = (start.max(scroll), (start + height).min(end));
             if from < to {
                 self.rows.push((

@@ -4,6 +4,22 @@ All notable changes to okeanos are documented here. The format follows [Keep a C
 
 Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](docs/roadmap.md).
 
+## [Unreleased]
+
+## [0.46.0]
+### Changed
+- The status bar shows the active model before the first prompt, followed by estimated context usage and cost without labels. Context includes a percentage and cost uses two decimal places. Default permissions are hidden, and the MCP chip opens an enabled-server details popup (also available with `/mcp`).
+- The TUI hides the sidebar on narrow/minimum screens and keeps a slim, non-overlapping right rail on wider screens, including short terminals.
+- Consecutive read/grep/glob calls collapse into expandable activity groups with running/failure counts. Conversation and sidebar text use regular weight, role labels no longer have filled backgrounds, and only the pointer's current conversation row is highlighted.
+- The conversation shows `[assistant]` once per response instead of repeating it between thinking, tool calls, and answer text.
+### Fixed
+- `run` now teaches models to pass executable names and arguments separately, and returns corrective examples for not-found errors instead of leaving models to repeat full command lines as executable names. Shell execution remains explicit and approval-gated.
+- Conversation roles have separate bracketed headers and consistently indented bodies. Markdown renders during streaming and in default builds, with readable tables, complete bullet/numbered lists, paragraph spacing and inline code without literal backticks. Source links expose each destination instead of ambiguous label-only underlines.
+- Conversation content no longer renders underneath the todos, FleetView and logs panels.
+- Provider setup fields show a visible, horizontally scrolling cursor and support cursor-key editing, full-key Ctrl+V/Shift+Insert paste and right-click paste.
+- Model selection and the status bar use provider-reported display names across provider families, falling back to IDs when no name is supplied. Filtering still accepts IDs, and API requests/configuration keep the original IDs.
+- Model list rows with duplicate display names on the same provider append the model ID in parentheses so aliases can be distinguished.
+
 ## [0.45.0]
 ### Added
 - M54: model listings retain provider-reported capabilities and prices, with configurable field paths for OpenAI-compatible gateways. `/model` can switch to models described by their listing, and missing context/tool capabilities fail closed. Provider listings are cached per base URL with background refresh and a bounded startup fetch when required.

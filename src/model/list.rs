@@ -22,6 +22,8 @@ static CACHE_TEMP_ID: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ListedModel {
     pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
     pub context: Option<usize>,
     pub max_output: Option<usize>,
     pub tool_calling: Option<bool>,
@@ -31,6 +33,15 @@ pub struct ListedModel {
     pub output_per_million: Option<f64>,
     pub cache_read_per_million: Option<f64>,
     pub cache_write_per_million: Option<f64>,
+}
+
+impl ListedModel {
+    pub fn display_name(&self) -> &str {
+        self.name
+            .as_deref()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or(&self.id)
+    }
 }
 
 /// Ask the provider at `base_url` for its model ids, sorted and de-duplicated.
@@ -250,6 +261,14 @@ pub fn parse_model_entries(
                 .filter(|v| v.is_finite() && *v >= 0.0)
         };
         entries.push(ListedModel {
+            name: text(if kind == ProviderKind::Google {
+                &["display_name", "displayName"]
+            } else {
+                &["display_name", "displayName", "name"]
+            })
+            .map(|name| name.chars().filter(|c| !c.is_control()).collect::<String>())
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty()),
             id,
             context,
             max_output,
@@ -458,7 +477,21 @@ pub async fn prepare_startup(config: &crate::config::Config, refresh: bool) {
             let Some(spec) = crate::model::registry::ProviderSpec::from_section(section) else {
                 continue;
             };
-            if cached_listing(&spec.base_url).is_none() || !listing_cache_is_stale(&spec.base_url) {
+            if !listing_cache_is_stale(&spec.base_url) {
+                continue;
+            }
+            // The selected model's missing capabilities are fetched below with a
+            // bounded wait; don't launch a second request for the same provider.
+            if let Some(name) = config
+                .model
+                .as_ref()
+                .and_then(|model| model.name.as_deref())
+                && !config.missing_required_model_capabilities(name).is_empty()
+                && cached_listing(&spec.base_url).is_none()
+                && crate::model::registry::resolve(config, name)
+                    .0
+                    .is_some_and(|selected| selected.base_url == spec.base_url)
+            {
                 continue;
             }
             let fields = section.listing_fields.clone();
@@ -588,6 +621,144 @@ mod tests {
             parse_model_ids(ProviderKind::Anthropic, &body),
             ["claude-sonnet-4"]
         );
+    }
+
+    #[test]
+    fn provider_display_names_are_kept_separate_from_routing_ids() {
+        for (kind, body, id, name) in [
+            (
+                ProviderKind::OpenAICompatible,
+                json!({"data": [{
+                    "id": "nvidia/nemotron-3-ultra-550b-a55b:free",
+                    "name": "Nemotron 3 Ultra (free)"
+                }]}),
+                "nvidia/nemotron-3-ultra-550b-a55b:free",
+                "Nemotron 3 Ultra (free)",
+            ),
+            (
+                ProviderKind::Anthropic,
+                json!({"data": [{
+                    "id": "claude-custom", "display_name": "Claude Custom"
+                }]}),
+                "claude-custom",
+                "Claude Custom",
+            ),
+            (
+                ProviderKind::Google,
+                json!({"models": [{
+                    "name": "models/gemini-custom", "displayName": "Gemini Custom"
+                }]}),
+                "gemini-custom",
+                "Gemini Custom",
+            ),
+            (
+                ProviderKind::OpenAI,
+                json!({"data": [{
+                    "id": "chat-custom", "display_name": "Chat Custom"
+                }]}),
+                "chat-custom",
+                "Chat Custom",
+            ),
+        ] {
+            let entries = parse_model_entries(kind, &body, None);
+            assert_eq!(entries[0].id, id);
+            assert_eq!(entries[0].display_name(), name);
+        }
+    }
+
+    #[test]
+    fn display_names_use_custom_paths_and_fall_back_when_absent_or_invalid() {
+        let fields = BTreeMap::from([("display_name".into(), "metadata.title".into())]);
+        let body = json!({"data": [
+            {"id": "a", "metadata": {"title": " Custom\n Name\u{1b} "}, "name": "Ignored"},
+            {"id": "b", "name": 42},
+            {"id": "c", "name": " \n "},
+            {"id": "d"}
+        ]});
+        let entries = parse_model_entries(ProviderKind::OpenAICompatible, &body, Some(&fields));
+        assert_eq!(entries[0].display_name(), "Custom Name");
+        for entry in &entries[1..] {
+            assert_eq!(entry.display_name(), entry.id);
+        }
+        let google = parse_model_entries(
+            ProviderKind::Google,
+            &json!({"models": [{"name": "models/gemini"}]}),
+            None,
+        );
+        assert_eq!(google[0].display_name(), "gemini");
+        let old: ListedModel = serde_json::from_value(json!({
+            "id": "old", "context": null, "max_output": null, "tool_calling": null,
+            "vision": null, "reasoning": null, "input_per_million": null,
+            "output_per_million": null, "cache_read_per_million": null,
+            "cache_write_per_million": null
+        }))
+        .unwrap();
+        assert_eq!(old.display_name(), "old");
+
+        let config = crate::config::Config {
+            provider: Some(crate::config::ProviderSection {
+                listing_fields: Some(fields),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        config.validate().unwrap();
+    }
+
+    #[tokio::test]
+    async fn startup_fetches_uncached_names_without_duplicate_capability_requests() {
+        use crate::config::{Config, ModelSection, ProviderSection};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for id in ["gpt-4o", "new-display-model"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!(
+                "http://{}/{}",
+                listener.local_addr().unwrap(),
+                uuid::Uuid::new_v4()
+            );
+            let body = json!({"data": [{
+                "id": id, "name": "Friendly Model", "context_length": 64000,
+                "supports_tools": true
+            }]})
+            .to_string();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = [0u8; 4096];
+                assert!(stream.read(&mut request).await.unwrap() > 0);
+                stream.write_all(format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ).as_bytes()).await.unwrap();
+                drop(stream);
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                        .await
+                        .is_err(),
+                    "startup must not duplicate the selected provider's listing request"
+                );
+            });
+            let config = Config {
+                model: Some(ModelSection {
+                    name: Some(id.into()),
+                    ..Default::default()
+                }),
+                provider: Some(ProviderSection {
+                    kind: Some("openai-compatible".into()),
+                    base_url: Some(url.clone()),
+                    api_key: Some("test-key".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            prepare_startup(&config, true).await;
+            tokio::time::timeout(Duration::from_secs(5), server)
+                .await
+                .unwrap()
+                .unwrap();
+            let entries = cached_listing(&url).expect("startup cached the provider listing");
+            assert_eq!(entries[0].display_name(), "Friendly Model");
+            std::fs::remove_file(listing_cache_path(&url).unwrap()).unwrap();
+        }
     }
 
     #[test]

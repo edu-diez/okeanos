@@ -176,7 +176,10 @@ impl TodoPanel {
             .borders(Borders::ALL)
             .padding(ratatui::widgets::Padding::horizontal(1))
             .border_style(self.theme.style(SemanticRole::CanvasBorder))
-            .style(self.theme.style(SemanticRole::CanvasBg));
+            .style(
+                self.theme
+                    .style_bg(SemanticRole::CanvasFg, SemanticRole::CanvasBg),
+            );
 
         let content = block.inner(area);
         // Leave room for the highlight symbol and indent when wrapping full titles.
@@ -192,11 +195,7 @@ impl TodoPanel {
 
         let list = List::new(items)
             .block(block)
-            .highlight_style(
-                Style::default()
-                    .bg(self.theme.color(SemanticRole::CanvasBorder))
-                    .add_modifier(Modifier::BOLD),
-            )
+            .highlight_style(Style::default().bg(self.theme.color(SemanticRole::CanvasBorder)))
             .highlight_symbol("► ");
 
         let mut state = self.list_state.clone();
@@ -213,12 +212,7 @@ impl TodoPanel {
         let pending = total - done;
 
         let line = Line::from(vec![
-            Span::styled(
-                " Todos ",
-                self.theme
-                    .style(SemanticRole::Tool)
-                    .add_modifier(Modifier::BOLD),
-            ),
+            Span::styled(" Todos ", self.theme.style(SemanticRole::Tool)),
             Span::raw(": "),
             Span::styled(done.to_string(), self.theme.style(SemanticRole::Ok)),
             Span::raw("/"),
@@ -259,7 +253,7 @@ impl TodoPanel {
         };
 
         let mut lines = vec![Line::from(vec![
-            Span::styled(checkbox, checkbox_style.add_modifier(Modifier::BOLD)),
+            Span::styled(checkbox, checkbox_style),
             Span::raw(" "),
             Span::styled(todo.title.clone(), title_style),
             Span::raw(" "),
@@ -275,20 +269,12 @@ impl TodoPanel {
             }
         }
 
-        ListItem::new(lines).style(self.theme.style(SemanticRole::CanvasBg))
+        ListItem::new(lines)
     }
 
     /// Get chip style for a semantic role.
     fn chip_style(&self, role: SemanticRole) -> Style {
-        let (fg, bg) = match role {
-            SemanticRole::Ok => (SemanticRole::CanvasBg, SemanticRole::Ok),
-            SemanticRole::Pending => (SemanticRole::CanvasBg, SemanticRole::Pending),
-            _ => (SemanticRole::CanvasFg, SemanticRole::CanvasBg),
-        };
-        Style::default()
-            .fg(self.theme.color(fg))
-            .bg(self.theme.color(bg))
-            .add_modifier(Modifier::BOLD)
+        self.theme.style(role)
     }
 
     /// Get todo count.

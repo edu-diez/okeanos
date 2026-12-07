@@ -74,6 +74,7 @@ impl<M: Model + 'static> ReactLoop<M> {
             ts: current_timestamp(),
         };
         self.emit_compaction(compaction_event).await;
+        self.emit_status().await;
     }
 
     /// Start summarizing in the background when the context is close to the

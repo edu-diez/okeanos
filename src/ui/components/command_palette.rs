@@ -26,6 +26,7 @@ pub enum CommandAction {
     Logs,
     Compact,
     Context,
+    Mcp,
     Rotate,
     Provider,
     Model,
@@ -46,6 +47,7 @@ impl CommandAction {
             CommandAction::Logs => "/logs",
             CommandAction::Compact => "/compact",
             CommandAction::Context => "/context",
+            CommandAction::Mcp => "/mcp",
             CommandAction::Rotate => "/rotate",
             CommandAction::Provider => "/provider",
             CommandAction::Model => "/model",
@@ -66,6 +68,7 @@ impl CommandAction {
             CommandAction::Logs => "Show/hide log panel",
             CommandAction::Compact => "Compact context (summarize history)",
             CommandAction::Context => "Show estimated model context usage",
+            CommandAction::Mcp => "Show enabled MCP servers and available tools",
             CommandAction::Rotate => "Rotate session log (start new segment)",
             CommandAction::Provider => "Add or change a provider (setup)",
             CommandAction::Model => "Switch to another model of your providers",
@@ -96,6 +99,7 @@ impl CommandAction {
             CommandAction::Logs,
             CommandAction::Compact,
             CommandAction::Context,
+            CommandAction::Mcp,
             CommandAction::Rotate,
             CommandAction::Provider,
             CommandAction::Model,
@@ -497,7 +501,7 @@ mod tests {
         let palette = CommandPalette::new(test_theme());
         assert!(!palette.is_visible());
         assert_eq!(palette.query(), "");
-        assert_eq!(palette.filtered.len(), 13); // built-in commands (including /compact, /context, /rotate, /provider, /model, /thinking)
+        assert_eq!(palette.filtered.len(), 14);
     }
 
     #[test]

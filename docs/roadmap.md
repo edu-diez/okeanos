@@ -2,7 +2,7 @@
 
 Where okeanos is, how work is organized, and what is next. For the full release history see [CHANGELOG.md](../CHANGELOG.md); for requirements see [design/product-spec.md](design/product-spec.md).
 
-**Current version:** `0.45.0` (pre-1.0: any minor release may contain breaking changes).
+**Current version:** `0.46.0` (pre-1.0: any minor release may contain breaking changes).
 
 ## How we work
 
@@ -75,6 +75,7 @@ Where okeanos is, how work is organized, and what is next. For the full release 
 | 0.43.3 | M52 | ACP session CWD controls relative file and process execution, with isolated roots, sandbox settings, environment policy and background jobs |
 | 0.44.0 | M53 | Opaque per-model reasoning levels, config/CLI/TUI/RPC selection, provider-aware request shaping and live status reporting |
 | 0.45.0 | M54 | Provider model-list metadata for capabilities and pricing, per-provider listing cache, and fail-closed runtime model switching |
+| 0.46.0 | — | TUI readability, responsive layout, and provider setup improvements; clearer `run` argument guidance |
 
 ## Next
 

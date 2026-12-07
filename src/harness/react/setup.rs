@@ -113,15 +113,14 @@ impl<M: Model + 'static> ReactLoop<M> {
         if let Some(tracker) = &mut self.cost_tracker {
             tracker.set_model(model.model_id().to_string(), model.capabilities().clone());
         }
-        let (reasoning_reset, status) = self
+        let (reasoning_reset, _) = self
             .reasoning_control
             .set_model_capabilities(model.capabilities());
         self.model = model;
         self.refresh_tool_overhead();
         self.refresh_context_snapshot();
-        if let Some(status) = status {
-            self.emit_event(crate::events::Event::Status(status));
-        }
+        let status = self.status_snapshot();
+        self.emit_event(crate::events::Event::Status(status));
         reasoning_reset
     }
 

@@ -9,7 +9,6 @@ use ratatui::{
     buffer::Buffer,
     layout::Rect as RRect,
     prelude::Widget,
-    style::Modifier,
     text::{Line, Span},
     widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
 };
@@ -287,7 +286,10 @@ impl FleetView {
             .borders(Borders::ALL)
             .padding(ratatui::widgets::Padding::horizontal(1))
             .border_style(self.theme.style(SemanticRole::CanvasBorder))
-            .style(self.theme.style(SemanticRole::CanvasBg));
+            .style(
+                self.theme
+                    .style_bg(SemanticRole::CanvasFg, SemanticRole::CanvasBg),
+            );
 
         let inner = block.inner(area);
         ratatui::widgets::Widget::render(block, area, buf);
@@ -319,8 +321,8 @@ impl FleetView {
         let heights: Vec<usize> = items.iter().map(ListItem::height).collect();
 
         let list = List::new(items)
-            .style(theme.style(SemanticRole::CanvasBg))
-            .highlight_style(theme.style(SemanticRole::Tool).add_modifier(Modifier::BOLD))
+            .style(theme.style_bg(SemanticRole::CanvasFg, SemanticRole::CanvasBg))
+            .highlight_style(ratatui::style::Style::default())
             .highlight_symbol("► ");
 
         ratatui::widgets::StatefulWidget::render(list, inner, buf, &mut self.list_state);
@@ -358,14 +360,8 @@ impl FleetView {
         let elapsed_str = format!("{:02}:{:02}", elapsed / 60, elapsed % 60);
 
         let line = Line::from(vec![
-            Span::styled(
-                format!("{} ", status_icon),
-                status_color.add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                &agent.subagent_id,
-                theme.style(SemanticRole::Tool).add_modifier(Modifier::BOLD),
-            ),
+            Span::styled(format!("{} ", status_icon), status_color),
+            Span::styled(&agent.subagent_id, theme.style(SemanticRole::Tool)),
             Span::raw(" "),
             Span::styled(
                 format!("({})", agent.profile_name),

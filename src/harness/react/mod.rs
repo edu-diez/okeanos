@@ -428,6 +428,7 @@ impl<M: Model + 'static> ReactLoop<M> {
             // Dropping the handles aborts any sub-agent still running.
             self.subagent_handles.clear();
         }
+        self.emit_status().await;
         result
     }
 
@@ -635,8 +636,6 @@ impl<M: Model + 'static> ReactLoop<M> {
                 ts: current_timestamp(),
             }));
         }
-        self.emit_status().await;
-
         // Add assistant message to conversation
         self.conversation
             .add_assistant_message_with(
@@ -655,6 +654,7 @@ impl<M: Model + 'static> ReactLoop<M> {
             self.conversation
                 .record_usage(usage.prompt_tokens, usage.completion_tokens);
         }
+        self.emit_status().await;
 
         // Emit assistant message event
         self.emit_message(Message {

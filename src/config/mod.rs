@@ -1045,7 +1045,8 @@ impl Config {
                 for (field, path) in fields {
                     if !matches!(
                         field.as_str(),
-                        "context"
+                        "display_name"
+                            | "context"
                             | "max_context"
                             | "max_output"
                             | "tool_calling"

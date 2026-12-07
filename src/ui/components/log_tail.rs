@@ -8,7 +8,7 @@ use crate::ui::theme::{SemanticRole, Theme};
 use ratatui::{
     buffer::Buffer,
     layout::Rect as RRect,
-    style::{Modifier, Style},
+    style::Style,
     text::{Line, Span},
     widgets::{Block, Borders, List, ListItem, ListState, Scrollbar, ScrollbarOrientation},
 };
@@ -216,7 +216,10 @@ impl LogTailPanel {
             .borders(Borders::ALL)
             .padding(ratatui::widgets::Padding::horizontal(1))
             .border_style(self.theme.style(SemanticRole::CanvasBorder))
-            .style(self.theme.style(SemanticRole::CanvasBg));
+            .style(
+                self.theme
+                    .style_bg(SemanticRole::CanvasFg, SemanticRole::CanvasBg),
+            );
 
         let content = block.inner(area);
         let wrap_width = content.width.saturating_sub(2) as usize;
@@ -230,11 +233,7 @@ impl LogTailPanel {
 
         let list = List::new(items)
             .block(block)
-            .highlight_style(
-                Style::default()
-                    .bg(self.theme.color(SemanticRole::CanvasBorder))
-                    .add_modifier(Modifier::BOLD),
-            )
+            .highlight_style(Style::default().bg(self.theme.color(SemanticRole::CanvasBorder)))
             .highlight_symbol("► ")
             .highlight_spacing(ratatui::widgets::HighlightSpacing::Always);
 
@@ -282,10 +281,7 @@ impl LogTailPanel {
         let ts = entry.time.clone();
 
         let line = Line::from(vec![
-            Span::styled(
-                level_glyph,
-                self.theme.style(level_role).add_modifier(Modifier::BOLD),
-            ),
+            Span::styled(level_glyph, self.theme.style(level_role)),
             Span::raw(" "),
             Span::styled(ts, self.theme.style(SemanticRole::CanvasMuted)),
             Span::raw(" "),
@@ -303,10 +299,7 @@ impl LogTailPanel {
             LogLevel::Trace | LogLevel::Debug => self.theme.style(SemanticRole::CanvasMuted),
             LogLevel::Info => self.theme.style(SemanticRole::System),
             LogLevel::Warn => self.theme.style(SemanticRole::Warn),
-            LogLevel::Error => self
-                .theme
-                .style(SemanticRole::Error)
-                .add_modifier(Modifier::BOLD),
+            LogLevel::Error => self.theme.style(SemanticRole::Error),
         }
     }
 
