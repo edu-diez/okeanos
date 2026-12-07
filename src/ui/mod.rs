@@ -800,6 +800,7 @@ impl TerminalApp {
         } else if !self.welcome_screen.is_visible()
             && !self.approval_modal.is_visible()
             && !self.command_palette.is_visible()
+            && !self.status_bar.is_mcp_open()
         {
             self.input_composer.paste(text);
         }
@@ -853,6 +854,10 @@ impl TerminalApp {
 
         if self.command_palette.is_visible() {
             self.command_palette.handle_mouse(mouse);
+            return;
+        }
+
+        if self.status_bar.handle_mcp_mouse(mouse) {
             return;
         }
 
@@ -952,6 +957,13 @@ impl TerminalApp {
             } else if let Some(answer) = self.question_card.handle_key(key) {
                 let _ = self.answer_tx.send(answer).await;
             }
+            return Ok(true);
+        }
+
+        if !self.approval_modal.is_visible()
+            && !self.command_palette.is_visible()
+            && self.status_bar.handle_mcp_key(key)
+        {
             return Ok(true);
         }
 
@@ -1129,7 +1141,7 @@ impl TerminalApp {
             CommandAction::Help => {
                 self.emit_log(
                     crate::events::LogLevel::Info,
-                    "Help: Ctrl+P opens the command palette; type a command (/undo, /redo, /todos, /logs, /compact, /context, /rotate, /provider, /model, /thinking, /approve, /deny) in the prompt to run it"
+                    "Help: Ctrl+P opens the command palette; type a command (/undo, /redo, /todos, /logs, /compact, /context, /mcp, /rotate, /provider, /model, /thinking, /approve, /deny) in the prompt to run it"
                         .to_string(),
                 )
                 .await;
@@ -1223,6 +1235,7 @@ impl TerminalApp {
             CommandAction::Provider => self.open_config_modal(),
             CommandAction::Model => self.open_model_picker().await,
             CommandAction::Thinking => self.open_reasoning_picker().await,
+            CommandAction::Mcp => self.status_bar.show_mcp(),
             CommandAction::Custom(_) => {}
         }
     }
@@ -1376,6 +1389,8 @@ impl TerminalApp {
                 theme,
             );
         }
+
+        status_bar.render_mcp_popup(area, frame.buffer_mut());
 
         // Render modal overlays on top
         if welcome_screen.is_visible() {

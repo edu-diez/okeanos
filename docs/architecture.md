@@ -59,7 +59,7 @@ How okeanos is structured: subsystems, data flow, boundaries and dependency rule
 - `ApprovalRequest` / `Approval` (id, tool, args, decision)
 - `Question` / `Answer` (id, question, options, allow_free_text / status, answer, option) — the `ask` tool's pause/resume pair, mirroring approvals
 - `Todo` (id, title, done)
-- `Status` (model, tokens_in, cache_read_tokens, tokens_out, cost, elapsed, retries, mode)
+- `Status` (model, tokens_in, cache_read_tokens, tokens_out, estimated context used/cap, cost, elapsed, retries, mode, MCP availability and enabled-server names/tool counts)
 - `Config` (model, provider, context_cap, max_iterations, max_elapsed_sec (per turn, no limit unless set), allow_list)
 - `ModelCapabilities` (tool_calling, structured_output, thinking, max_context, max_output, temperature_supported, tier)
 - `Tier` (small / frontier) — selects prompt template, tool subset, generation params

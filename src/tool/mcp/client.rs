@@ -463,21 +463,24 @@ impl McpClient {
     /// Availability snapshot for the status bar.
     pub async fn summary(&self) -> crate::events::McpSummary {
         let discovered = self.discovered.read().await;
-        let enabled: Vec<&str> = self
+        let enabled_servers: Vec<crate::events::McpServerInfo> = self
             .config
             .servers
             .iter()
             .filter(|s| s.enabled)
-            .map(|s| s.name.as_str())
+            .map(|server| crate::events::McpServerInfo {
+                name: server.name.clone(),
+                tools: discovered
+                    .iter()
+                    .filter(|d| d.server == server.name)
+                    .count() as u32,
+            })
             .collect();
-        let active = enabled
-            .iter()
-            .filter(|name| discovered.iter().any(|d| d.server == **name))
-            .count();
         crate::events::McpSummary {
-            servers: enabled.len() as u32,
-            active: active as u32,
-            tools: discovered.len() as u32,
+            servers: enabled_servers.len() as u32,
+            active: enabled_servers.iter().filter(|s| s.tools > 0).count() as u32,
+            tools: enabled_servers.iter().map(|s| s.tools).sum(),
+            enabled_servers,
         }
     }
 }
@@ -777,6 +780,58 @@ mod tests {
     use super::*;
     use rmcp::model::ToolAnnotations;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn availability_details_include_only_enabled_servers_and_no_secrets() {
+        let client = McpClient::new(McpClientConfig {
+            servers: vec![
+                McpServerConfig {
+                    name: "cached".into(),
+                    enabled: true,
+                    bearer_token: Some("not-for-status".into()),
+                    ..Default::default()
+                },
+                McpServerConfig {
+                    name: "unavailable".into(),
+                    enabled: true,
+                    ..Default::default()
+                },
+                McpServerConfig {
+                    name: "disabled".into(),
+                    enabled: false,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        });
+        for server in ["cached", "disabled"] {
+            client.discovered.write().await.push(DiscoveredTool {
+                server: server.into(),
+                tool: "read".into(),
+                spec: ToolSpec::new("read", "Read docs", json!({"type": "object"})),
+            });
+        }
+        let status = client.summary().await;
+        assert_eq!((status.servers, status.active, status.tools), (2, 1, 1));
+        assert_eq!(
+            status.enabled_servers,
+            vec![
+                crate::events::McpServerInfo {
+                    name: "cached".into(),
+                    tools: 1
+                },
+                crate::events::McpServerInfo {
+                    name: "unavailable".into(),
+                    tools: 0
+                },
+            ]
+        );
+        assert!(
+            !serde_json::to_string(&status)
+                .unwrap()
+                .contains("not-for-status")
+        );
+    }
 
     fn create_test_tool(
         name: &str,

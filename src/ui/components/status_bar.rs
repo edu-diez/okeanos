@@ -1,7 +1,6 @@
 //! Status bar component — always visible status per tui-design.md §5.6.
 //!
-//! One row, left to right: model name, tokens in/out, cost estimate, retry count (only
-//! when there were retries), MCP chip, permission mode.
+//! One row: model, current context estimate, cost, retries, MCP chip and non-default permissions.
 
 use super::model_picker::ModelSource;
 use crate::events::Status;
@@ -11,10 +10,11 @@ use ratatui::{
     layout::{Alignment, Rect as RRect},
     style::Style,
     text::{Line, Span},
-    widgets::{Paragraph, Widget},
+    widgets::{Block, Borders, Clear, Paragraph, Widget},
 };
 use std::sync::Arc;
 use std::time::Instant;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Below this width the MCP chip drops its tool count.
 const NARROW: u16 = 100;
@@ -32,6 +32,11 @@ pub struct StatusBar {
     current_model: Option<String>,
     model_display: Option<(String, String)>,
     model_refresh: Instant,
+    mcp_hit: RRect,
+    mcp_open: bool,
+    mcp_scroll: usize,
+    mcp_panel: RRect,
+    mcp_visible_rows: usize,
 }
 
 impl StatusBar {
@@ -48,6 +53,11 @@ impl StatusBar {
             current_model: None,
             model_display: None,
             model_refresh: Instant::now(),
+            mcp_hit: RRect::default(),
+            mcp_open: false,
+            mcp_scroll: 0,
+            mcp_panel: RRect::default(),
+            mcp_visible_rows: 0,
         }
     }
 
@@ -60,10 +70,13 @@ impl StatusBar {
         let mode = self.permission.as_ref()?.get();
         let role = match mode {
             crate::harness::PermissionMode::Yolo => SemanticRole::Error,
-            crate::harness::PermissionMode::Default => SemanticRole::CanvasMuted,
+            crate::harness::PermissionMode::Default => return None,
             _ => SemanticRole::Tool,
         };
-        Some(Span::styled(format!("[{mode}]"), self.theme.style(role)))
+        Some(Span::styled(
+            format!("permissions: {mode}"),
+            self.theme.style(role),
+        ))
     }
 
     /// Set the theme (for runtime theme switching).
@@ -113,6 +126,8 @@ impl StatusBar {
     /// Render the status bar.
     pub fn render(&mut self, area: RRect, buf: &mut Buffer) {
         self.last_render = Instant::now();
+        self.width = area.width;
+        self.mcp_hit = RRect::default();
         if self.model_refresh.elapsed() >= std::time::Duration::from_secs(1) {
             self.refresh_model_display();
         }
@@ -120,7 +135,22 @@ impl StatusBar {
         let Some(status) = &self.status else {
             return;
         };
-        Paragraph::new(self.build_line(status))
+        let line = self.build_line(status);
+        let mut x = area.x;
+        for (index, span) in line.spans.iter().enumerate() {
+            if span.content == "mcp: " {
+                let width = span.width() + line.spans.get(index + 1).map_or(0, Span::width);
+                self.mcp_hit = RRect::new(
+                    x.min(area.right()),
+                    area.y,
+                    (width as u16).min(area.right().saturating_sub(x)),
+                    area.height.min(1),
+                );
+                break;
+            }
+            x = x.saturating_add(span.width() as u16);
+        }
+        Paragraph::new(line)
             .style(self.theme.style(SemanticRole::CanvasBg))
             .alignment(Alignment::Left)
             .render(area, buf);
@@ -130,64 +160,61 @@ impl StatusBar {
     /// shown: they are in the `status` event for headless/RPC consumers.
     fn build_line(&self, status: &Status) -> Line<'static> {
         let muted = self.theme.style(SemanticRole::CanvasMuted);
-        let mut spans = vec![Span::styled(
-            self.model_display
-                .as_ref()
-                .filter(|(id, _)| id == &status.model)
-                .map_or_else(|| status.model.clone(), |(_, name)| name.clone()),
-            self.theme.style(SemanticRole::Tool),
-        )];
-        if let Some(reasoning) = &status.reasoning {
-            spans.extend([
-                Span::raw(" "),
-                Span::styled(
-                    format!("({reasoning})"),
-                    self.theme.style(SemanticRole::CanvasMuted),
-                ),
-            ]);
-        }
-        spans.extend([
-            Span::raw("  "),
-            Span::styled("tokens: ", muted),
-            Span::styled(
-                status.tokens_in.to_string(),
-                self.theme.style(SemanticRole::CanvasFg),
+        let context = match status.context {
+            Some(context) if context.cap_tokens > 0 => format!(
+                "~{} ({:.0}%)",
+                Self::compact_tokens(context.used_tokens),
+                context.used_tokens as f64 * 100.0 / context.cap_tokens as f64
             ),
-        ]);
-        if status.cache_read_tokens > 0 {
-            spans.extend([
-                Span::raw(" ("),
-                Span::styled(
-                    format!("{} cached", status.cache_read_tokens),
-                    self.theme.style(SemanticRole::CanvasFg),
-                ),
-                Span::raw(")"),
-            ]);
-        }
-        spans.extend([
-            Span::raw("/"),
-            Span::styled(
-                status.tokens_out.to_string(),
-                self.theme.style(SemanticRole::CanvasFg),
-            ),
+            _ => "unavailable".to_string(),
+        };
+        let mut tail = vec![
             Span::raw("  "),
-            Span::styled("cost est: ", muted),
+            Span::styled("context: ", muted),
+            Span::styled(context, self.theme.style(SemanticRole::CanvasFg)),
+            Span::raw("  "),
+            Span::styled("cost: ", muted),
             Span::styled(
-                format!("${:.4}", status.cost_usd),
+                format!("~${:.4}", status.cost_usd),
                 self.cost_style(status.cost_usd),
             ),
-        ]);
+        ];
+        let retry_start = tail.len();
         if status.retries > 0 {
-            spans.extend([
+            tail.extend([
                 Span::raw("  "),
                 Span::styled("retries: ", muted),
                 Span::styled(status.retries.to_string(), self.retry_style(status.retries)),
             ]);
         }
-        spans.extend(self.mcp_spans(status, self.width >= NARROW, "  "));
+        let retry_end = tail.len();
+        tail.extend(self.mcp_spans(status, self.width >= NARROW, "  "));
         if let Some(permission) = self.permission_span() {
-            spans.extend([Span::raw("  "), permission]);
+            tail.extend([Span::raw("  "), permission]);
         }
+        if tail.iter().map(Span::width).sum::<usize>() + 8 > self.width as usize {
+            tail.drain(retry_start..retry_end);
+        }
+        let model = self
+            .model_display
+            .as_ref()
+            .filter(|(id, _)| id == &status.model)
+            .map_or(status.model.as_str(), |(_, name)| name.as_str());
+        let mut reasoning = status
+            .reasoning
+            .as_ref()
+            .map(|level| format!(" ({level})"))
+            .unwrap_or_default();
+        let budget = (self.width as usize).saturating_sub(tail.iter().map(Span::width).sum());
+        if reasoning.width() >= budget {
+            reasoning.clear();
+        }
+        let mut spans = vec![Span::styled(
+            Self::ellipsize(model, budget.saturating_sub(reasoning.width())),
+            self.theme.style(SemanticRole::Tool),
+        )];
+        spans.push(Span::styled(reasoning, muted));
+        spans.extend(tail);
         Line::from(spans)
     }
 
@@ -198,7 +225,7 @@ impl StatusBar {
         with_tools: bool,
         sep: &'static str,
     ) -> Vec<Span<'static>> {
-        let Some(m) = status.mcp else {
+        let Some(m) = status.mcp.as_ref().filter(|m| m.servers > 0) else {
             return Vec::new();
         };
         let (glyph, role) = if m.active == m.servers {
@@ -220,6 +247,172 @@ impl StatusBar {
         ]
     }
 
+    pub fn is_mcp_open(&self) -> bool {
+        self.mcp_open
+    }
+
+    pub fn show_mcp(&mut self) {
+        self.mcp_open = true;
+        self.mcp_scroll = 0;
+    }
+
+    pub fn handle_mcp_key(&mut self, key: crossterm::event::KeyEvent) -> bool {
+        use crossterm::event::{KeyCode, KeyModifiers};
+        if !self.mcp_open {
+            return false;
+        }
+        match key.code {
+            KeyCode::Esc | KeyCode::Enter => self.mcp_open = false,
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.mcp_open = false
+            }
+            KeyCode::Up => self.mcp_scroll = self.mcp_scroll.saturating_sub(1),
+            KeyCode::Down => self.scroll_mcp(1),
+            KeyCode::PageUp => {
+                self.mcp_scroll = self.mcp_scroll.saturating_sub(self.mcp_visible_rows)
+            }
+            KeyCode::PageDown => self.scroll_mcp(self.mcp_visible_rows),
+            KeyCode::Home => self.mcp_scroll = 0,
+            KeyCode::End => self.scroll_mcp(usize::MAX),
+            _ => {}
+        }
+        true
+    }
+
+    pub fn handle_mcp_mouse(&mut self, mouse: crossterm::event::MouseEvent) -> bool {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        if self.mcp_open {
+            match mouse.kind {
+                MouseEventKind::Down(MouseButton::Left)
+                    if !super::rect_contains(self.mcp_panel, mouse.column, mouse.row) =>
+                {
+                    self.mcp_open = false
+                }
+                MouseEventKind::ScrollUp => self.mcp_scroll = self.mcp_scroll.saturating_sub(1),
+                MouseEventKind::ScrollDown => self.scroll_mcp(1),
+                _ => {}
+            }
+            return true;
+        }
+        if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+            && super::rect_contains(self.mcp_hit, mouse.column, mouse.row)
+        {
+            self.show_mcp();
+            return true;
+        }
+        false
+    }
+
+    fn mcp_servers(&self) -> &[crate::events::McpServerInfo] {
+        self.status
+            .as_ref()
+            .and_then(|s| s.mcp.as_ref())
+            .map(|m| m.enabled_servers.as_slice())
+            .unwrap_or_default()
+    }
+
+    fn scroll_mcp(&mut self, rows: usize) {
+        self.mcp_scroll = self.mcp_scroll.saturating_add(rows).min(
+            self.mcp_servers()
+                .len()
+                .saturating_sub(self.mcp_visible_rows.max(1)),
+        );
+    }
+
+    pub fn render_mcp_popup(&mut self, area: RRect, buf: &mut Buffer) {
+        if !self.mcp_open {
+            return;
+        }
+        let width = area.width.saturating_sub(2).min(64);
+        let height =
+            (self.mcp_servers().len().clamp(1, 10) as u16 + 4).min(area.height.saturating_sub(1));
+        let panel = RRect::new(
+            self.mcp_hit
+                .x
+                .max(area.x)
+                .min(area.right().saturating_sub(width)),
+            area.bottom().saturating_sub(height + 1).max(area.y),
+            width,
+            height,
+        );
+        self.mcp_panel = panel;
+        Clear.render(panel, buf);
+        let block = Block::default()
+            .title(" Enabled MCP servers ")
+            .title_style(self.theme.title_style())
+            .borders(Borders::ALL)
+            .border_style(self.theme.style(SemanticRole::Tool))
+            .style(
+                self.theme
+                    .style_bg(SemanticRole::CanvasFg, SemanticRole::CanvasBg),
+            );
+        let inner = block.inner(panel);
+        block.render(panel, buf);
+        self.mcp_visible_rows = inner.height.saturating_sub(1) as usize;
+        self.scroll_mcp(0);
+        let servers = self.mcp_servers();
+        let mut lines: Vec<Line<'static>> = servers
+            .iter()
+            .skip(self.mcp_scroll)
+            .take(self.mcp_visible_rows)
+            .map(|server| {
+                let (glyph, role, suffix) = if server.tools > 0 {
+                    ("✓ ", SemanticRole::Ok, format!(" · {} tools", server.tools))
+                } else {
+                    (
+                        "- ",
+                        SemanticRole::CanvasMuted,
+                        " · no tools available".to_string(),
+                    )
+                };
+                let name = Self::ellipsize(
+                    &server.name,
+                    (inner.width as usize).saturating_sub(2 + suffix.width()),
+                );
+                Line::from(vec![
+                    Span::styled(glyph, self.theme.style(role)),
+                    Span::styled(name, self.theme.style(SemanticRole::CanvasFg)),
+                    Span::styled(suffix, self.theme.style(SemanticRole::CanvasMuted)),
+                ])
+            })
+            .collect();
+        if servers.is_empty() {
+            let has_servers = self
+                .status
+                .as_ref()
+                .and_then(|s| s.mcp.as_ref())
+                .is_some_and(|m| m.servers > 0);
+            lines.push(Line::from(if has_servers {
+                "Server details unavailable."
+            } else {
+                "No enabled MCP servers."
+            }));
+        }
+        let content = RRect::new(
+            inner.x,
+            inner.y,
+            inner.width,
+            inner.height.saturating_sub(1),
+        );
+        Paragraph::new(lines).render(content, buf);
+        if inner.height > 0 {
+            let hint = format!(
+                "{}/{} · ↑/↓ scroll · Esc close",
+                if servers.is_empty() {
+                    0
+                } else {
+                    self.mcp_scroll + 1
+                },
+                servers.len()
+            );
+            Paragraph::new(Span::styled(
+                hint,
+                self.theme.style(SemanticRole::CanvasMuted),
+            ))
+            .render(RRect::new(inner.x, inner.bottom() - 1, inner.width, 1), buf);
+        }
+    }
+
     /// Cost color style based on amount.
     fn cost_style(&self, cost: f64) -> Style {
         if cost > 1.0 {
@@ -229,6 +422,39 @@ impl StatusBar {
         } else {
             self.theme.style(SemanticRole::Ok)
         }
+    }
+
+    fn compact_tokens(tokens: usize) -> String {
+        if tokens >= 1_000_000 {
+            format!("{:.1}M", tokens as f64 / 1_000_000.0)
+        } else if tokens >= 1_000 {
+            format!("{:.1}K", tokens as f64 / 1_000.0)
+        } else {
+            tokens.to_string()
+        }
+    }
+
+    fn ellipsize(text: &str, width: usize) -> String {
+        let text: String = text
+            .chars()
+            .map(|c| if c.is_control() { '·' } else { c })
+            .collect();
+        if text.width() <= width {
+            return text;
+        }
+        if width == 0 {
+            return String::new();
+        }
+        let mut used = 0;
+        let mut cut: String = text
+            .chars()
+            .take_while(|c| {
+                used += c.width().unwrap_or(0);
+                used < width
+            })
+            .collect();
+        cut.push('…');
+        cut
     }
 
     /// Retry count color style.
@@ -259,6 +485,10 @@ mod tests {
             tokens_in: 10,
             cache_read_tokens: 0,
             tokens_out: 2,
+            context: Some(crate::events::ContextUsage {
+                used_tokens: 159_700,
+                cap_tokens: 1_000_000,
+            }),
             cost_usd: 0.0,
             elapsed_ms: 65_000,
             retries: 0,
@@ -278,18 +508,27 @@ mod tests {
         let mut s = status();
         assert_eq!(
             text(&bar.build_line(&s)),
-            "m  tokens: 10/2  cost est: $0.0000"
+            "m  context: ~159.7K (16%)  cost: ~$0.0000"
         );
         s.retries = 2;
         assert!(text(&bar.build_line(&s)).ends_with("  retries: 2"));
     }
 
     #[test]
-    fn line_shows_cached_input_tokens_next_to_input_and_output() {
+    fn context_is_not_cumulative_tokens_or_cache_usage() {
         let bar = StatusBar::default();
         let mut s = status();
         s.cache_read_tokens = 3;
-        assert!(text(&bar.build_line(&s)).starts_with("m  tokens: 10 (3 cached)/2"));
+        s.tokens_in = 12_000_000;
+        s.tokens_out = 1_000_000;
+        assert_eq!(
+            text(&bar.build_line(&s)),
+            "m  context: ~159.7K (16%)  cost: ~$0.0000"
+        );
+        s.context.as_mut().unwrap().used_tokens = 25_100;
+        assert!(text(&bar.build_line(&s)).contains("~25.1K (3%)"));
+        s.context = None;
+        assert!(text(&bar.build_line(&s)).contains("context: unavailable"));
     }
 
     #[test]
@@ -356,12 +595,12 @@ mod tests {
         s.reasoning = Some("xhigh".into());
         for width in [80, 120] {
             bar.set_width(width);
-            assert!(text(&bar.build_line(&s)).starts_with("m (xhigh)  tokens:"));
+            assert!(text(&bar.build_line(&s)).starts_with("m (xhigh)  context:"));
         }
         s.reasoning = None;
         assert_eq!(
             text(&bar.build_line(&s)),
-            "m  tokens: 10/2  cost est: $0.0000"
+            "m  context: ~159.7K (16%)  cost: ~$0.0000"
         );
     }
 
@@ -381,6 +620,7 @@ mod tests {
             servers: 2,
             active,
             tools: 14,
+            enabled_servers: Vec::new(),
         };
         s.mcp = Some(summary(2));
         assert_eq!(chip(&s, true), " mcp: ✓ 2/2 (14 tools)");
@@ -389,5 +629,147 @@ mod tests {
         assert!(chip(&s, false).contains("⚠1/2"));
         s.mcp = Some(summary(0));
         assert!(chip(&s, false).contains("✗0/2"));
+    }
+
+    fn with_servers(count: usize) -> Status {
+        let mut status = status();
+        status.mcp = Some(McpSummary {
+            servers: count as u32,
+            active: count.saturating_sub(1) as u32,
+            tools: count.saturating_sub(1) as u32 * 2,
+            enabled_servers: (0..count)
+                .map(|i| crate::events::McpServerInfo {
+                    name: format!("server-{i}"),
+                    tools: if i == 0 { 0 } else { 2 },
+                })
+                .collect(),
+        });
+        status
+    }
+
+    #[test]
+    fn default_permissions_are_hidden_but_non_default_modes_stay_explicit() {
+        use crate::harness::{ModeHandle, PermissionMode};
+        let handle = ModeHandle::new(PermissionMode::Default);
+        let mut bar = StatusBar::default();
+        bar.set_permission_mode(handle.clone());
+        assert!(!text(&bar.build_line(&status())).contains("default"));
+        handle.set(PermissionMode::Yolo);
+        let line = bar.build_line(&status());
+        assert!(text(&line).ends_with("permissions: yolo"));
+        assert_eq!(
+            line.spans.last().unwrap().style,
+            bar.theme.style(SemanticRole::Error)
+        );
+        let mut crowded = with_servers(3);
+        crowded.model = "A model with a long display name".into();
+        crowded.reasoning = Some("high".into());
+        crowded.retries = 2;
+        let line = bar.build_line(&crowded);
+        assert!(line.width() <= 80, "{}", text(&line));
+        assert!(text(&line).contains("mcp: "));
+        assert!(text(&line).ends_with("permissions: yolo"));
+    }
+
+    #[test]
+    fn chip_hit_region_follows_actual_layout_and_popup_fits_both_reference_frames() {
+        use crate::ui::components::test_util::click;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        for theme in [Theme::default_dark(), Theme::default_light()] {
+            let mut bar = StatusBar::new(theme);
+            let mut s = with_servers(3);
+            s.model = "A gateway model with a very long provider-reported display name".into();
+            s.reasoning = Some("high".into());
+            bar.update(s);
+            for (width, height) in [(80, 24), (120, 40)] {
+                let area = RRect::new(0, 0, width, height);
+                let mut buf = Buffer::empty(area);
+                bar.render(RRect::new(0, height - 1, width, 1), &mut buf);
+                let line = bar.build_line(bar.status.as_ref().unwrap());
+                assert!(line.width() <= width as usize, "{}", text(&line));
+                assert!(text(&line).contains("context: ~159.7K (16%)"));
+                assert!(text(&line).contains("cost: ~$0.0000"));
+                let hit = bar.mcp_hit;
+                assert!(hit.width > 0);
+                assert_eq!(buf[(hit.x, hit.y)].symbol(), "m");
+                assert!(!bar.handle_mcp_mouse(click(hit.x - 1, hit.y)));
+                assert!(bar.handle_mcp_mouse(click(hit.x, hit.y)));
+                assert!(bar.is_mcp_open());
+                bar.render_mcp_popup(area, &mut buf);
+                assert!(crate::ui::components::rect_contains(
+                    area,
+                    bar.mcp_panel.right() - 1,
+                    bar.mcp_panel.bottom() - 1
+                ));
+                let shown: String = buf.content().iter().map(|cell| cell.symbol()).collect();
+                for expected in [
+                    "Enabled MCP servers",
+                    "server-0",
+                    "no tools available",
+                    "server-1",
+                    "2 tools",
+                    "Esc close",
+                ] {
+                    assert!(shown.contains(expected), "{shown}");
+                }
+                assert!(bar.handle_mcp_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE)));
+                assert!(
+                    bar.is_mcp_open(),
+                    "ordinary keys are consumed, not sent to the composer"
+                );
+                assert!(bar.handle_mcp_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+                assert!(!bar.is_mcp_open());
+            }
+        }
+    }
+
+    #[test]
+    fn popup_scrolls_all_enabled_servers_and_dismisses_without_click_through() {
+        use crate::ui::components::test_util::click;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut bar = StatusBar::default();
+        bar.update(with_servers(25));
+        bar.show_mcp();
+        let area = RRect::new(0, 0, 80, 24);
+        let mut buf = Buffer::empty(area);
+        bar.render_mcp_popup(area, &mut buf);
+        bar.handle_mcp_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        bar.render_mcp_popup(area, &mut buf);
+        let shown: String = buf.content().iter().map(|cell| cell.symbol()).collect();
+        assert!(shown.contains("server-24"));
+        assert!(!shown.contains("server-0 "));
+        assert!(
+            bar.handle_mcp_mouse(click(0, 0)),
+            "outside click is consumed"
+        );
+        assert!(!bar.is_mcp_open());
+
+        bar.update(status());
+        bar.render(RRect::new(0, 23, 80, 1), &mut buf);
+        assert_eq!(bar.mcp_hit, RRect::default());
+        bar.show_mcp();
+        bar.render_mcp_popup(area, &mut buf);
+        let shown: String = buf.content().iter().map(|cell| cell.symbol()).collect();
+        assert!(shown.contains("No enabled MCP servers."));
+    }
+
+    #[test]
+    fn older_status_events_remain_readable_without_inventing_context_or_server_details() {
+        let mut value = serde_json::to_value(with_servers(1)).unwrap();
+        value.as_object_mut().unwrap().remove("context");
+        value["mcp"]
+            .as_object_mut()
+            .unwrap()
+            .remove("enabled_servers");
+        let old: Status = serde_json::from_value(value).unwrap();
+        let mut bar = StatusBar::default();
+        assert!(text(&bar.build_line(&old)).contains("context: unavailable"));
+        bar.update(old);
+        bar.show_mcp();
+        let area = RRect::new(0, 0, 80, 24);
+        let mut buf = Buffer::empty(area);
+        bar.render_mcp_popup(area, &mut buf);
+        let shown: String = buf.content().iter().map(|cell| cell.symbol()).collect();
+        assert!(shown.contains("Server details unavailable."));
     }
 }

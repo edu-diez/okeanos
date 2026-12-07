@@ -6,6 +6,7 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 
 ## [Unreleased]
 ### Changed
+- The status bar shows the active model before the first prompt and replaces cumulative token counts with estimated current context usage and percentage. Cost uses a shorter label, default permissions are hidden, and the MCP chip opens an enabled-server details popup (also available with `/mcp`).
 - The TUI hides the sidebar on narrow/minimum screens and keeps a slim, non-overlapping right rail on wider screens, including short terminals.
 - Consecutive read/grep/glob calls collapse into expandable activity groups with running/failure counts. Conversation and sidebar text use regular weight, role labels no longer have filled backgrounds, and only the pointer's current conversation row is highlighted.
 ### Fixed

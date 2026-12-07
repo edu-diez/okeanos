@@ -1,6 +1,83 @@
 use super::super::*;
 use super::common::*;
 
+#[tokio::test]
+async fn startup_status_has_model_context_and_mcp_details_without_a_user_prompt() {
+    let mut tools = ToolRegistry::new();
+    tools.register(TestTool::new("inspect"));
+    let mut loop_ = make_loop(MockModel::frontier("initial-model"), tools).with_mcp_summary(Some(
+        crate::events::McpSummary {
+            servers: 1,
+            active: 1,
+            tools: 2,
+            enabled_servers: vec![crate::events::McpServerInfo {
+                name: "docs".into(),
+                tools: 2,
+            }],
+        },
+    ));
+    let mut events = loop_.event_tx().subscribe();
+    loop_.emit_status().await;
+    let Event::Status(status) = events.try_recv().unwrap() else {
+        panic!("initial event must expose status before any prompt");
+    };
+    assert_eq!(status.model, "initial-model");
+    assert!(loop_.conversation.messages().is_empty());
+    let context = status.context.unwrap();
+    assert_eq!(context.cap_tokens, 100_000);
+    assert_eq!(context.used_tokens, loop_.context_breakdown().total_tokens);
+    assert!(loop_.context_breakdown().tool_schemas.tokens > 0);
+    assert_eq!(status.mcp.as_ref().unwrap().enabled_servers[0].name, "docs");
+    assert_eq!(
+        serde_json::from_value::<crate::events::Status>(json!(status)).unwrap(),
+        status
+    );
+
+    loop_.set_model(Arc::new(MockModel::frontier("new-model")));
+    let Event::Status(status) = events.try_recv().unwrap() else {
+        panic!("a model switch must refresh status even without a prompt");
+    };
+    assert_eq!(status.model, "new-model");
+}
+
+#[tokio::test]
+async fn context_status_drops_after_compaction_without_resetting_usage_totals() {
+    let model = MockModel::frontier("m");
+    model.push_response(MockModel::text_response("## Goal\nKeep the current task."));
+    let mut loop_ = make_loop(model, ToolRegistry::new()).with_compaction(
+        crate::context::compaction::CompactionConfig {
+            preserve_recent_tokens: 100,
+            ..Default::default()
+        },
+    );
+    for i in 0..6 {
+        loop_
+            .conversation
+            .add_user_message(format!("request {i} {}", "history ".repeat(100)))
+            .unwrap();
+        loop_
+            .conversation
+            .add_assistant_message("previous answer".into(), None, None)
+            .unwrap();
+    }
+    loop_.tokens_in_total = 10_000_000;
+    let before = loop_.status_snapshot();
+    let mut events = loop_.event_tx().subscribe();
+    assert!(loop_.compact_context().await.unwrap().is_some());
+    let status = std::iter::from_fn(|| events.try_recv().ok())
+        .find_map(|e| match e {
+            Event::Status(status) => Some(status),
+            _ => None,
+        })
+        .expect("compaction publishes the reduced context immediately");
+    assert!(status.context.unwrap().used_tokens < before.context.unwrap().used_tokens);
+    assert_eq!(
+        status.context.unwrap().used_tokens,
+        loop_.context_breakdown().total_tokens
+    );
+    assert_eq!(status.tokens_in, 10_000_000);
+}
+
 struct StreamingTool;
 
 #[async_trait]

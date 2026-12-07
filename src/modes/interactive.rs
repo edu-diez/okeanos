@@ -387,6 +387,7 @@ pub(crate) async fn run_tui_and_loop(
     // The session log gets its own subscriber, so the UI draining its events doesn't
     // starve it.
     let mut log_rx = tui_app.event_sender().subscribe();
+    loop_.emit_status().await;
     let mut pending_prompt = initial_prompt;
 
     loop {
