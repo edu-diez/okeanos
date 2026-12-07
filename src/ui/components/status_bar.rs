@@ -166,16 +166,14 @@ impl StatusBar {
                 Self::compact_tokens(context.used_tokens),
                 context.used_tokens as f64 * 100.0 / context.cap_tokens as f64
             ),
-            _ => "unavailable".to_string(),
+            _ => "context unavailable".to_string(),
         };
         let mut tail = vec![
             Span::raw("  "),
-            Span::styled("context: ", muted),
             Span::styled(context, self.theme.style(SemanticRole::CanvasFg)),
             Span::raw("  "),
-            Span::styled("cost: ", muted),
             Span::styled(
-                format!("~${:.4}", status.cost_usd),
+                format!("~${:.2}", status.cost_usd),
                 self.cost_style(status.cost_usd),
             ),
         ];
@@ -506,10 +504,9 @@ mod tests {
     fn line_has_no_elapsed_or_mode_and_shows_retries_only_when_any() {
         let bar = StatusBar::default();
         let mut s = status();
-        assert_eq!(
-            text(&bar.build_line(&s)),
-            "m  context: ~159.7K (16%)  cost: ~$0.0000"
-        );
+        assert_eq!(text(&bar.build_line(&s)), "m  ~159.7K (16%)  ~$0.00");
+        s.cost_usd = 1.236;
+        assert_eq!(text(&bar.build_line(&s)), "m  ~159.7K (16%)  ~$1.24");
         s.retries = 2;
         assert!(text(&bar.build_line(&s)).ends_with("  retries: 2"));
     }
@@ -521,14 +518,11 @@ mod tests {
         s.cache_read_tokens = 3;
         s.tokens_in = 12_000_000;
         s.tokens_out = 1_000_000;
-        assert_eq!(
-            text(&bar.build_line(&s)),
-            "m  context: ~159.7K (16%)  cost: ~$0.0000"
-        );
+        assert_eq!(text(&bar.build_line(&s)), "m  ~159.7K (16%)  ~$0.00");
         s.context.as_mut().unwrap().used_tokens = 25_100;
         assert!(text(&bar.build_line(&s)).contains("~25.1K (3%)"));
         s.context = None;
-        assert!(text(&bar.build_line(&s)).contains("context: unavailable"));
+        assert!(text(&bar.build_line(&s)).contains("context unavailable"));
     }
 
     #[test]
@@ -595,13 +589,10 @@ mod tests {
         s.reasoning = Some("xhigh".into());
         for width in [80, 120] {
             bar.set_width(width);
-            assert!(text(&bar.build_line(&s)).starts_with("m (xhigh)  context:"));
+            assert!(text(&bar.build_line(&s)).starts_with("m (xhigh)  ~159.7K (16%)"));
         }
         s.reasoning = None;
-        assert_eq!(
-            text(&bar.build_line(&s)),
-            "m  context: ~159.7K (16%)  cost: ~$0.0000"
-        );
+        assert_eq!(text(&bar.build_line(&s)), "m  ~159.7K (16%)  ~$0.00");
     }
 
     #[test]
@@ -687,8 +678,8 @@ mod tests {
                 bar.render(RRect::new(0, height - 1, width, 1), &mut buf);
                 let line = bar.build_line(bar.status.as_ref().unwrap());
                 assert!(line.width() <= width as usize, "{}", text(&line));
-                assert!(text(&line).contains("context: ~159.7K (16%)"));
-                assert!(text(&line).contains("cost: ~$0.0000"));
+                assert!(text(&line).contains("  ~159.7K (16%)"));
+                assert!(text(&line).contains("  ~$0.00  mcp:"));
                 let hit = bar.mcp_hit;
                 assert!(hit.width > 0);
                 assert_eq!(buf[(hit.x, hit.y)].symbol(), "m");
@@ -763,7 +754,7 @@ mod tests {
             .remove("enabled_servers");
         let old: Status = serde_json::from_value(value).unwrap();
         let mut bar = StatusBar::default();
-        assert!(text(&bar.build_line(&old)).contains("context: unavailable"));
+        assert!(text(&bar.build_line(&old)).contains("context unavailable"));
         bar.update(old);
         bar.show_mcp();
         let area = RRect::new(0, 0, 80, 24);
