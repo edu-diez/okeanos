@@ -276,6 +276,16 @@ pub(crate) async fn run_interactive_tui(
             .unwrap_or_default()
     }));
     tui_app.set_config_status(provider_configured, configured_model);
+    let skip_welcome = !initial_prompt.is_empty() || cli.resume.is_some();
+    if skip_welcome {
+        tui_app.welcome_screen.hide();
+    } else if let Some(user_dir) = okeanos::context::memory::user_config_dir() {
+        if let Err(error) = tui_app.welcome_screen.prepare_startup(&user_dir, false) {
+            tracing::warn!(%error, "Could not save welcome state; the introduction may appear again");
+        }
+    } else {
+        tracing::warn!("Could not find the user config directory to save welcome state");
+    }
 
     // Get the approval receiver from the TUI app for the ReAct loop
     let approval_rx = tui_app

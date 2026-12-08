@@ -3,6 +3,7 @@
 //! One row: model, current context estimate, cost, retries, MCP chip and non-default permissions.
 
 use super::model_picker::ModelSource;
+use crate::context::ContextBreakdown;
 use crate::events::Status;
 use crate::ui::theme::{SemanticRole, Theme};
 use ratatui::{
@@ -33,10 +34,17 @@ pub struct StatusBar {
     model_display: Option<(String, String)>,
     model_refresh: Instant,
     mcp_hit: RRect,
+    context_hit: RRect,
     mcp_open: bool,
+    context_open: bool,
     mcp_scroll: usize,
+    context_lines: Vec<String>,
+    context_scroll: usize,
     mcp_panel: RRect,
     mcp_visible_rows: usize,
+    context_panel: RRect,
+    context_visible_rows: usize,
+    context_snapshot: Option<Arc<std::sync::RwLock<ContextBreakdown>>>,
 }
 
 impl StatusBar {
@@ -54,10 +62,17 @@ impl StatusBar {
             model_display: None,
             model_refresh: Instant::now(),
             mcp_hit: RRect::default(),
+            context_hit: RRect::default(),
             mcp_open: false,
+            context_open: false,
             mcp_scroll: 0,
+            context_lines: Vec::new(),
+            context_scroll: 0,
             mcp_panel: RRect::default(),
             mcp_visible_rows: 0,
+            context_panel: RRect::default(),
+            context_visible_rows: 0,
+            context_snapshot: None,
         }
     }
 
@@ -106,6 +121,10 @@ impl StatusBar {
         self.refresh_model_display();
     }
 
+    pub fn set_context_snapshot(&mut self, snapshot: Arc<std::sync::RwLock<ContextBreakdown>>) {
+        self.context_snapshot = Some(snapshot);
+    }
+
     fn refresh_model_display(&mut self) {
         self.model_refresh = Instant::now();
         self.model_display = self.status.as_ref().and_then(|status| {
@@ -128,6 +147,7 @@ impl StatusBar {
         self.last_render = Instant::now();
         self.width = area.width;
         self.mcp_hit = RRect::default();
+        self.context_hit = RRect::default();
         if self.model_refresh.elapsed() >= std::time::Duration::from_secs(1) {
             self.refresh_model_display();
         }
@@ -138,6 +158,14 @@ impl StatusBar {
         let line = self.build_line(status);
         let mut x = area.x;
         for (index, span) in line.spans.iter().enumerate() {
+            if index == 3 {
+                self.context_hit = RRect::new(
+                    x.min(area.right()),
+                    area.y,
+                    (span.width() as u16).min(area.right().saturating_sub(x)),
+                    area.height.min(1),
+                );
+            }
             if span.content == "mcp: " {
                 let width = span.width() + line.spans.get(index + 1).map_or(0, Span::width);
                 self.mcp_hit = RRect::new(
@@ -249,47 +277,132 @@ impl StatusBar {
         self.mcp_open
     }
 
+    pub fn is_context_open(&self) -> bool {
+        self.context_open
+    }
+
+    pub fn is_popup_open(&self) -> bool {
+        self.mcp_open || self.context_open
+    }
+
+    pub fn show_context(&mut self, breakdown: Option<ContextBreakdown>) {
+        self.mcp_open = false;
+        self.context_lines = breakdown.map_or_else(
+            || vec!["Context breakdown is not available yet.".to_string()],
+            |report| report.to_string().lines().map(str::to_owned).collect(),
+        );
+        self.context_open = true;
+        self.context_scroll = 0;
+    }
+
     pub fn show_mcp(&mut self) {
+        self.context_open = false;
         self.mcp_open = true;
         self.mcp_scroll = 0;
     }
 
     pub fn handle_mcp_key(&mut self, key: crossterm::event::KeyEvent) -> bool {
         use crossterm::event::{KeyCode, KeyModifiers};
-        if !self.mcp_open {
+        if !self.is_popup_open() {
             return false;
         }
         match key.code {
-            KeyCode::Esc | KeyCode::Enter => self.mcp_open = false,
+            KeyCode::Esc | KeyCode::Enter => self.close_popups(),
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.mcp_open = false
+                self.close_popups()
             }
-            KeyCode::Up => self.mcp_scroll = self.mcp_scroll.saturating_sub(1),
-            KeyCode::Down => self.scroll_mcp(1),
+            KeyCode::Up => {
+                if self.context_open {
+                    self.context_scroll = self.context_scroll.saturating_sub(1);
+                } else {
+                    self.mcp_scroll = self.mcp_scroll.saturating_sub(1);
+                }
+            }
+            KeyCode::Down => self.scroll_popup(1),
             KeyCode::PageUp => {
-                self.mcp_scroll = self.mcp_scroll.saturating_sub(self.mcp_visible_rows)
+                let rows = if self.context_open {
+                    self.context_visible_rows
+                } else {
+                    self.mcp_visible_rows
+                };
+                if self.context_open {
+                    self.context_scroll = self.context_scroll.saturating_sub(rows);
+                } else {
+                    self.mcp_scroll = self.mcp_scroll.saturating_sub(rows);
+                }
             }
-            KeyCode::PageDown => self.scroll_mcp(self.mcp_visible_rows),
-            KeyCode::Home => self.mcp_scroll = 0,
-            KeyCode::End => self.scroll_mcp(usize::MAX),
+            KeyCode::PageDown => {
+                let rows = if self.context_open {
+                    self.context_visible_rows
+                } else {
+                    self.mcp_visible_rows
+                };
+                self.scroll_popup(rows);
+            }
+            KeyCode::Home => {
+                if self.context_open {
+                    self.context_scroll = 0;
+                } else {
+                    self.mcp_scroll = 0;
+                }
+            }
+            KeyCode::End => self.scroll_popup(usize::MAX),
             _ => {}
         }
         true
     }
 
+    fn close_popups(&mut self) {
+        self.mcp_open = false;
+        self.context_open = false;
+    }
+
+    fn scroll_popup(&mut self, rows: usize) {
+        if self.context_open {
+            self.context_scroll = self.context_scroll.saturating_add(rows).min(
+                self.context_lines
+                    .len()
+                    .saturating_sub(self.context_visible_rows.max(1)),
+            );
+        } else {
+            self.scroll_mcp(rows);
+        }
+    }
+
     pub fn handle_mcp_mouse(&mut self, mouse: crossterm::event::MouseEvent) -> bool {
         use crossterm::event::{MouseButton, MouseEventKind};
-        if self.mcp_open {
+        if self.is_popup_open() {
+            let panel = if self.context_open {
+                self.context_panel
+            } else {
+                self.mcp_panel
+            };
             match mouse.kind {
                 MouseEventKind::Down(MouseButton::Left)
-                    if !super::rect_contains(self.mcp_panel, mouse.column, mouse.row) =>
+                    if !super::rect_contains(panel, mouse.column, mouse.row) =>
                 {
-                    self.mcp_open = false
+                    self.close_popups();
                 }
-                MouseEventKind::ScrollUp => self.mcp_scroll = self.mcp_scroll.saturating_sub(1),
-                MouseEventKind::ScrollDown => self.scroll_mcp(1),
+                MouseEventKind::ScrollUp => {
+                    if self.context_open {
+                        self.context_scroll = self.context_scroll.saturating_sub(1);
+                    } else {
+                        self.mcp_scroll = self.mcp_scroll.saturating_sub(1);
+                    }
+                }
+                MouseEventKind::ScrollDown => self.scroll_popup(1),
                 _ => {}
             }
+            return true;
+        }
+        if mouse.kind == MouseEventKind::Down(MouseButton::Left)
+            && super::rect_contains(self.context_hit, mouse.column, mouse.row)
+        {
+            let report = self
+                .context_snapshot
+                .as_ref()
+                .map(|snapshot| snapshot.read().unwrap_or_else(|e| e.into_inner()).clone());
+            self.show_context(report);
             return true;
         }
         if mouse.kind == MouseEventKind::Down(MouseButton::Left)
@@ -402,6 +515,75 @@ impl StatusBar {
                     self.mcp_scroll + 1
                 },
                 servers.len()
+            );
+            Paragraph::new(Span::styled(
+                hint,
+                self.theme.style(SemanticRole::CanvasMuted),
+            ))
+            .render(RRect::new(inner.x, inner.bottom() - 1, inner.width, 1), buf);
+        }
+    }
+
+    pub fn render_context_popup(&mut self, area: RRect, buf: &mut Buffer) {
+        if !self.context_open {
+            return;
+        }
+        let width = area.width.saturating_sub(2).min(76);
+        let height =
+            (self.context_lines.len().clamp(1, 12) as u16 + 4).min(area.height.saturating_sub(1));
+        let panel = RRect::new(
+            self.context_hit
+                .x
+                .max(area.x)
+                .min(area.right().saturating_sub(width)),
+            area.bottom().saturating_sub(height + 1).max(area.y),
+            width,
+            height,
+        );
+        self.context_panel = panel;
+        Clear.render(panel, buf);
+        let block = Block::default()
+            .title(" Context breakdown ")
+            .title_style(self.theme.title_style())
+            .borders(Borders::ALL)
+            .border_style(self.theme.style(SemanticRole::Tool))
+            .style(
+                self.theme
+                    .style_bg(SemanticRole::CanvasFg, SemanticRole::CanvasBg),
+            );
+        let inner = block.inner(panel);
+        block.render(panel, buf);
+        self.context_visible_rows = inner.height.saturating_sub(1) as usize;
+        self.scroll_popup(0);
+        let lines = self
+            .context_lines
+            .iter()
+            .skip(self.context_scroll)
+            .take(self.context_visible_rows)
+            .map(|line| {
+                let style = if line.trim_start().starts_with("Context estimate") {
+                    self.theme.style(SemanticRole::Tool)
+                } else {
+                    self.theme.style(SemanticRole::CanvasFg)
+                };
+                Line::from(Span::styled(
+                    Self::ellipsize(line, inner.width as usize),
+                    style,
+                ))
+            })
+            .collect::<Vec<_>>();
+        let content = RRect::new(
+            inner.x,
+            inner.y,
+            inner.width,
+            inner.height.saturating_sub(1),
+        );
+        Paragraph::new(lines).render(content, buf);
+        if inner.height > 0 {
+            let hint = format!(
+                "{}/{} · ↑/↓ scroll · Esc close",
+                self.context_scroll + 1,
+                self.context_lines.len()
             );
             Paragraph::new(Span::styled(
                 hint,
@@ -742,6 +924,71 @@ mod tests {
         bar.render_mcp_popup(area, &mut buf);
         let shown: String = buf.content().iter().map(|cell| cell.symbol()).collect();
         assert!(shown.contains("No enabled MCP servers."));
+    }
+
+    #[test]
+    fn context_estimate_opens_scrollable_breakdown_popup() {
+        use crate::ui::components::test_util::click;
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let report = ContextBreakdown {
+            context_cap_tokens: 100_000,
+            total_tokens: 12_000,
+            total_percent_of_cap: 12.0,
+            system_prompt: crate::context::TokenShare {
+                tokens: 2_000,
+                percent_of_cap: 2.0,
+            },
+            tool_schemas: crate::context::TokenShare {
+                tokens: 3_000,
+                percent_of_cap: 3.0,
+            },
+            tool_schemas_native: true,
+            tools: (0..20)
+                .map(|i| crate::context::ToolSchemaEstimate {
+                    name: format!("tool-{i}"),
+                    tokens: 100,
+                    percent_of_cap: 0.1,
+                })
+                .collect(),
+            project_instructions: Vec::new(),
+            memory_index: crate::context::TokenShare {
+                tokens: 0,
+                percent_of_cap: 0.0,
+            },
+            skills_index: crate::context::TokenShare {
+                tokens: 0,
+                percent_of_cap: 0.0,
+            },
+            conversation_history: crate::context::TokenShare {
+                tokens: 7_000,
+                percent_of_cap: 7.0,
+            },
+        };
+        let snapshot = Arc::new(std::sync::RwLock::new(report));
+        let mut bar = StatusBar::default();
+        bar.set_context_snapshot(snapshot);
+        bar.update(status());
+        let area = RRect::new(0, 0, 80, 24);
+        let mut buf = Buffer::empty(area);
+        bar.render(RRect::new(0, 23, 80, 1), &mut buf);
+        let hit = bar.context_hit;
+        assert!(hit.width > 0);
+        assert!(bar.handle_mcp_mouse(click(hit.x, hit.y)));
+        assert!(bar.is_context_open());
+        bar.render_context_popup(area, &mut buf);
+        let shown: String = buf.content().iter().map(|cell| cell.symbol()).collect();
+        assert!(shown.contains("Context breakdown"));
+        assert!(shown.contains("Context estimate"));
+        assert!(shown.contains("System prompt"));
+        assert!(shown.contains("tool-0"));
+
+        assert!(bar.handle_mcp_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE)));
+        bar.render_context_popup(area, &mut buf);
+        let shown: String = buf.content().iter().map(|cell| cell.symbol()).collect();
+        assert!(shown.contains("tool-19"));
+        assert!(!shown.contains("tool-0"));
+        assert!(bar.handle_mcp_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
+        assert!(!bar.is_context_open());
     }
 
     #[test]

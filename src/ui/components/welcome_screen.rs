@@ -1,11 +1,4 @@
-//! Welcome screen component — shown on startup when no config and no prompt.
-//!
-//! Per tui-design.md §5.10: centered modal overlay (not a full-screen replacement)
-//! shown on startup when no config exists and no prompt provided via CLI.
-//! Panel contains: app name/version, provider/model status, key bindings summary,
-//! and two actions: [Enter] Configure provider · [Esc] Dismiss.
-//! Does not auto-dismiss on arbitrary keys. Input composer remains visible and
-//! focused underneath.
+//! One-time interactive introduction per tui-design.md §5.10.
 
 use crate::ui::theme::{SemanticRole, Theme};
 use ratatui::{
@@ -16,6 +9,7 @@ use ratatui::{
     widgets::{Block, Borders, Clear, Paragraph, Widget},
 };
 use std::cell::RefCell;
+use std::path::Path;
 use std::sync::Arc;
 
 /// Action returned by the welcome screen when a key is handled.
@@ -71,6 +65,21 @@ impl WelcomeScreen {
         self.model_name = model_name;
     }
 
+    /// Skip prompted/resumed launches and remember the introduction across projects.
+    pub fn prepare_startup(&mut self, user_dir: &Path, skip: bool) -> std::io::Result<()> {
+        if skip {
+            self.hide();
+            return Ok(());
+        }
+        std::fs::create_dir_all(user_dir)?;
+        match std::fs::File::create_new(user_dir.join("welcome-seen")) {
+            Ok(_) => self.show(),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => self.hide(),
+            Err(error) => return Err(error),
+        }
+        Ok(())
+    }
+
     /// Show the welcome screen.
     pub fn show(&mut self) {
         self.visible = true;
@@ -88,8 +97,13 @@ impl WelcomeScreen {
 
     /// Handle keyboard input. Returns an action if a key was handled.
     pub fn handle_key(&mut self, key: crossterm::event::KeyEvent) -> Option<WelcomeAction> {
-        if !self.visible {
+        if !self.visible || key.kind == crossterm::event::KeyEventKind::Release {
             return None;
+        }
+
+        if self.provider_configured {
+            self.hide();
+            return Some(WelcomeAction::Dismiss);
         }
 
         use crossterm::event::{KeyCode, KeyModifiers};
@@ -345,6 +359,65 @@ mod tests {
         screen.set_config_status(true, Some("gpt-4o-mini".to_string()));
         assert!(screen.provider_configured);
         assert_eq!(screen.model_name, Some("gpt-4o-mini".to_string()));
+    }
+
+    #[test]
+    fn welcome_is_shown_once_across_launches_without_needing_a_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        let user_dir = dir.path().join("okeanos");
+        let mut screen = WelcomeScreen::new(test_theme(), "test".into());
+        screen.prepare_startup(&user_dir, false).unwrap();
+        assert!(screen.is_visible());
+
+        let mut reopened = WelcomeScreen::new(test_theme(), "test".into());
+        reopened.prepare_startup(&user_dir, false).unwrap();
+        assert!(!reopened.is_visible());
+    }
+
+    #[test]
+    fn skipped_launch_does_not_consume_first_welcome() {
+        let dir = tempfile::tempdir().unwrap();
+        let user_dir = dir.path().join("okeanos");
+        let mut screen = WelcomeScreen::new(test_theme(), "test".into());
+        screen.prepare_startup(&user_dir, true).unwrap();
+        assert!(!screen.is_visible());
+        assert!(!user_dir.exists());
+        screen.prepare_startup(&user_dir, false).unwrap();
+        assert!(screen.is_visible());
+    }
+
+    #[test]
+    fn unwritable_welcome_marker_reports_error_without_hiding_introduction() {
+        let dir = tempfile::tempdir().unwrap();
+        let not_directory = dir.path().join("file");
+        std::fs::write(&not_directory, "").unwrap();
+        let mut screen = WelcomeScreen::new(test_theme(), "test".into());
+        assert!(screen.prepare_startup(&not_directory, false).is_err());
+        assert!(screen.is_visible());
+    }
+
+    #[test]
+    fn configured_welcome_dismisses_on_any_key_including_enter() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut screen = WelcomeScreen::new(test_theme(), "test".into());
+        screen.set_config_status(true, Some("model".into()));
+        for code in [
+            KeyCode::Char('a'),
+            KeyCode::Enter,
+            KeyCode::Up,
+            KeyCode::Esc,
+        ] {
+            screen.show();
+            assert_eq!(
+                screen.handle_key(KeyEvent::new(code, KeyModifiers::NONE)),
+                Some(WelcomeAction::Dismiss)
+            );
+            assert!(!screen.is_visible());
+        }
+        assert_eq!(
+            screen.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            None
+        );
     }
 
     #[test]

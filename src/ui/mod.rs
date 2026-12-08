@@ -49,11 +49,12 @@ pub type ModelSourcesFn = Arc<dyn Fn() -> Vec<ModelSource> + Send + Sync>;
 pub struct TerminalApp {
     pub theme_manager: ThemeManager,
     pub layout: LayoutRects,
+    sidebar_open: bool,
     pub conversation: ConversationPane,
     pub todo_panel: TodoPanel,
     pub fleet_view: FleetView,
     pub status_bar: StatusBar,
-    /// Shared permission mode, cycled with Shift+Tab.
+    /// Shared permission mode, changed with `/permissions` or Shift+Tab.
     pub permission_mode: Option<crate::harness::ModeHandle>,
     pub log_tail: LogTailPanel,
     pub approval_modal: ApprovalModal,
@@ -213,6 +214,7 @@ impl TerminalApp {
         Ok(Self {
             theme_manager,
             layout,
+            sidebar_open: false,
             conversation,
             todo_panel,
             fleet_view,
@@ -425,10 +427,18 @@ impl TerminalApp {
         self.pending_decision.as_ref()
     }
 
-    /// Share the policy's permission mode so Shift+Tab can cycle it.
+    /// Share the policy's permission mode with the TUI.
     pub fn set_permission_mode(&mut self, handle: crate::harness::ModeHandle) {
         self.status_bar.set_permission_mode(handle.clone());
         self.permission_mode = Some(handle);
+    }
+
+    fn apply_permission_mode(&mut self, mode: crate::harness::PermissionMode) {
+        if let Some(handle) = &self.permission_mode {
+            handle.set(mode);
+            self.input_composer
+                .set_error(format!("Permission mode: {mode}"));
+        }
     }
 
     /// Set provider/model configuration status for welcome screen.
@@ -492,7 +502,35 @@ impl TerminalApp {
         &mut self,
         snapshot: Arc<std::sync::RwLock<crate::context::ContextBreakdown>>,
     ) {
+        self.status_bar.set_context_snapshot(snapshot.clone());
         self.context_snapshot = Some(snapshot);
+    }
+
+    fn toggle_sidebar(&mut self) {
+        if self.layout.sidebar_toggle.is_none() {
+            self.input_composer.set_error(
+                "Sidebar requires a terminal at least 100 columns wide and 25 rows tall".into(),
+            );
+            return;
+        }
+        self.sidebar_open = !self.sidebar_open;
+        self.layout = LayoutRects::with_sidebar(
+            ratatui::layout::Rect::new(0, 0, self.width, self.height),
+            &self.theme_manager.current(),
+            self.sidebar_open,
+        );
+    }
+
+    fn sidebar_toggle_area(&self) -> Option<ratatui::layout::Rect> {
+        let area = self.layout.sidebar_toggle?;
+        let composer_height = self
+            .input_composer
+            .required_height()
+            .min(self.layout.conversation.height.saturating_sub(3));
+        Some(ratatui::layout::Rect {
+            height: area.height.saturating_sub(composer_height),
+            ..area
+        })
     }
 
     /// The `model.name` picked in `/model` since the last call; the owner of the ReAct loop
@@ -800,7 +838,7 @@ impl TerminalApp {
         } else if !self.welcome_screen.is_visible()
             && !self.approval_modal.is_visible()
             && !self.command_palette.is_visible()
-            && !self.status_bar.is_mcp_open()
+            && !self.status_bar.is_popup_open()
         {
             self.input_composer.paste(text);
         }
@@ -854,6 +892,15 @@ impl TerminalApp {
 
         if self.command_palette.is_visible() {
             self.command_palette.handle_mouse(mouse);
+            return;
+        }
+
+        if mouse.kind == MouseEventKind::Down(crossterm::event::MouseButton::Left)
+            && self.sidebar_toggle_area().is_some_and(|area| {
+                crate::ui::components::rect_contains(area, mouse.column, mouse.row)
+            })
+        {
+            self.toggle_sidebar();
             return;
         }
 
@@ -918,7 +965,7 @@ impl TerminalApp {
             return Ok(true);
         }
 
-        if clipboard::is_paste_key(key) {
+        if !self.welcome_screen.is_visible() && clipboard::is_paste_key(key) {
             if let Some(text) = self.clipboard.get_text() {
                 self.handle_paste(&text);
             }
@@ -931,6 +978,11 @@ impl TerminalApp {
         }
         if self.reasoning_picker.is_visible() {
             self.reasoning_picker.handle_key(key);
+            return Ok(true);
+        }
+
+        if self.command_palette.is_selecting_permissions() {
+            self.command_palette.handle_key(key);
             return Ok(true);
         }
 
@@ -1009,11 +1061,8 @@ impl TerminalApp {
             (KeyCode::BackTab, _)
                 if !self.approval_modal.is_visible() && !self.command_palette.is_visible() =>
             {
-                // Shift+Tab: cycle the permission mode (default → accept-edits → plan → yolo)
                 if let Some(handle) = &self.permission_mode {
-                    let mode = handle.cycle();
-                    self.input_composer
-                        .set_error(format!("Permission mode: {mode}"));
+                    self.apply_permission_mode(handle.get().next());
                 }
                 return Ok(true);
             }
@@ -1141,7 +1190,7 @@ impl TerminalApp {
             CommandAction::Help => {
                 self.emit_log(
                     crate::events::LogLevel::Info,
-                    "Help: Ctrl+P opens the command palette; type a command (/undo, /redo, /todos, /logs, /compact, /context, /mcp, /rotate, /provider, /model, /thinking, /approve, /deny) in the prompt to run it"
+                    "Help: Ctrl+P opens the command palette; type a command (/undo, /redo, /todos, /logs, /compact, /context, /sidebar, /mcp, /rotate, /provider, /model, /thinking, /permissions) in the prompt to run it"
                         .to_string(),
                 )
                 .await;
@@ -1162,30 +1211,22 @@ impl TerminalApp {
                 self.emit_log(crate::events::LogLevel::Info, "Redo requested".to_string())
                     .await;
             }
-            CommandAction::Approve => {
-                // Approve pending approval (if any)
-                if let Some(req) = self.approval_modal.request() {
-                    let _ = self
-                        .approval_tx
-                        .send(crate::events::Approval {
-                            id: req.id.clone(),
-                            decision: crate::events::ApprovalDecision::Allow,
-                        })
-                        .await;
+            CommandAction::Permissions
+            | CommandAction::SetPermissionMode(_)
+            | CommandAction::Sidebar
+                if self.approval_modal.is_visible() => {}
+            CommandAction::Permissions => {
+                if let Some(handle) = &self.permission_mode {
+                    self.command_palette.show_permissions(handle.get());
+                } else {
+                    self.input_composer
+                        .set_error("Permission mode is not available".into());
                 }
             }
-            CommandAction::Deny => {
-                // Deny pending approval (if any)
-                if let Some(req) = self.approval_modal.request() {
-                    let _ = self
-                        .approval_tx
-                        .send(crate::events::Approval {
-                            id: req.id.clone(),
-                            decision: crate::events::ApprovalDecision::Deny,
-                        })
-                        .await;
-                }
+            CommandAction::SetPermissionMode(mode) => {
+                self.apply_permission_mode(mode);
             }
+            CommandAction::Sidebar => self.toggle_sidebar(),
             CommandAction::Todos => {
                 self.todo_panel.toggle_expanded();
             }
@@ -1207,8 +1248,7 @@ impl TerminalApp {
                     .map(|snapshot| snapshot.read().unwrap_or_else(|e| e.into_inner()).clone());
                 match report {
                     Some(report) => {
-                        self.emit_log(crate::events::LogLevel::Info, report.to_string())
-                            .await;
+                        self.status_bar.show_context(Some(report));
                     }
                     None => {
                         self.emit_log(
@@ -1247,7 +1287,10 @@ impl TerminalApp {
 
         let area = ratatui::layout::Rect::new(0, 0, width, height);
         let theme = self.theme_manager.current();
-        self.layout = LayoutRects::new(area, &theme);
+        self.layout = LayoutRects::with_sidebar(area, &theme, self.sidebar_open);
+        if self.layout.sidebar_toggle.is_none() {
+            self.sidebar_open = false;
+        }
 
         // Update component widths
         self.status_bar.set_width(width);
@@ -1273,9 +1316,10 @@ impl TerminalApp {
             self.reasoning_picker.set_theme(theme.clone());
             self.input_composer.set_theme(theme.clone());
             self.welcome_screen.set_theme(theme.clone());
-            self.layout = LayoutRects::new(
+            self.layout = LayoutRects::with_sidebar(
                 ratatui::layout::Rect::new(0, 0, self.width, self.height),
                 &theme,
+                self.sidebar_open,
             );
         }
     }
@@ -1300,6 +1344,9 @@ impl TerminalApp {
 
             // Show approval modal
             if let Event::ApprovalRequest(req) = &event {
+                if self.command_palette.is_visible() {
+                    self.command_palette.hide();
+                }
                 self.approval_modal.show(req.clone());
             }
 
@@ -1391,6 +1438,17 @@ impl TerminalApp {
         }
 
         status_bar.render_mcp_popup(area, frame.buffer_mut());
+        status_bar.render_context_popup(area, frame.buffer_mut());
+        if let Some(toggle) = layout.sidebar_toggle {
+            let composer_height = input_composer
+                .required_height()
+                .min(layout.conversation.height.saturating_sub(3));
+            let toggle = ratatui::layout::Rect {
+                height: toggle.height.saturating_sub(composer_height),
+                ..toggle
+            };
+            Self::render_sidebar_toggle(frame, toggle, layout.has_right_rail(), theme);
+        }
 
         // Render modal overlays on top
         if welcome_screen.is_visible() {
@@ -1537,6 +1595,47 @@ impl TerminalApp {
         ratatui::widgets::Widget::render(paragraph, area, frame.buffer_mut());
     }
 
+    fn render_sidebar_toggle(
+        frame: &mut ratatui::Frame,
+        area: ratatui::layout::Rect,
+        open: bool,
+        theme: &Theme,
+    ) {
+        let label = if open { "‹" } else { "›" };
+        let height = area.height as usize;
+        let mut lines = Vec::new();
+        if height >= 9 {
+            lines.push(ratatui::text::Line::from(ratatui::text::Span::styled(
+                label,
+                theme.style(crate::ui::theme::SemanticRole::Tool),
+            )));
+            lines.extend("SIDEBAR".chars().map(|ch| {
+                ratatui::text::Line::from(ratatui::text::Span::styled(
+                    ch.to_string(),
+                    theme.style(crate::ui::theme::SemanticRole::CanvasMuted),
+                ))
+            }));
+        } else if height > 0 {
+            lines.push(ratatui::text::Line::from(ratatui::text::Span::styled(
+                label,
+                theme.style(crate::ui::theme::SemanticRole::Tool),
+            )));
+        }
+        let block = ratatui::widgets::Block::default()
+            .borders(ratatui::widgets::Borders::LEFT)
+            .border_style(theme.style(crate::ui::theme::SemanticRole::CanvasBorder))
+            .style(theme.style(crate::ui::theme::SemanticRole::CanvasBg));
+        ratatui::widgets::Widget::render(block, area, frame.buffer_mut());
+        let label_area = ratatui::layout::Rect {
+            y: area.y + area.height.saturating_sub(lines.len() as u16) / 2,
+            height: (lines.len() as u16).min(area.height),
+            ..area
+        };
+        let paragraph =
+            ratatui::widgets::Paragraph::new(lines).alignment(ratatui::layout::Alignment::Center);
+        ratatui::widgets::Widget::render(paragraph, label_area, frame.buffer_mut());
+    }
+
     /// Render right rail.
     fn render_right_rail(
         frame: &mut ratatui::Frame,
@@ -1651,7 +1750,7 @@ mod tests {
             (120, 40, true),
         ] {
             let area = Rect::new(0, 0, width, height);
-            let layout = LayoutRects::new(area, &theme);
+            let layout = LayoutRects::with_sidebar(area, &theme, has_rail);
             let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
             terminal
                 .draw(|frame| {
@@ -1685,6 +1784,11 @@ mod tests {
             );
             assert_eq!(text.contains("Todos"), has_rail, "{text}");
             assert_eq!(text.contains("Logs"), has_rail, "{text}");
+            if let Some(toggle) = layout.sidebar_toggle {
+                let expected = if has_rail { "‹" } else { "›" };
+                assert!(text.contains(expected), "{width}x{height}\n{text}");
+                assert!(toggle.x < width);
+            }
             let composer_y = height - 1 - composer.required_height();
             assert!(row_text(composer_y).contains("Input"), "{text}");
             assert_eq!(

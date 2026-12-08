@@ -5,6 +5,12 @@ All notable changes to okeanos are documented here. The format follows [Keep a C
 Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](docs/roadmap.md).
 
 ## [Unreleased]
+### Changed
+- `/permissions` replaces `/approve` and `/deny` in the TUI. Choose the session's permission mode from the palette or composer; individual decisions still use the approval dialog. The default remains manual approval for privileged tools.
+- The welcome screen appears only on the first interactive launch, across projects. Prompt-driven and resumed launches skip it without consuming the introduction.
+### Fixed
+- The configured welcome screen now responds to any key as its hint promises, rather than only Escape.
+- The sidebar is collapsed by default on wide terminals and can be opened with the right-edge tab or `/sidebar`; `/context` now opens the detailed context popup, also available by clicking the status-bar estimate.
 
 ## [0.46.0]
 ### Changed
