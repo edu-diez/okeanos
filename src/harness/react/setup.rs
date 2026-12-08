@@ -59,6 +59,7 @@ impl<M: Model + 'static> ReactLoop<M> {
             checks: Vec::new(),
             recovery: recovery::Recovery::default(),
             last_truncated: false,
+            output_guard: Default::default(),
             tokens_in_total: 0,
             cache_read_tokens_total: 0,
             tokens_out_total: 0,
@@ -108,14 +109,19 @@ impl<M: Model + 'static> ReactLoop<M> {
     /// Replace the model between turns, e.g. after the provider was (re)configured.
     /// The conversation keeps its history, tier and context cap.
     pub fn set_model(&mut self, model: Arc<M>) -> bool {
-        self.recovery.model_id = model.model_id().to_string();
+        let model_id = model.model_id().to_string();
+        if self.model.model_id() != model_id {
+            self.recovery.tier_source = crate::events::ModelTierSource::Session;
+        }
+        self.recovery.model_id = model_id.clone();
         if let Some(tracker) = &mut self.cost_tracker {
-            tracker.set_model(model.model_id().to_string(), model.capabilities().clone());
+            tracker.set_model(model_id, model.capabilities().clone());
         }
         let (reasoning_reset, _) = self
             .reasoning_control
             .set_model_capabilities(model.capabilities());
         self.model = model;
+        self.output_guard.reset_model();
         self.refresh_tool_overhead();
         self.refresh_context_snapshot();
         let status = self.status_snapshot();

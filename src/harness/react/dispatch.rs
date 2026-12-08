@@ -229,6 +229,7 @@ impl<M: Model + 'static> ReactLoop<M> {
             let (text, _) = crate::tool::builtin::truncate_output_with_spill(&result.output, cap);
             result.output = text;
             result.truncated = true;
+            append_truncation_guidance(&tool_call.name, &mut result.output);
         }
 
         // Store result in cache for idempotent tools (read, grep).
@@ -371,7 +372,6 @@ impl<M: Model + 'static> ReactLoop<M> {
             Verdict::Nudge(msg) => {
                 self.emit_log(LogLevel::Debug, format!("[stall] {msg}"))
                     .await;
-                self.recovery.note_call(false);
                 Ok(Some(self.error_tool_result(tool_call, msg).await))
             }
             Verdict::Continue => Ok(None),
@@ -526,5 +526,30 @@ impl<M: Model + 'static> ReactLoop<M> {
             }
         };
         Ok(self.ok_tool_result(&tool_call, output).await)
+    }
+}
+
+fn append_truncation_guidance(tool_name: &str, output: &mut String) {
+    if tool_name == "read" {
+        output.push_str(
+            "\n[Read result capped for this model. Continue with the same path using \
+             `offset` after the last shown line number and a smaller `limit`.]",
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::append_truncation_guidance;
+
+    #[test]
+    fn read_truncation_suggests_paging_with_offset_and_limit() {
+        let mut output = "truncated file contents".to_string();
+        append_truncation_guidance("read", &mut output);
+        assert!(output.contains("`offset`"));
+        assert!(output.contains("`limit`"));
+        let mut other = "truncated output".to_string();
+        append_truncation_guidance("grep", &mut other);
+        assert_eq!(other, "truncated output");
     }
 }

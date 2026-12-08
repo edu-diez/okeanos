@@ -40,7 +40,8 @@ How okeanos is structured: subsystems, data flow, boundaries and dependency rule
 - **Model capabilities own:** Declared per-model capabilities (tool_calling, structured_output, thinking, max_context, max_output, temperature_supported). Explicit TOML override for local/self-hosted models; fail closed on missing required capability.
 - **Text tool parsing owns:** Parsing raw model output into tool invocations for models without native function calling; lenient repair of common quote/bracket errors.
 - **Selective context owns:** Choosing which files to include based on task relevance (symbol scanning via ripgrep, pure Rust); capping history turns per model tier.
-- **Edit format owns:** Diff/patch vs whole-file decision per model tier; preflight validation of patches before applying; never silently truncates or partially applies.
+- **Edit format owns:** Diff/patch vs whole-file decision per model tier; preflight validation of patches before applying; never silently truncates or partially applies. In `str_replace`, an empty `old_str` creates the file or appends `new_str` (inserting a newline when needed), so long files can be written in parts.
+- **Output-limit recovery** (`src/harness/react/output_limit.rs`): replies cut off by the output-token limit are never executed partially. Cut-off native calls get `{}` arguments in history and a not-executed error result; unclosed text-format calls are dropped before lenient repair. Cut-off or empty replies get model feedback (added to context, shown as a log line) instead of a silent retry or empty completion. The per-model output budget doubles within `max_output`, a 32,768-token ceiling and the remaining context; three consecutive cut-offs without a higher budget stop the turn with an actionable error, after all tool results are recorded.
 - **Tool execution owns:** Streaming output capture, timeout enforcement, cancellation signal handling (SIGTERM→grace→SIGKILL), drain-after-exit; no tool execution blocks the ReAct loop indefinitely.
 - **Cost budget owns:** Session cost cap enforcement (USD), per-turn soft warnings, fail-closed on unknown pricing; refuses new tool calls exceeding cap, lets in-flight work finish.
 - **Tool owns:** Its own JSON schema, argument validation, execution, and result shaping. The permission layer wraps tool execution; tools do not bypass it.
@@ -60,7 +61,7 @@ How okeanos is structured: subsystems, data flow, boundaries and dependency rule
 - `ApprovalRequest` / `Approval` (id, tool, args, decision)
 - `Question` / `Answer` (id, question, options, allow_free_text / status, answer, option) — the `ask` tool's pause/resume pair, mirroring approvals
 - `Todo` (id, title, done)
-- `Status` (model, tokens_in, cache_read_tokens, tokens_out, estimated context used/cap, cost, elapsed, retries, mode, MCP availability and enabled-server names/tool counts)
+- `Status` (model, effective conversation tier and source, tokens_in, cache_read_tokens, tokens_out, estimated context used/cap, cost, elapsed, retries, mode, MCP availability and enabled-server names/tool counts)
 - `Config` (model, provider, context_cap, max_iterations, max_elapsed_sec (per turn, no limit unless set), allow_list)
 - `ModelCapabilities` (tool_calling, structured_output, thinking, max_context, max_output, temperature_supported, tier)
 - `Tier` (small / frontier) — selects prompt template, tool subset, generation params
@@ -426,6 +427,7 @@ The harness `lib` still never depends on `ui`, `headless` or `cli`, and no depen
 - **Argument checking:** `harness/react/dispatch.rs` validates args against the tool schema before execute (`tool::schema_check`), producing field-level errors with an example call.
 - **Verification:** `harness/react/verify.rs` runs `[verify].command` after successful write/edit and appends a bounded summary.
 - **Stall detection:** `harness/react/dispatch.rs` keeps a short window of call signatures + failure classes (oscillation, repeated failure) on top of the identical-call check.
+- **Weak-model recovery:** text-only requests convert prior tool calls/results to text and user-role messages before provider serialization; reduced fallback prompts retain the latest non-steered task plus bounded project instruction, memory and skills indexes. Background-job polling has a larger finite stall budget that resets on reported progress, harness-generated nudges are excluded from learned tier scoring, read-output caps suggest paging, and `okeanos models reset-tier <MODEL>` removes only the named cached tier profile.
 - **Goal pin:** `harness/react/mod.rs` appends a transient reminder message to the request (not persisted) for the small tier.
 - **Compaction scaling:** `CompactionConfig::scaled_for_window(window)` clamps token budgets to window fractions.
 

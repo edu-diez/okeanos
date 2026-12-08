@@ -41,6 +41,7 @@ mod config;
 mod dispatch;
 mod error;
 mod model_call;
+mod output_limit;
 mod parallel;
 mod prompt;
 mod reasoning;
@@ -146,6 +147,8 @@ pub struct ReactLoop<M: Model> {
     recovery: recovery::Recovery,
     /// Whether the last model response was cut off by the output token limit.
     last_truncated: bool,
+    /// Recovery state for cut-off and empty replies.
+    output_guard: output_limit::OutputGuard,
     /// Provider-reported prompt/completion tokens summed over the loop's calls.
     tokens_in_total: u64,
     /// Prompt tokens served from the provider cache over the loop's calls.
@@ -298,6 +301,7 @@ impl<M: Model + 'static> ReactLoop<M> {
 
         // Take initial snapshot
         self.take_snapshot("Session start").await?;
+        self.output_guard.reset_turn();
         self.begin_recovery_turn().await;
 
         // Set up cross-platform signal handling for Ctrl-C / SIGINT
@@ -462,6 +466,7 @@ impl<M: Model + 'static> ReactLoop<M> {
         self.iteration = 0;
         self.start_time = Instant::now();
         self.stall.reset();
+        self.output_guard.reset_turn();
         self.begin_recovery_turn().await;
 
         let mut shutdown_rx = shutdown_rx;
@@ -594,10 +599,16 @@ impl<M: Model + 'static> ReactLoop<M> {
             cache_read_tokens = tracing::field::Empty,
         );
         self.last_call = None;
-        let response = self
+        let mut response = self
             .call_model(&model_messages, shutdown_rx)
             .instrument(call_span.clone())
             .await?;
+        let verdict = self.observe_output_limit().await;
+        let cut_calls = if verdict == output_limit::OutputVerdict::Complete {
+            Vec::new()
+        } else {
+            output_limit::mark_cut_tool_calls(&mut response.tool_calls)
+        };
 
         // Record model usage cost
         let cost_before = self.cost_tracker.as_ref().map(|t| t.spent_usd());
@@ -671,16 +682,26 @@ impl<M: Model + 'static> ReactLoop<M> {
         })
         .await;
 
-        // If there are native tool calls, execute them.
+        // If there are native tool calls, execute them. Calls cut off by the output limit are
+        // never executed: the model gets an error result explaining what happened.
         if let Some(tool_calls) = response.tool_calls {
             if tool_calls.is_empty() {
-                return Ok(self.decide_without_tools(response.content));
+                return self.finish_without_tools(&response.content, &verdict).await;
             }
 
-            self.run_tool_calls(tool_calls, shutdown_rx).await?;
+            let (cut, complete): (Vec<_>, Vec<_>) = tool_calls
+                .into_iter()
+                .enumerate()
+                .partition(|(i, _)| cut_calls.contains(i));
+            let complete: Vec<_> = complete.into_iter().map(|(_, call)| call).collect();
+            if !complete.is_empty() {
+                self.run_tool_calls(complete, shutdown_rx).await?;
+            }
+            self.reject_cut_tool_calls(cut.into_iter().map(|(_, call)| call).collect(), &verdict)
+                .await?;
 
             // After tool execution, continue to next iteration
-            return Ok(LoopDecision::Continue);
+            return output_limit::continue_unless_stopped(&verdict);
         }
 
         // No native tool calls. For models without native function calling,
@@ -695,7 +716,7 @@ impl<M: Model + 'static> ReactLoop<M> {
                 .await;
         }
 
-        Ok(self.decide_without_tools(response.content))
+        self.finish_without_tools(&response.content, &verdict).await
     }
 
     /// Emit an interrupted event to the event stream.

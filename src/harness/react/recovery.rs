@@ -36,6 +36,8 @@ pub(super) struct Recovery {
     pub invalid: u32,
     /// The tier came from the classifier, so it may be lowered at runtime.
     pub adaptive_tier: bool,
+    /// Provenance of the tier reported in status and `/context`.
+    pub tier_source: crate::events::ModelTierSource,
     pub model_id: String,
     /// Where a lowered tier is remembered; `None` disables persistence.
     pub profile_path: Option<PathBuf>,
@@ -122,6 +124,13 @@ impl<M: Model + 'static> ReactLoop<M> {
             }
         }
         self.recovery.adaptive_tier = !config.has_explicit_tier(model);
+        self.recovery.tier_source = if config.has_explicit_tier(model) {
+            crate::events::ModelTierSource::Config
+        } else if crate::model::profile::load(model) == Some(self.conversation.tier()) {
+            crate::events::ModelTierSource::LearnedProfile
+        } else {
+            crate::events::ModelTierSource::Classifier
+        };
         self.recovery.model_id = model.to_string();
         self.recovery.profile_path = crate::model::profile::default_path();
         self
@@ -291,6 +300,7 @@ impl<M: Model + 'static> ReactLoop<M> {
         };
         let (calls, invalid) = (self.recovery.calls, self.recovery.invalid);
         self.conversation.lower_tier(target);
+        self.recovery.tier_source = crate::events::ModelTierSource::AdaptiveDowngrade;
         let format = self.conversation.capabilities().edit_format;
         crate::tool::tier::downgrade_registry(&mut self.tools, target, format);
         self.recovery.reset_validity();
@@ -310,6 +320,7 @@ impl<M: Model + 'static> ReactLoop<M> {
             )
             .await;
         }
+        self.emit_status().await;
     }
 
     async fn run_pending_candidates(

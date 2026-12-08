@@ -44,6 +44,17 @@ pub fn save_to(path: &Path, model_id: &str, tier: ModelTier) -> std::io::Result<
     crate::tool::builtin::fsio::atomic_write(path, text.as_bytes())
 }
 
+/// Remove a learned tier for one model, preserving profiles for other models.
+pub fn reset_from(path: &Path, model_id: &str) -> std::io::Result<bool> {
+    let mut profiles = read(path);
+    if profiles.remove(model_id).is_none() {
+        return Ok(false);
+    }
+    let text = serde_json::to_string_pretty(&profiles).map_err(std::io::Error::other)?;
+    crate::tool::builtin::fsio::atomic_write(path, text.as_bytes())?;
+    Ok(true)
+}
+
 /// [`load_from`] at the default path.
 pub fn load(model_id: &str) -> Option<ModelTier> {
     load_from(&default_path()?, model_id)
@@ -54,6 +65,14 @@ pub fn save(model_id: &str, tier: ModelTier) -> std::io::Result<()> {
     match default_path() {
         Some(p) => save_to(&p, model_id, tier),
         None => Ok(()),
+    }
+}
+
+/// Reset the learned tier for a model at the default path.
+pub fn reset(model_id: &str) -> std::io::Result<bool> {
+    match default_path() {
+        Some(path) => reset_from(&path, model_id),
+        None => Ok(false),
     }
 }
 
@@ -72,5 +91,18 @@ mod tests {
         assert_eq!(load_from(&path, "m"), Some(ModelTier::Mid));
         save_to(&path, "m", ModelTier::Small).unwrap();
         assert_eq!(load_from(&path, "m"), Some(ModelTier::Small));
+    }
+
+    #[test]
+    fn reset_removes_only_the_selected_model_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profiles.json");
+        save_to(&path, "one", ModelTier::Small).unwrap();
+        save_to(&path, "two", ModelTier::Mid).unwrap();
+
+        assert!(reset_from(&path, "one").unwrap());
+        assert_eq!(load_from(&path, "one"), None);
+        assert_eq!(load_from(&path, "two"), Some(ModelTier::Mid));
+        assert!(!reset_from(&path, "missing").unwrap());
     }
 }

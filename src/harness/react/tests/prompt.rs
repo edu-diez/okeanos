@@ -29,6 +29,91 @@ fn normal_and_fallback_requests_describe_the_execution_workspace() {
     }
 }
 
+#[test]
+fn text_only_requests_encode_tool_results_as_user_messages() {
+    let mut loop_ = make_loop(MockModel::small("small"), ToolRegistry::new());
+    loop_
+        .conversation
+        .add_user_message("do the task".into())
+        .unwrap();
+    loop_
+        .conversation
+        .add_assistant_message(
+            String::new(),
+            Some(vec![crate::events::ToolCall {
+                id: "call-1".into(),
+                name: "read".into(),
+                args: serde_json::json!({"path": "file"}),
+                status: crate::events::ToolCallStatus::Pending,
+            }]),
+            None,
+        )
+        .unwrap();
+    loop_
+        .conversation
+        .add_tool_message("file contents".into(), "call-1".into())
+        .unwrap();
+
+    let request = loop_.build_model_messages();
+    assert!(
+        request
+            .iter()
+            .all(|message| message.role != ModelRole::Tool)
+    );
+    assert!(
+        request
+            .iter()
+            .any(|message| message.content.contains("<tool_call name=\"read\">"))
+    );
+    assert!(
+        request
+            .iter()
+            .any(|message| message.content.contains("Tool result:\nfile contents"))
+    );
+}
+
+#[test]
+fn fallback_keeps_the_original_task_and_compact_project_context() {
+    let mut loop_ = make_loop(MockModel::small("small"), ToolRegistry::new());
+    let components = crate::context::conversation::PromptComponents {
+        instructions: vec![crate::context::memory::InstructionFile {
+            path: "AGENTS.md".into(),
+            content: "follow project conventions".into(),
+            omitted_bytes: 0,
+        }],
+        memory_index: "memory topic index".into(),
+        skills_index: "available skill index".into(),
+    };
+    let mut conversation = Conversation::with_system_prompt_components(
+        "system".into(),
+        100_000,
+        loop_.model.capabilities().clone(),
+        components,
+    );
+    conversation
+        .add_user_message("original task".into())
+        .unwrap();
+    for i in 0..4 {
+        conversation
+            .add_assistant_message(format!("work {i}"), None, None)
+            .unwrap();
+        conversation
+            .add_tool_message(format!("result {i}"), format!("call-{i}"))
+            .unwrap();
+    }
+    loop_.conversation = conversation;
+
+    let request = loop_.build_simpler_model_messages();
+    assert!(request[0].content.contains("follow project conventions"));
+    assert!(request[0].content.contains("memory topic index"));
+    assert!(request[0].content.contains("available skill index"));
+    assert!(
+        request
+            .iter()
+            .any(|message| message.content == "original task")
+    );
+}
+
 #[tokio::test]
 async fn text_validation_feedback_and_schemas_survive_fallback() {
     let mut tools = ToolRegistry::new();

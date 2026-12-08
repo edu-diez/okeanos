@@ -18,6 +18,8 @@ pub struct MockModel {
     model_id: String,
     responses: Arc<Mutex<VecDeque<MockResponse>>>,
     streaming: bool,
+    /// `max_tokens` of every request, in order.
+    max_tokens_seen: Arc<Mutex<Vec<Option<usize>>>>,
 }
 
 /// A pre-programmed response for the mock model.
@@ -28,6 +30,8 @@ pub struct MockResponse {
     pub thinking: Option<String>,
     pub usage: Option<Usage>,
     pub should_error: Option<ModelError>,
+    /// Report the reply as cut off by the output-token limit.
+    pub truncated: bool,
 }
 
 impl MockModel {
@@ -38,6 +42,44 @@ impl MockModel {
             model_id: model_id.into(),
             responses: Arc::new(Mutex::new(VecDeque::new())),
             streaming: false,
+            max_tokens_seen: Arc::default(),
+        }
+    }
+
+    /// `max_tokens` requested by each call so far.
+    pub fn requested_max_tokens(&self) -> Vec<Option<usize>> {
+        self.max_tokens_seen.lock().unwrap().clone()
+    }
+
+    /// Mark a response as cut off by the output-token limit.
+    pub fn truncated(mut response: MockResponse) -> MockResponse {
+        response.truncated = true;
+        response
+    }
+
+    fn next_response(&self, params: &GenerationParams) -> Result<MockResponse, ModelError> {
+        self.max_tokens_seen.lock().unwrap().push(params.max_tokens);
+        let response = self
+            .responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(MockResponse {
+                content: "Mock response (queue empty)".into(),
+                tool_calls: None,
+                thinking: None,
+                usage: Some(Usage {
+                    prompt_tokens: 0,
+                    completion_tokens: 10,
+                    total_tokens: 10,
+                    ..Default::default()
+                }),
+                should_error: None,
+                truncated: false,
+            });
+        match response.should_error {
+            Some(err) => Err(err),
+            None => Ok(response),
         }
     }
 
@@ -116,6 +158,7 @@ impl MockModel {
                 ..Default::default()
             }),
             should_error: None,
+            truncated: false,
         }
     }
 
@@ -136,6 +179,7 @@ impl MockModel {
                 ..Default::default()
             }),
             should_error: None,
+            truncated: false,
         }
     }
 
@@ -147,6 +191,7 @@ impl MockModel {
             thinking: None,
             usage: None,
             should_error: Some(error),
+            truncated: false,
         }
     }
 
@@ -174,26 +219,10 @@ impl Model for MockModel {
     async fn complete(
         &self,
         _messages: &[ModelMessage],
-        _params: &GenerationParams,
+        params: &GenerationParams,
         _tools: Option<&[ToolSpec]>,
     ) -> Result<ModelResponse, ModelError> {
-        let mut queue = self.responses.lock().unwrap();
-        let response = queue.pop_front().unwrap_or(MockResponse {
-            content: "Mock response (queue empty)".into(),
-            tool_calls: None,
-            thinking: None,
-            usage: Some(Usage {
-                prompt_tokens: 0,
-                completion_tokens: 10,
-                total_tokens: 10,
-                ..Default::default()
-            }),
-            should_error: None,
-        });
-
-        if let Some(err) = response.should_error {
-            return Err(err);
-        }
+        let response = self.next_response(params)?;
 
         Ok(ModelResponse {
             content: response.content,
@@ -206,15 +235,15 @@ impl Model for MockModel {
 
     async fn stream(
         &self,
-        messages: &[ModelMessage],
+        _messages: &[ModelMessage],
         params: &GenerationParams,
         _tools: Option<&[ToolSpec]>,
     ) -> Result<
         Pin<Box<dyn Stream<Item = Result<ModelStreamChunk, ModelError>> + Send + 'static>>,
         ModelError,
     > {
-        // For streaming, we get the complete response and chunk it
-        let response = self.complete(messages, params, None).await?;
+        let response = self.next_response(params)?;
+        let truncated = response.truncated;
 
         let content = response.content;
         let chunk_size = if self.streaming {
@@ -235,6 +264,7 @@ impl Model for MockModel {
                     thinking: response.thinking.clone(),
                     finished: true,
                     usage: response.usage.clone(),
+                    truncated,
                     ..Default::default()
                 });
             }
@@ -255,7 +285,7 @@ impl Model for MockModel {
                     },
                     finished,
                     usage: if finished { response.usage.clone() } else { None },
-                    truncated: false,
+                    truncated: finished && truncated,
                     ..Default::default()
                 });
 

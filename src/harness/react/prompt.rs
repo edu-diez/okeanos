@@ -232,6 +232,7 @@ impl<M: Model + 'static> ReactLoop<M> {
             .tools
             .filtered_specs(&self.config.fallback.reduced_tool_set);
         simpler_prompt.push_str(&TextToolParser::generate_system_prompt_snippet(&specs));
+        append_fallback_project_context(&mut simpler_prompt, self.conversation.prompt_components());
         let mut messages = Vec::with_capacity(self.conversation.message_count() + 1);
 
         messages.push(ModelMessage {
@@ -244,7 +245,18 @@ impl<M: Model + 'static> ReactLoop<M> {
         let max_turns = 3;
         let history = self.conversation.messages();
         let start = history.len().saturating_sub(max_turns * 2);
-        for msg in &history[start..] {
+        let task_index = history
+            .iter()
+            .rposition(|msg| msg.role == crate::events::MessageRole::User && !msg.extras.steered);
+        let mut selected: Vec<usize> = (start..history.len()).collect();
+        if let Some(task_index) = task_index
+            && !selected.contains(&task_index)
+        {
+            selected.push(task_index);
+            selected.sort_unstable();
+        }
+        for index in selected {
+            let msg = &history[index];
             messages.push(ModelMessage {
                 role: match msg.role {
                     crate::events::MessageRole::User => ModelRole::User,
@@ -265,6 +277,7 @@ impl<M: Model + 'static> ReactLoop<M> {
             });
         }
 
+        serialize_text_tool_exchange(&mut messages);
         messages
     }
 
@@ -308,6 +321,71 @@ impl<M: Model + 'static> ReactLoop<M> {
             });
         }
 
+        if !self.model.capabilities().tool_calling {
+            serialize_text_tool_exchange(&mut messages);
+        }
         messages
+    }
+}
+
+fn append_fallback_project_context(
+    prompt: &mut String,
+    components: &crate::context::conversation::PromptComponents,
+) {
+    const MAX_CONTEXT_BYTES: usize = 4_000;
+    let mut remaining = MAX_CONTEXT_BYTES;
+    for instruction in &components.instructions {
+        if remaining == 0 {
+            break;
+        }
+        let content = truncate_at_char_boundary(&instruction.content, remaining);
+        prompt.push_str(&format!(
+            "\n\n## Project instructions: {}\n{}",
+            instruction.path.display(),
+            content
+        ));
+        remaining = remaining.saturating_sub(content.len());
+    }
+    for (heading, text) in [
+        ("Memory index", &components.memory_index),
+        ("Skills index", &components.skills_index),
+    ] {
+        if remaining == 0 || text.is_empty() {
+            continue;
+        }
+        let content = truncate_at_char_boundary(text, remaining);
+        prompt.push_str(&format!("\n\n## {heading}\n{content}"));
+        remaining = remaining.saturating_sub(content.len());
+    }
+}
+
+fn truncate_at_char_boundary(text: &str, max_bytes: usize) -> &str {
+    let mut end = text.len().min(max_bytes);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn serialize_text_tool_exchange(messages: &mut [ModelMessage]) {
+    for message in messages {
+        match message.role {
+            ModelRole::Assistant => {
+                if let Some(calls) = message.tool_calls.take() {
+                    for call in calls {
+                        message.content.push_str(&format!(
+                            "\n<tool_call name=\"{}\">{}</tool_call>",
+                            call.name, call.args
+                        ));
+                    }
+                }
+            }
+            ModelRole::Tool => {
+                message.role = ModelRole::User;
+                message.content = format!("Tool result:\n{}", message.content);
+                message.tool_call_id = None;
+            }
+            _ => {}
+        }
     }
 }

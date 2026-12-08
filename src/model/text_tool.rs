@@ -130,6 +130,17 @@ impl TextToolParser {
         Ok(calls)
     }
 
+    /// When output was cut off inside a tool call, split it into the text before that call
+    /// and the cut-off call's name (if its opening tag survived). `None` when every call
+    /// is closed.
+    pub fn split_unclosed(output: &str) -> Option<(&str, Option<String>)> {
+        let open = output.rfind(OPEN_TAG)?;
+        if output[open..].contains(CLOSE_TAG) {
+            return None;
+        }
+        Some((&output[..open], Self::extract_tool_name(&output[open..])))
+    }
+
     /// Validate parsed tool calls against the tool schemas in the registry.
     ///
     /// Returns structured errors for unknown tools or schema violations.
@@ -749,6 +760,16 @@ mod tests {
         let mut registry = ToolRegistry::new();
         registry.register(crate::tool::RunTool::new());
         assert!(TextToolParser::validate(&calls, &registry).is_ok());
+    }
+
+    #[test]
+    fn split_unclosed_separates_a_cut_off_call() {
+        let output = "<tool_call name=\"a\">{}</tool_call> text <tool_call name=\"write\">{\"content\": \"par";
+        let (done, name) = TextToolParser::split_unclosed(output).unwrap();
+        assert_eq!(done, "<tool_call name=\"a\">{}</tool_call> text ");
+        assert_eq!(name.as_deref(), Some("write"));
+        assert!(TextToolParser::split_unclosed("<tool_call name=\"a\">{}</tool_call>").is_none());
+        assert!(TextToolParser::split_unclosed("plain text").is_none());
     }
 
     #[test]

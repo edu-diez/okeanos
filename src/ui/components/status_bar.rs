@@ -158,7 +158,7 @@ impl StatusBar {
         let line = self.build_line(status);
         let mut x = area.x;
         for (index, span) in line.spans.iter().enumerate() {
-            if index == 3 {
+            if span.content.starts_with('~') || span.content == "context unavailable" {
                 self.context_hit = RRect::new(
                     x.min(area.right()),
                     area.y,
@@ -231,7 +231,15 @@ impl StatusBar {
             .as_ref()
             .map(|level| format!(" ({level})"))
             .unwrap_or_default();
-        let budget = (self.width as usize).saturating_sub(tail.iter().map(Span::width).sum());
+        let mut tier = status
+            .tier
+            .map(|tier| format!("  tier: {tier}"))
+            .unwrap_or_default();
+        let mut budget = (self.width as usize).saturating_sub(tail.iter().map(Span::width).sum());
+        if tier.width() >= budget {
+            tier.clear();
+        }
+        budget = budget.saturating_sub(tier.width());
         if reasoning.width() >= budget {
             reasoning.clear();
         }
@@ -240,6 +248,9 @@ impl StatusBar {
             self.theme.style(SemanticRole::Tool),
         )];
         spans.push(Span::styled(reasoning, muted));
+        if !tier.is_empty() {
+            spans.push(Span::styled(tier, muted));
+        }
         spans.extend(tail);
         Line::from(spans)
     }
@@ -291,6 +302,13 @@ impl StatusBar {
             || vec!["Context breakdown is not available yet.".to_string()],
             |report| report.to_string().lines().map(str::to_owned).collect(),
         );
+        if let Some(status) = self.status.as_ref()
+            && let (Some(tier), Some(source)) = (status.tier, status.tier_source)
+        {
+            self.context_lines
+                .insert(0, format!("Effective model tier: {tier} ({source})"));
+            self.context_lines.insert(1, String::new());
+        }
         self.context_open = true;
         self.context_scroll = 0;
     }
@@ -661,6 +679,8 @@ mod tests {
     fn status() -> Status {
         Status {
             model: "m".into(),
+            tier: None,
+            tier_source: None,
             provider_configured: true,
             tokens_in: 10,
             cache_read_tokens: 0,
@@ -691,6 +711,38 @@ mod tests {
         assert_eq!(text(&bar.build_line(&s)), "m  ~159.7K (16%)  ~$1.24");
         s.retries = 2;
         assert!(text(&bar.build_line(&s)).ends_with("  retries: 2"));
+    }
+
+    #[test]
+    fn tier_badge_fits_at_minimum_and_comfortable_widths() {
+        for width in [80, 120] {
+            let mut bar = StatusBar::default();
+            bar.set_width(width);
+            let mut s = status();
+            s.tier = Some(crate::model::ModelTier::Small);
+            s.tier_source = Some(crate::events::ModelTierSource::Classifier);
+            let line = text(&bar.build_line(&s));
+            assert!(line.contains("tier: small"));
+            assert!(
+                UnicodeWidthStr::width(line.as_str()) <= width as usize,
+                "status overflows at width {width}: {line}"
+            );
+        }
+    }
+
+    #[test]
+    fn context_popup_identifies_the_tier_source() {
+        let mut bar = StatusBar::default();
+        let mut s = status();
+        s.tier = Some(crate::model::ModelTier::Mid);
+        s.tier_source = Some(crate::events::ModelTierSource::LearnedProfile);
+        bar.update(s);
+        bar.show_context(None);
+        assert_eq!(
+            bar.context_lines[0],
+            "Effective model tier: mid (learned model profile)"
+        );
+        assert!(bar.context_lines[2].contains("not available"));
     }
 
     #[test]
@@ -995,6 +1047,8 @@ mod tests {
     fn older_status_events_remain_readable_without_inventing_context_or_server_details() {
         let mut value = serde_json::to_value(with_servers(1)).unwrap();
         value.as_object_mut().unwrap().remove("context");
+        value.as_object_mut().unwrap().remove("tier");
+        value.as_object_mut().unwrap().remove("tier_source");
         value["mcp"]
             .as_object_mut()
             .unwrap()

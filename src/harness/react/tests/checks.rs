@@ -327,6 +327,10 @@ async fn mostly_invalid_calls_lower_the_tier_and_remember_it() {
     run_one(&mut loop_, "go").await.unwrap();
     assert_eq!(loop_.conversation().tier(), ModelTier::Mid);
     assert_eq!(
+        loop_.status_snapshot().tier_source,
+        Some(crate::events::ModelTierSource::AdaptiveDowngrade)
+    );
+    assert_eq!(
         crate::model::profile::load_from(&profile, "m"),
         Some(ModelTier::Mid)
     );

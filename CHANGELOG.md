@@ -5,10 +5,16 @@ All notable changes to okeanos are documented here. The format follows [Keep a C
 Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](docs/roadmap.md).
 
 ## [Unreleased]
+### Added
+- The status bar shows the active conversation tier beside the model. `/context` explains whether it came from classification, config, a learned profile, an adaptive downgrade, or was retained after a model switch.
 ### Changed
 - `/permissions` replaces `/approve` and `/deny` in the TUI. Choose the session's permission mode from the palette or composer; individual decisions still use the approval dialog. The default remains manual approval for privileged tools.
 - The welcome screen appears only on the first interactive launch, across projects. Prompt-driven and resumed launches skip it without consuming the introduction.
 ### Fixed
+- Text-only model requests no longer serialize tool results with an invalid provider `tool` role. Reduced fallback prompts retain the active task and compact project context; background-job polling gets a larger bounded stall window that resets on progress, and harness nudges no longer count against learned tier scoring.
+- Capped `read` results now direct models to page with `offset` and `limit`. `okeanos models reset-tier <MODEL>` clears an individual learned model tier without affecting explicit configuration.
+- Replies cut off by the output-token limit no longer loop until the iteration limit or run with partial arguments. Cut-off tool calls are rejected without execution, the model is told to work in smaller steps, the output budget is raised when the model allows it, and repeated cut-offs stop with an error explaining how to raise the limit. Empty replies get one nudge instead of silently ending the turn.
+- `edit` with an empty `old_str` now creates a file or appends to it, so small models (which have no `write` tool) can create files and every model can write long files in parts.
 - Model requests now include the host OS and execution directory, and Windows `run` guidance uses Windows commands. Text-only models retain argument instructions and receive reduced tool schemas plus validation feedback on fallback, rather than retrying without that guidance.
 - A saved model with missing capability metadata no longer blocks interactive startup. The model picker opens so you can choose a replacement without deleting your configuration; requests remain blocked until a usable model is selected.
 - The configured welcome screen now responds to any key as its hint promises, rather than only Escape.
