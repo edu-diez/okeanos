@@ -47,6 +47,35 @@ read-only tools (delegate broad searches to the `explore` agent), then call `exi
 a concrete step-by-step plan. Do not start implementing until it is approved.";
 
 impl<M: Model + 'static> ReactLoop<M> {
+    pub(super) fn append_execution_context(&self, prompt: &mut String) {
+        let cwd = self
+            .tools
+            .get("run")
+            .and_then(|tool| {
+                tool.as_any()
+                    .downcast_ref::<crate::tool::RunTool>()
+                    .and_then(|tool| tool.working_dir())
+                    .map(std::path::Path::to_path_buf)
+            })
+            .or_else(|| {
+                self.workspace_scope
+                    .as_ref()
+                    .map(|scope| scope.base_dir().to_path_buf())
+            })
+            .or_else(|| std::env::current_dir().ok());
+        prompt.push_str(&format!(
+            "\n\n## Execution environment\nHost OS: {}. Commands must match this OS; \
+             no shell or aliases are implicit.",
+            std::env::consts::OS,
+        ));
+        if let Some(cwd) = cwd {
+            prompt.push_str(&format!(
+                "\nWorking directory (JSON string): {}",
+                serde_json::json!(cwd),
+            ));
+        }
+    }
+
     /// Describe the context assembled for the next model request.
     pub fn context_breakdown(&self) -> crate::context::ContextBreakdown {
         let request = self.build_model_messages();
@@ -194,12 +223,20 @@ impl<M: Model + 'static> ReactLoop<M> {
     pub(super) fn build_simpler_model_messages(&self) -> Vec<ModelMessage> {
         use crate::model::model_trait::system_prompt_template;
 
-        let simpler_prompt = system_prompt_template(ModelTier::Small);
+        let mut simpler_prompt = system_prompt_template(ModelTier::Small).to_string();
+        self.append_execution_context(&mut simpler_prompt);
+        if self.policy.mode() == crate::harness::policy::PermissionMode::Plan {
+            simpler_prompt.push_str(PLAN_MODE_NOTE);
+        }
+        let specs = self
+            .tools
+            .filtered_specs(&self.config.fallback.reduced_tool_set);
+        simpler_prompt.push_str(&TextToolParser::generate_system_prompt_snippet(&specs));
         let mut messages = Vec::with_capacity(self.conversation.message_count() + 1);
 
         messages.push(ModelMessage {
             role: ModelRole::System,
-            content: simpler_prompt.to_string(),
+            content: simpler_prompt,
             ..Default::default()
         });
 
@@ -235,6 +272,10 @@ impl<M: Model + 'static> ReactLoop<M> {
     /// system prompt when the model does not support native function calling.
     pub(super) fn build_model_messages(&self) -> Vec<ModelMessage> {
         let mut messages = self.conversation.to_model_messages();
+
+        if let Some(system_msg) = messages.first_mut() {
+            self.append_execution_context(&mut system_msg.content);
+        }
 
         if self.policy.mode() == crate::harness::policy::PermissionMode::Plan
             && let Some(system_msg) = messages.first_mut()

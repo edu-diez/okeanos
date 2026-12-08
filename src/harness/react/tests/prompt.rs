@@ -1,6 +1,64 @@
 use super::super::*;
 
 use super::super::prompt::goal_reminder;
+use super::common::*;
+
+#[test]
+fn normal_and_fallback_requests_describe_the_execution_workspace() {
+    let dir = tempfile::tempdir().unwrap();
+    for model in [MockModel::small("small"), MockModel::frontier("frontier")] {
+        let mut tools = ToolRegistry::new();
+        tools.register(crate::tool::RunTool::new().with_working_dir(dir.path().to_path_buf()));
+        tools.register(TestTool::new("not-in-fallback"));
+        let loop_ =
+            make_loop(model, tools).with_project_root(dir.path().join("not-the-process-cwd"));
+        let normal = loop_.build_model_messages();
+        let fallback = loop_.build_simpler_model_messages();
+        for request in [&normal, &fallback] {
+            let system = &request[0].content;
+            assert!(system.contains(&format!("Host OS: {}", std::env::consts::OS)));
+            assert!(system.contains(&serde_json::json!(dir.path()).to_string()));
+            assert!(!system.contains("not-the-process-cwd"));
+        }
+        assert!(!fallback[0].content.contains("not-in-fallback"));
+        let report = loop_.context_breakdown_for(&normal);
+        assert!(
+            report.system_prompt.tokens
+                > crate::context::TokenCounter.count_message("system", "system")
+        );
+    }
+}
+
+#[tokio::test]
+async fn text_validation_feedback_and_schemas_survive_fallback() {
+    let mut tools = ToolRegistry::new();
+    tools.register(crate::tool::RunTool::new());
+    tools.register(TestTool::new("not-in-fallback"));
+    let mut loop_ = make_loop(MockModel::small("small"), tools);
+    loop_.config.fallback.reduced_tool_set = vec!["run".into()];
+    let (_tx, mut shutdown_rx) = mpsc::channel(1);
+    let result = loop_
+        .execute_text_tool_calls_once(
+            "<tool_call name=\"run\">{}</tool_call>",
+            &mut shutdown_rx,
+            None,
+        )
+        .await;
+    assert!(matches!(result, Err(ReactError::Tool(_))));
+    let request = loop_.build_simpler_model_messages();
+    assert!(request[0].content.contains("required: command"));
+    assert!(request[0].content.contains("Executable name or path only"));
+    assert!(!request[0].content.contains("not-in-fallback"));
+    assert!(request.last().unwrap().content.contains("command"));
+    assert!(
+        request
+            .last()
+            .unwrap()
+            .content
+            .contains("rejected before execution")
+    );
+    assert!(tool_messages(&loop_).is_empty());
+}
 
 #[test]
 fn goal_reminder_only_when_task_is_far_behind_a_tool_result() {

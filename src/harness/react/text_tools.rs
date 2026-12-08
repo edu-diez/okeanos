@@ -146,6 +146,23 @@ impl<M: Model + 'static> ReactLoop<M> {
             .await;
         if let Err(ReactError::Tool(msg)) = &result {
             self.note_invalid_call("text-tool-call", msg).await;
+            let feedback = format!(
+                "Tool call rejected before execution: {msg}. Correct the call using the \
+                 advertised tool schema; do not repeat the same invalid arguments."
+            );
+            self.conversation
+                .add_user_message(feedback.clone())
+                .context("failed to add text tool validation feedback")?;
+            self.emit_message(Message {
+                role: MessageRole::User,
+                content: feedback,
+                tool_calls: None,
+                tool_call_id: None,
+                ts: current_timestamp(),
+                thinking: None,
+                extras: Default::default(),
+            })
+            .await;
         }
         result
     }

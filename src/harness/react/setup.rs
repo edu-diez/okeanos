@@ -9,15 +9,11 @@ impl<M: Model + 'static> ReactLoop<M> {
         config: ReactConfig,
         event_tx: EventSender,
     ) -> Self {
-        let mut conversation = conversation;
-        let specs = tools.specs();
-        let tool_overhead = tool_overhead_tokens(&specs, model.capabilities().tool_calling);
-        conversation.set_tool_overhead(tool_overhead);
         let reasoning_control = ReasoningControl::new(
             model.capabilities(),
             config.generation_params.reasoning.clone(),
         );
-        Self {
+        let mut loop_ = Self {
             model,
             reasoning_control,
             summarizer: None,
@@ -69,7 +65,9 @@ impl<M: Model + 'static> ReactLoop<M> {
             meta_emitted: false,
             last_call: None,
             context_warned: None,
-        }
+        };
+        loop_.refresh_tool_overhead();
+        loop_
     }
 
     /// Set the project root for selective context inclusion.
@@ -84,6 +82,7 @@ impl<M: Model + 'static> ReactLoop<M> {
         scope: Arc<crate::tool::workspace::WorkspaceScope>,
     ) -> Self {
         self.workspace_scope = Some(scope);
+        self.refresh_tool_overhead();
         self
     }
 
@@ -344,7 +343,10 @@ impl<M: Model + 'static> ReactLoop<M> {
     pub(super) fn refresh_tool_overhead(&mut self) {
         let specs = self.tools.specs();
         let overhead = tool_overhead_tokens(&specs, self.model.capabilities().tool_calling);
-        self.conversation.set_tool_overhead(overhead);
+        let mut environment = String::new();
+        self.append_execution_context(&mut environment);
+        self.conversation
+            .set_tool_overhead(overhead + crate::context::TokenCounter.count(&environment));
     }
 
     /// Set how to build models for profiles that name one explicitly.

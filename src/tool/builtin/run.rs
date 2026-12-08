@@ -55,6 +55,10 @@ impl RunTool {
         self
     }
 
+    pub(crate) fn working_dir(&self) -> Option<&std::path::Path> {
+        self.cwd.as_deref()
+    }
+
     pub fn with_workspace_scope(
         mut self,
         scope: std::sync::Arc<crate::tool::workspace::WorkspaceScope>,
@@ -69,24 +73,28 @@ impl Tool for RunTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec::new(
             "run",
-            "Execute a local command (no shell) with a timeout (default 120s). stdin is closed.",
+            if cfg!(windows) {
+                "Run one executable with separate args (no shell; stdin closed; timeout 120s). Windows listing: {\"command\":\"cmd\",\"args\":[\"/C\",\"dir\"]}; pwd/ls and aliases are not executables."
+            } else {
+                "Run one executable with separate args (no shell; stdin closed; timeout 120s). Example: {\"command\":\"ls\",\"args\":[\"-la\"]}, not {\"command\":\"ls -la\"}."
+            },
             serde_json::json!({
                 "type": "object",
                 "properties": {
                     "command": {
                         "type": "string",
-                        "description": "Executable name or path only, without arguments or surrounding quotes. Example: \"ls\", not \"ls -la\"."
+                        "description": "Executable name or path only, without arguments or surrounding quotes."
                     },
                     "args": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Separate arguments, e.g. [\"-la\"]. No shell expansion: for operators/pipes/redirection explicitly run sh with [\"-c\", \"script\"] on Unix, or cmd with [\"/C\", \"script\"] on Windows."
+                        "description": "Literal arguments. For shell syntax explicitly run sh with [\"-c\", \"script\"] on Unix, or cmd with [\"/C\", \"script\"] on Windows."
                     },
                     "timeout_secs": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 3600,
-                        "description": "Maximum seconds to wait before killing the process tree (default 120; for background jobs, no limit unless set)."
+                        "description": "Seconds before killing the process tree (default 120; background: unlimited unless set)."
                     },
                     "background": {
                         "type": "boolean",
@@ -298,12 +306,20 @@ pub(super) fn spawn_piped_in_dir(
         if e.kind() == std::io::ErrorKind::NotFound {
             message.push_str(
                 ". run treats 'command' as one executable name, not a command line. \
-                 Put arguments in 'args', e.g. {\"command\":\"ls\",\"args\":[\"-la\"]}. \
-                 Shell operators (&&, |, >) require an explicit shell invocation: ",
+                 Put arguments in 'args'. ",
             );
             if cfg!(windows) {
+                message.push_str(
+                    "This host is Windows: pwd/ls and PowerShell aliases are not standalone \
+                     executables. List files with {\"command\":\"cmd\",\"args\":[\"/C\",\"dir\"]}. \
+                     Shell operators (&&, |, >) require an explicit shell invocation: ",
+                );
                 message.push_str(r#"{"command":"cmd","args":["/C","echo hello && echo world"]}"#);
             } else {
+                message.push_str(
+                    "Example: {\"command\":\"ls\",\"args\":[\"-la\"]}. \
+                     Shell operators (&&, |, >) require an explicit shell invocation: ",
+                );
                 message.push_str(r#"{"command":"sh","args":["-c","echo hello && echo world"]}"#);
             }
             message.push_str(
@@ -765,9 +781,17 @@ mod tests {
                     .to_string();
                 assert!(error.contains(command), "{error}");
                 assert!(
-                    error.contains(r#"{"command":"ls","args":["-la"]}"#),
+                    error.contains(if cfg!(windows) {
+                        r#"{"command":"cmd","args":["/C","dir"]}"#
+                    } else {
+                        r#"{"command":"ls","args":["-la"]}"#
+                    }),
                     "{error}"
                 );
+                if cfg!(windows) {
+                    assert!(!error.contains(r#""command":"ls""#), "{error}");
+                    assert!(error.contains("This host is Windows"), "{error}");
+                }
                 assert!(error.contains(example), "{error}");
             }
         }

@@ -9,6 +9,7 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 - `/permissions` replaces `/approve` and `/deny` in the TUI. Choose the session's permission mode from the palette or composer; individual decisions still use the approval dialog. The default remains manual approval for privileged tools.
 - The welcome screen appears only on the first interactive launch, across projects. Prompt-driven and resumed launches skip it without consuming the introduction.
 ### Fixed
+- Model requests now include the host OS and execution directory, and Windows `run` guidance uses Windows commands. Text-only models retain argument instructions and receive reduced tool schemas plus validation feedback on fallback, rather than retrying without that guidance.
 - A saved model with missing capability metadata no longer blocks interactive startup. The model picker opens so you can choose a replacement without deleting your configuration; requests remain blocked until a usable model is selected.
 - The configured welcome screen now responds to any key as its hint promises, rather than only Escape.
 - The sidebar is collapsed by default on wide terminals and can be opened with the right-edge tab or `/sidebar`; `/context` now opens the detailed context popup, also available by clicking the status-bar estimate.

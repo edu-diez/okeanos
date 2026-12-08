@@ -95,7 +95,12 @@ impl TextToolParser {
                     let enum_str = enum_vals
                         .map(|v| format!(" (enum: {})", v))
                         .unwrap_or_default();
-                    lines.push(format!("    {key}: {ty}{enum_str}"));
+                    let description = prop
+                        .get("description")
+                        .and_then(|d| d.as_str())
+                        .map(|d| format!(" - {d}"))
+                        .unwrap_or_default();
+                    lines.push(format!("    {key}: {ty}{enum_str}{description}"));
                 }
             }
             lines.push(String::new());
@@ -722,6 +727,28 @@ mod tests {
     fn test_generate_system_prompt_snippet_empty() {
         let snippet = TextToolParser::generate_system_prompt_snippet(&[]);
         assert!(snippet.is_empty());
+    }
+
+    #[test]
+    fn text_schema_preserves_run_argument_guidance() {
+        let spec = crate::tool::RunTool::new().spec();
+        let snippet = TextToolParser::generate_system_prompt_snippet(&[spec]);
+        assert!(snippet.contains("required: command"));
+        assert!(snippet.contains("command: string - Executable name or path only"));
+        assert!(snippet.contains("args: array - Literal arguments"));
+        assert!(snippet.contains("explicitly run sh"));
+        let example = if cfg!(windows) {
+            r#"{"command":"cmd","args":["/C","dir"]}"#
+        } else {
+            r#"{"command":"ls","args":["-la"]}"#
+        };
+        assert!(snippet.contains(example), "{snippet}");
+        let calls =
+            TextToolParser::parse(&format!("<tool_call name=\"run\">{example}</tool_call>"))
+                .unwrap();
+        let mut registry = ToolRegistry::new();
+        registry.register(crate::tool::RunTool::new());
+        assert!(TextToolParser::validate(&calls, &registry).is_ok());
     }
 
     #[test]
