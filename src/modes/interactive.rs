@@ -4,15 +4,17 @@ pub(crate) async fn run_interactive(
     cli: &Cli,
     config: &Config,
     prompt: Option<String>,
+    startup_warning: Option<String>,
 ) -> anyhow::Result<()> {
     #[cfg(feature = "tui")]
     {
-        run_interactive_tui(cli, config, prompt).await
+        run_interactive_tui(cli, config, prompt, startup_warning).await
     }
     #[cfg(not(feature = "tui"))]
     {
         let _ = apply_cli_overrides(cli, config)?;
         let _ = prompt;
+        let _ = startup_warning;
         Err::<(), anyhow::Error>(
             okeanos::HarnessError::UnsupportedMode(
                 "interactive TUI (compile with --features tui)".into(),
@@ -28,11 +30,18 @@ pub(crate) async fn run_interactive_tui(
     cli: &Cli,
     config: &Config,
     prompt: Option<String>,
+    startup_warning: Option<String>,
 ) -> anyhow::Result<()> {
     use okeanos::ui::ThemeVariant;
 
     // Apply CLI overrides to config
-    let (model_name, model_capabilities, generation_params) = apply_cli_overrides(cli, config)?;
+    let (model_name, model_capabilities, generation_params) = if startup_warning.is_some() {
+        let caps = config.to_model_capabilities(None);
+        let params = okeanos::model::default_generation_params(caps.tier);
+        ("unavailable-model".to_string(), caps, params)
+    } else {
+        apply_cli_overrides(cli, config)?
+    };
 
     // Determine project root (CWD or --root)
     let project_root = cli
@@ -141,13 +150,15 @@ pub(crate) async fn run_interactive_tui(
         .unwrap_or(model_capabilities.max_context)
         .max(1);
 
-    let model = build_active_model(config, &model_name, &model_capabilities);
+    let model = interactive_startup_model(
+        config,
+        &model_name,
+        &model_capabilities,
+        startup_warning.is_some(),
+    );
 
     // Check provider configuration status for welcome screen
-    let provider_configured = config
-        .provider
-        .as_ref()
-        .is_some_and(|p| p.api_key.as_ref().is_some_and(|k| !k.is_empty()));
+    let provider_configured = !okeanos::ui::components::ModelSource::from_config(config).is_empty();
     let configured_model = config.model.as_ref().and_then(|m| m.name.clone());
 
     // Build conversation with system prompt and context cap
@@ -357,8 +368,55 @@ pub(crate) async fn run_interactive_tui(
         composer_rx,
         session_manager,
         initial_prompt,
+        startup_warning,
     )
     .await
+}
+
+#[cfg(feature = "tui")]
+fn interactive_startup_model(
+    config: &Config,
+    name: &str,
+    caps: &ModelCapabilities,
+    recovering: bool,
+) -> Arc<ActiveModel> {
+    if recovering {
+        Arc::new(ActiveModel::Unavailable(caps.clone()))
+    } else {
+        build_active_model(config, name, caps)
+    }
+}
+
+#[cfg(all(test, feature = "tui"))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn recovery_never_builds_a_provider_with_guessed_capabilities() {
+        let config = Config {
+            provider: Some(okeanos::config::ProviderSection {
+                base_url: Some("https://example.invalid/v1".into()),
+                api_key: Some("test-key".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let caps = ModelCapabilities::default();
+        let normal = interactive_startup_model(&config, "some-model", &caps, false);
+        assert!(!normal.is_mock());
+        assert!(!normal.is_unavailable());
+        let recovery = interactive_startup_model(&config, "unavailable-model", &caps, true);
+        assert!(recovery.is_unavailable());
+        let params = GenerationParams::default();
+        assert!(matches!(
+            recovery.complete(&[], &params, None).await,
+            Err(ModelError::MissingCapability(_))
+        ));
+        assert!(matches!(
+            recovery.stream(&[], &params, None).await,
+            Err(ModelError::MissingCapability(_))
+        ));
+    }
 }
 
 /// Run the TUI and ReAct loop in a single task.
@@ -374,6 +432,7 @@ pub(crate) async fn run_tui_and_loop(
     mut composer_rx: tokio::sync::mpsc::Receiver<String>,
     session_manager: std::sync::Arc<tokio::sync::Mutex<okeanos::session::log::SessionManager>>,
     initial_prompt: Option<String>,
+    startup_warning: Option<String>,
 ) -> anyhow::Result<()> {
     // Set up signal handling for graceful shutdown
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::mpsc::channel(1);
@@ -397,6 +456,17 @@ pub(crate) async fn run_tui_and_loop(
     // The session log gets its own subscriber, so the UI draining its events doesn't
     // starve it.
     let mut log_rx = tui_app.event_sender().subscribe();
+    if let Some(warning) = startup_warning {
+        tui_app.welcome_screen.hide();
+        tui_app
+            .emit_log(okeanos::events::LogLevel::Warn, warning)
+            .await;
+        if tui_app.provider_configured {
+            tui_app.open_model_picker().await;
+        } else {
+            tui_app.open_config_modal();
+        }
+    }
     loop_.emit_status().await;
     let mut pending_prompt = initial_prompt;
 
@@ -675,8 +745,21 @@ async fn run_turn(
 
     // Without a provider the loop would answer from the offline mock model. Send the
     // user to the setup instead of pretending the task ran.
-    if loop_.model().is_mock() && std::env::var_os("OKEANOS_REPLAY_SESSION").is_none() {
+    if loop_.model().is_unavailable()
+        || (loop_.model().is_mock() && std::env::var_os("OKEANOS_REPLAY_SESSION").is_none())
+    {
         tui_app.input_composer.paste(&user_prompt);
+        if tui_app.provider_configured {
+            tui_app
+                .emit_log(
+                    LogLevel::Warn,
+                    "No usable model is selected. Choose one with /model or save a new default with /provider."
+                        .to_string(),
+                )
+                .await;
+            tui_app.open_model_picker().await;
+            return Ok(());
+        }
         tui_app
             .emit_log(
                 LogLevel::Warn,

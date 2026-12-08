@@ -544,7 +544,7 @@ impl TerminalApp {
     }
 
     /// Open the model picker (`/model`).
-    async fn open_model_picker(&mut self) {
+    pub async fn open_model_picker(&mut self) {
         use crate::events::LogLevel;
         if self.turn_in_progress {
             self.refuse_during_turn("/model").await;

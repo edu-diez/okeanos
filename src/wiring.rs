@@ -7,12 +7,19 @@ use crate::prelude::*;
 pub(crate) enum ActiveModel {
     Mock(MockModel),
     Provider(Arc<dyn Model + Send + Sync>),
+    #[cfg(feature = "tui")]
+    Unavailable(ModelCapabilities),
 }
 
 impl ActiveModel {
     /// True for the stand-in used when no provider is configured.
     pub(crate) fn is_mock(&self) -> bool {
         matches!(self, ActiveModel::Mock(_))
+    }
+
+    #[cfg(feature = "tui")]
+    pub(crate) fn is_unavailable(&self) -> bool {
+        matches!(self, ActiveModel::Unavailable(_))
     }
 }
 
@@ -22,6 +29,8 @@ impl Model for ActiveModel {
         match self {
             ActiveModel::Mock(m) => m.capabilities(),
             ActiveModel::Provider(m) => m.capabilities(),
+            #[cfg(feature = "tui")]
+            ActiveModel::Unavailable(caps) => caps,
         }
     }
 
@@ -29,6 +38,8 @@ impl Model for ActiveModel {
         match self {
             ActiveModel::Mock(m) => m.model_id(),
             ActiveModel::Provider(m) => m.model_id(),
+            #[cfg(feature = "tui")]
+            ActiveModel::Unavailable(_) => "unavailable-model",
         }
     }
 
@@ -41,6 +52,10 @@ impl Model for ActiveModel {
         match self {
             ActiveModel::Mock(m) => m.complete(messages, params, tools).await,
             ActiveModel::Provider(m) => m.complete(messages, params, tools).await,
+            #[cfg(feature = "tui")]
+            ActiveModel::Unavailable(_) => Err(ModelError::MissingCapability(
+                "select a usable model with /model or /provider".into(),
+            )),
         }
     }
 
@@ -56,6 +71,10 @@ impl Model for ActiveModel {
         match self {
             ActiveModel::Mock(m) => m.stream(messages, params, tools).await,
             ActiveModel::Provider(m) => m.stream(messages, params, tools).await,
+            #[cfg(feature = "tui")]
+            ActiveModel::Unavailable(_) => Err(ModelError::MissingCapability(
+                "select a usable model with /model or /provider".into(),
+            )),
         }
     }
 
@@ -63,6 +82,8 @@ impl Model for ActiveModel {
         match self {
             ActiveModel::Mock(m) => m.require_capability(capability),
             ActiveModel::Provider(m) => m.require_capability(capability),
+            #[cfg(feature = "tui")]
+            ActiveModel::Unavailable(_) => Err(ModelError::MissingCapability(capability.into())),
         }
     }
 
@@ -73,6 +94,8 @@ impl Model for ActiveModel {
         match self {
             ActiveModel::Mock(_) => Ok(None),
             ActiveModel::Provider(m) => m.compact_native(request).await,
+            #[cfg(feature = "tui")]
+            ActiveModel::Unavailable(_) => Ok(None),
         }
     }
 }
