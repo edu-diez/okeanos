@@ -41,7 +41,11 @@ pub(super) struct Recovery {
     pub model_id: String,
     /// Where a lowered tier is remembered; `None` disables persistence.
     pub profile_path: Option<PathBuf>,
+    /// This session already recorded a downgrade in the profile.
+    pub profile_recorded: bool,
     pub max_parallel: Option<usize>,
+    pub call_fallback_pending: bool,
+    pub call_fallback_attempts: usize,
 }
 
 impl Recovery {
@@ -51,6 +55,8 @@ impl Recovery {
         self.failures = 0;
         self.rollbacks = 0;
         self.pending = None;
+        self.call_fallback_pending = false;
+        self.call_fallback_attempts = 0;
     }
 
     pub fn note_call(&mut self, valid: bool) {
@@ -111,6 +117,13 @@ enum Candidate {
 }
 
 impl<M: Model + 'static> ReactLoop<M> {
+    pub(super) fn native_call_fallback(&self) -> bool {
+        self.model.capabilities().tool_calling
+            && self.config.fallback.enabled
+            && self.recovery.call_fallback_pending
+            && self.recovery.call_fallback_attempts < self.config.fallback.max_retries_per_turn
+    }
+
     /// Apply `[models."<id>"]` overrides that live in the loop. Call after
     /// `with_verify`.
     pub fn with_model_overrides(mut self, config: &crate::config::Config, model: &str) -> Self {
@@ -301,18 +314,24 @@ impl<M: Model + 'static> ReactLoop<M> {
         let (calls, invalid) = (self.recovery.calls, self.recovery.invalid);
         self.conversation.lower_tier(target);
         self.recovery.tier_source = crate::events::ModelTierSource::AdaptiveDowngrade;
-        let format = self.conversation.capabilities().edit_format;
-        crate::tool::tier::downgrade_registry(&mut self.tools, target, format);
+        let caps = self.conversation.capabilities();
+        let (format, max_context) = (caps.edit_format, caps.max_context);
+        crate::tool::tier::downgrade_registry(&mut self.tools, target, max_context, format);
         self.recovery.reset_validity();
         self.emit_log(
             LogLevel::Warn,
             format!(
-                "[tier] {invalid} of {calls} tool calls were invalid; lowering tier {current} -> {target} for this model"
+                "[tier] {invalid} of {calls} tool calls were invalid; lowering tier {current} -> {target} for this session (it is kept for later sessions only if this happens again in another session)"
             ),
         )
         .await;
         if let Some(path) = self.recovery.profile_path.clone()
-            && let Err(e) = crate::model::profile::save_to(&path, &self.recovery.model_id, target)
+            && let Err(e) = crate::model::profile::save_to(
+                &path,
+                &self.recovery.model_id,
+                target,
+                !self.recovery.profile_recorded,
+            )
         {
             self.emit_log(
                 LogLevel::Debug,
@@ -320,6 +339,7 @@ impl<M: Model + 'static> ReactLoop<M> {
             )
             .await;
         }
+        self.recovery.profile_recorded = true;
         self.emit_status().await;
     }
 

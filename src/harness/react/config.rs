@@ -5,6 +5,8 @@ use super::*;
 pub struct FallbackConfig {
     /// Whether fallback strategies are enabled.
     pub enabled: bool,
+    /// Normalize alternate tool names and argument shapes before validation.
+    pub normalize_tool_calls: bool,
     /// Maximum number of fallback retry attempts per turn (hard retry cap).
     /// Default 1 = retry once with simpler prompt + reduced tool set.
     pub max_retries_per_turn: usize,
@@ -16,8 +18,15 @@ impl Default for FallbackConfig {
     fn default() -> Self {
         Self {
             enabled: true,
+            normalize_tool_calls: true,
             max_retries_per_turn: 1,
-            reduced_tool_set: vec!["read".to_string(), "grep".to_string(), "edit".to_string()],
+            reduced_tool_set: vec![
+                "read".to_string(),
+                "grep".to_string(),
+                "edit".to_string(),
+                "write".to_string(),
+                "run".to_string(),
+            ],
         }
     }
 }

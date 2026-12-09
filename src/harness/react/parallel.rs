@@ -15,6 +15,7 @@ impl<M: Model + 'static> ReactLoop<M> {
         };
         let spec = tool.spec();
         spec.category == ToolCategory::Read
+            && self.call_is_valid(tool_call)
             && self
                 .policy
                 .check_call(&tool_call.name, &spec, &tool_call.args)

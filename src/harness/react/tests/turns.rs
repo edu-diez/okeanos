@@ -172,6 +172,318 @@ async fn repeated_identical_calls_are_warned_then_stopped() {
 }
 
 #[tokio::test]
+async fn invalid_native_calls_get_one_reduced_request_per_turn() {
+    let model = MockModel::frontier("m");
+    for id in ["1", "2"] {
+        model.push_response(MockModel::tool_call_response(
+            "",
+            vec![ToolCall {
+                args: json!({"path": "snake.py", "old_str": ""}),
+                ..call(id, "edit")
+            }],
+        ));
+    }
+    model.push_response(MockModel::text_response("blocked"));
+    let mut tools = ToolRegistry::new();
+    tools.register(
+        crate::tool::builtin::EditTool::with_format(crate::tool::builtin::EditFormat::StrReplace)
+            .simplified(),
+    );
+    tools.register(crate::tool::RunTool::new());
+    tools.register(TestTool::new("not-in-fallback"));
+    let mut loop_ = make_loop(model, tools);
+
+    run_one(&mut loop_, "create snake.py").await.unwrap();
+    let requests = loop_.model.requested_tool_names();
+    assert!(requests[0].contains(&"not-in-fallback".into()));
+    assert_eq!(requests[1], vec!["edit", "run"]);
+    assert_eq!(requests[2], requests[0]);
+    assert_eq!(loop_.recovery.call_fallback_attempts, 1);
+    assert!(
+        tool_messages(&loop_)
+            .iter()
+            .all(|msg| msg.contains("new_str"))
+    );
+    assert!(loop_.recovery.changed_files.is_empty());
+
+    loop_.model.push_responses(vec![
+        MockModel::tool_call_response("", vec![call("3", "edit")]),
+        MockModel::text_response("blocked again"),
+    ]);
+    run_one(&mut loop_, "try again").await.unwrap();
+    let requests = loop_.model.requested_tool_names();
+    assert_eq!(requests[4], vec!["edit", "run"]);
+}
+
+#[tokio::test]
+async fn native_spawn_failure_gets_fallback() {
+    let model = MockModel::frontier("m");
+    model.push_responses(vec![
+        MockModel::tool_call_response(
+            "",
+            vec![ToolCall {
+                args: json!({"command": "okeanos-nonexistent-program", "args": ["--version"]}),
+                ..call("1", "run")
+            }],
+        ),
+        MockModel::text_response("blocked"),
+    ]);
+    let mut tools = ToolRegistry::new();
+    tools.register(crate::tool::RunTool::new());
+    tools.register(TestTool::new("not-in-fallback"));
+    let mut loop_ = make_loop(model, tools);
+    loop_.policy = Policy::new(vec!["run".into()]);
+
+    run_one(&mut loop_, "check version").await.unwrap();
+    assert_eq!(loop_.model.requested_tool_names()[1], vec!["run"]);
+    let output = &tool_messages(&loop_)[0];
+    assert!(output.contains("failed to spawn 'okeanos-nonexistent-program'"));
+    assert!(output.contains("Put arguments in 'args'"));
+}
+
+#[tokio::test]
+async fn every_common_command_shape_runs_through_the_loop() {
+    let shell_line = "rustc --version && rustc --version";
+    let shapes = [
+        ("run", json!({"command": "rustc --version"})),
+        ("run", json!({"command": "rustc", "args": "--version"})),
+        ("run", json!({"command": ["rustc", "--version"]})),
+        ("run", json!({"cmd": "rustc --version"})),
+        ("bash", json!({"command": "rustc --version"})),
+        ("Bash", json!({"command": shell_line})),
+        (
+            "execute_command",
+            json!({"command": "rustc --version", "timeout": 30}),
+        ),
+        ("shell", json!({"command": ["rustc", "--version"]})),
+    ];
+    let model = MockModel::frontier("m");
+    let mut tools = ToolRegistry::new();
+    tools.register(crate::tool::RunTool::new());
+    let mut loop_ = make_loop(model, tools);
+    loop_.policy = Policy::new(vec!["run".into()]);
+    // One turn per shape: canonical forms are identical, which the repeat detector would stop.
+    for (i, (name, args)) in shapes.iter().enumerate() {
+        loop_.model.push_responses(vec![
+            MockModel::tool_call_response(
+                "",
+                vec![ToolCall {
+                    args: args.clone(),
+                    ..call(&i.to_string(), name)
+                }],
+            ),
+            MockModel::text_response("done"),
+        ]);
+        run_one(&mut loop_, "check the compiler").await.unwrap();
+    }
+    let outputs = tool_messages(&loop_);
+    assert_eq!(outputs.len(), shapes.len());
+    for ((name, args), output) in shapes.iter().zip(&outputs) {
+        assert!(
+            output.contains("rustc ") && !output.starts_with("Error"),
+            "{name} {args}: {output}"
+        );
+    }
+    let recorded: Vec<_> = loop_
+        .conversation()
+        .messages()
+        .iter()
+        .flat_map(|m| m.tool_calls.iter().flatten())
+        .map(|c| c.name.clone())
+        .collect();
+    assert!(recorded.iter().all(|n| n == "run"), "{recorded:?}");
+    assert_eq!(loop_.recovery.invalid, 0);
+}
+
+#[tokio::test]
+async fn text_tool_models_get_the_same_command_normalization() {
+    let model = MockModel::small("s");
+    assert!(!model.capabilities().tool_calling);
+    model.push_responses(vec![
+        MockModel::text_response(
+            "<tool_call name=\"bash\">{\"cmd\": \"rustc --version\"}</tool_call>",
+        ),
+        MockModel::text_response("done"),
+    ]);
+    let mut tools = ToolRegistry::new();
+    tools.register(crate::tool::RunTool::new());
+    let mut loop_ = make_loop(model, tools);
+    loop_.policy = Policy::new(vec!["run".into()]);
+
+    run_one(&mut loop_, "check the compiler").await.unwrap();
+    let outputs = tool_messages(&loop_);
+    assert!(outputs.iter().any(|o| o.contains("rustc ")), "{outputs:?}");
+}
+
+#[tokio::test]
+async fn plain_run_command_line_is_split_before_approval() {
+    let model = MockModel::frontier("m");
+    model.push_responses(vec![
+        MockModel::tool_call_response(
+            "",
+            vec![ToolCall {
+                args: json!({"command": "ls -la"}),
+                ..call("1", "run")
+            }],
+        ),
+        MockModel::text_response("done"),
+    ]);
+    let mut tools = ToolRegistry::new();
+    tools.register(crate::tool::RunTool::new());
+    let (approval_tx, approval_rx) = mpsc::channel(1);
+    let mut loop_ = make_loop(model, tools).with_approval_receiver(approval_rx);
+    let mut events = loop_.event_tx().subscribe();
+    let responder = tokio::spawn(async move {
+        while let Ok(event) = events.recv().await {
+            if let Event::ApprovalRequest(request) = event {
+                approval_tx
+                    .send(Approval {
+                        id: request.id,
+                        decision: ApprovalDecision::Deny,
+                    })
+                    .await
+                    .unwrap();
+                return request.args;
+            }
+        }
+        panic!("run never requested approval");
+    });
+
+    run_one(&mut loop_, "list files").await.unwrap();
+    assert_eq!(
+        responder.await.unwrap(),
+        json!({"command": "ls", "args": ["-la"]})
+    );
+}
+
+#[tokio::test]
+async fn corrected_native_edit_still_requires_and_honors_approval() {
+    for decision in [ApprovalDecision::Allow, ApprovalDecision::Deny] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("snake.py");
+        let model = MockModel::frontier("m");
+        model.push_responses(vec![
+            MockModel::tool_call_response(
+                "",
+                vec![ToolCall {
+                    args: json!({"path": path, "old_str": ""}),
+                    ..call("invalid", "edit")
+                }],
+            ),
+            MockModel::tool_call_response(
+                "",
+                vec![ToolCall {
+                    args: json!({"path": path, "old_str": "", "new_str": "print('snake')\n"}),
+                    ..call("corrected", "edit")
+                }],
+            ),
+            MockModel::text_response("done"),
+        ]);
+        let mut tools = ToolRegistry::new();
+        tools.register(
+            crate::tool::builtin::EditTool::with_format(
+                crate::tool::builtin::EditFormat::StrReplace,
+            )
+            .simplified(),
+        );
+        let (approval_tx, approval_rx) = mpsc::channel(1);
+        let mut loop_ = make_loop(model, tools).with_approval_receiver(approval_rx);
+        let mut events = loop_.event_tx().subscribe();
+        let checked_path = path.clone();
+        let allowed = decision == ApprovalDecision::Allow;
+        let responder = tokio::spawn(async move {
+            while let Ok(event) = events.recv().await {
+                if let Event::ApprovalRequest(request) = event {
+                    assert!(!checked_path.exists());
+                    assert_eq!(request.args["new_str"], "print('snake')\n");
+                    approval_tx
+                        .send(Approval {
+                            id: request.id,
+                            decision,
+                        })
+                        .await
+                        .unwrap();
+                    return;
+                }
+            }
+            panic!("corrected edit never requested approval");
+        });
+
+        run_one(&mut loop_, "create snake.py").await.unwrap();
+        responder.await.unwrap();
+        assert_eq!(path.exists(), allowed);
+        if allowed {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "print('snake')\n");
+        }
+        assert_eq!(loop_.recovery.call_fallback_attempts, 1);
+    }
+}
+
+#[tokio::test]
+async fn disabled_native_fallback_and_permission_denials_keep_normal_requests() {
+    for enabled in [false, true] {
+        let model = MockModel::frontier("m");
+        model.push_responses(vec![
+            MockModel::tool_call_response(
+                "",
+                vec![ToolCall {
+                    args: if enabled {
+                        json!({"command": "echo"})
+                    } else {
+                        json!({})
+                    },
+                    ..call("1", "run")
+                }],
+            ),
+            MockModel::text_response("blocked"),
+        ]);
+        let mut tools = ToolRegistry::new();
+        tools.register(crate::tool::RunTool::new());
+        tools.register(TestTool::new("not-in-fallback"));
+        let mut loop_ = make_loop(model, tools);
+        loop_.config.fallback.enabled = enabled;
+        run_one(&mut loop_, "go").await.unwrap();
+        let requests = loop_.model.requested_tool_names();
+        assert_eq!(requests[0], requests[1]);
+        assert_eq!(loop_.recovery.call_fallback_attempts, 0);
+    }
+}
+
+#[tokio::test]
+async fn repeated_invalid_edits_keep_schema_feedback_until_stopped() {
+    let model = MockModel::frontier("m");
+    for i in 0..5 {
+        model.push_response(MockModel::tool_call_response(
+            "",
+            vec![ToolCall {
+                args: json!({"path": "snake.py", "old_str": ""}),
+                ..call(&i.to_string(), "edit")
+            }],
+        ));
+    }
+    let mut tools = ToolRegistry::new();
+    tools.register(
+        crate::tool::builtin::EditTool::with_format(crate::tool::builtin::EditFormat::StrReplace)
+            .simplified(),
+    );
+    let mut loop_ = make_loop(model, tools);
+    assert!(matches!(
+        run_one(&mut loop_, "create snake.py").await,
+        Err(ReactError::Stopped { .. })
+    ));
+    let messages = tool_messages(&loop_);
+    assert_eq!(messages.len(), 4);
+    for message in messages {
+        assert!(
+            message.contains("missing required field `new_str`"),
+            "{message}"
+        );
+        assert!(message.contains("Example: edit"), "{message}");
+    }
+    assert_eq!(loop_.recovery.calls, 2);
+}
+
+#[tokio::test]
 async fn a_failed_turn_emits_an_error_event_once() {
     let model = MockModel::frontier("m");
     model.push_response(MockModel::context_length_error("too big"));

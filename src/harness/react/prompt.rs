@@ -86,11 +86,14 @@ impl<M: Model + 'static> ReactLoop<M> {
         &self,
         request: &[ModelMessage],
     ) -> crate::context::ContextBreakdown {
-        self.conversation.estimate_request(
-            &self.tools.specs(),
-            request,
-            self.model.capabilities().tool_calling,
-        )
+        let specs = if self.native_call_fallback() {
+            self.tools
+                .filtered_specs(&self.config.fallback.reduced_tool_set)
+        } else {
+            self.tools.specs()
+        };
+        self.conversation
+            .estimate_request(&specs, request, self.model.capabilities().tool_calling)
     }
 
     /// Share a live context estimate with the UI or RPC transport.
@@ -231,7 +234,9 @@ impl<M: Model + 'static> ReactLoop<M> {
         let specs = self
             .tools
             .filtered_specs(&self.config.fallback.reduced_tool_set);
-        simpler_prompt.push_str(&TextToolParser::generate_system_prompt_snippet(&specs));
+        if !self.model.capabilities().tool_calling {
+            simpler_prompt.push_str(&TextToolParser::generate_system_prompt_snippet(&specs));
+        }
         append_fallback_project_context(&mut simpler_prompt, self.conversation.prompt_components());
         let mut messages = Vec::with_capacity(self.conversation.message_count() + 1);
 
@@ -244,7 +249,13 @@ impl<M: Model + 'static> ReactLoop<M> {
         // Include recent history only (fewer turns for simpler prompt).
         let max_turns = 3;
         let history = self.conversation.messages();
-        let start = history.len().saturating_sub(max_turns * 2);
+        let mut start = history.len().saturating_sub(max_turns * 2);
+        // Keep the entire native exchange when the history window cuts into tool results.
+        if self.model.capabilities().tool_calling {
+            while start > 0 && history[start].role == crate::events::MessageRole::Tool {
+                start -= 1;
+            }
+        }
         let task_index = history
             .iter()
             .rposition(|msg| msg.role == crate::events::MessageRole::User && !msg.extras.steered);
@@ -255,7 +266,16 @@ impl<M: Model + 'static> ReactLoop<M> {
             selected.push(task_index);
             selected.sort_unstable();
         }
+        let native_history = self
+            .model
+            .capabilities()
+            .tool_calling
+            .then(|| self.conversation.to_model_messages());
         for index in selected {
+            if let Some(history) = &native_history {
+                messages.push(history[index + 1].clone());
+                continue;
+            }
             let msg = &history[index];
             messages.push(ModelMessage {
                 role: match msg.role {
@@ -277,13 +297,18 @@ impl<M: Model + 'static> ReactLoop<M> {
             });
         }
 
-        serialize_text_tool_exchange(&mut messages);
+        if !self.model.capabilities().tool_calling {
+            serialize_text_tool_exchange(&mut messages);
+        }
         messages
     }
 
     /// Build the model messages, injecting a text-based tool schema into the
     /// system prompt when the model does not support native function calling.
     pub(super) fn build_model_messages(&self) -> Vec<ModelMessage> {
+        if self.native_call_fallback() {
+            return self.build_simpler_model_messages();
+        }
         let mut messages = self.conversation.to_model_messages();
 
         if let Some(system_msg) = messages.first_mut() {

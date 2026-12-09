@@ -308,32 +308,34 @@ async fn candidates_keep_the_first_passing_edit() {
 }
 
 #[tokio::test]
-async fn mostly_invalid_calls_lower_the_tier_and_remember_it() {
+async fn mostly_invalid_calls_lower_the_tier_and_remember_it_after_two_sessions() {
     let dir = tempfile::tempdir().unwrap();
-    let model = MockModel::frontier("m");
-    for i in 0..recovery::MIN_CALLS {
-        model.push_response(MockModel::tool_call_response(
-            "",
-            vec![call(&i.to_string(), &format!("nope{i}"))],
-        ));
-    }
-    model.push_response(MockModel::text_response("done"));
-    let mut loop_ = make_loop(model, ToolRegistry::new());
     let profile = dir.path().join("profiles.json");
-    loop_.recovery.adaptive_tier = true;
-    loop_.recovery.model_id = "m".into();
-    loop_.recovery.profile_path = Some(profile.clone());
+    for session in 1..=2 {
+        let model = MockModel::frontier("m");
+        for i in 0..recovery::MIN_CALLS {
+            model.push_response(MockModel::tool_call_response(
+                "",
+                vec![call(&i.to_string(), &format!("nope{i}"))],
+            ));
+        }
+        model.push_response(MockModel::text_response("done"));
+        let mut loop_ = make_loop(model, ToolRegistry::new());
+        loop_.recovery.adaptive_tier = true;
+        loop_.recovery.model_id = "m".into();
+        loop_.recovery.profile_path = Some(profile.clone());
 
-    run_one(&mut loop_, "go").await.unwrap();
-    assert_eq!(loop_.conversation().tier(), ModelTier::Mid);
-    assert_eq!(
-        loop_.status_snapshot().tier_source,
-        Some(crate::events::ModelTierSource::AdaptiveDowngrade)
-    );
-    assert_eq!(
-        crate::model::profile::load_from(&profile, "m"),
-        Some(ModelTier::Mid)
-    );
+        run_one(&mut loop_, "go").await.unwrap();
+        assert_eq!(loop_.conversation().tier(), ModelTier::Mid);
+        assert_eq!(
+            loop_.status_snapshot().tier_source,
+            Some(crate::events::ModelTierSource::AdaptiveDowngrade)
+        );
+        assert_eq!(
+            crate::model::profile::load_from(&profile, "m"),
+            (session == 2).then_some(ModelTier::Mid)
+        );
+    }
 }
 
 #[tokio::test]

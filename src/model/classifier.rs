@@ -398,8 +398,9 @@ mod tests {
         assert_eq!(result.confidence, 0.95);
         assert_eq!(result.detected_context, Some(128_000));
 
+        // Cheap but large-window: price alone no longer forces Small.
         let result = classify_model("openai/gpt-4o-mini");
-        assert_eq!(result.tier, ModelTier::Small);
+        assert_eq!(result.tier, ModelTier::Mid);
     }
 
     #[test]

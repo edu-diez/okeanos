@@ -260,6 +260,8 @@ pub struct Config {
     #[serde(default)]
     pub context: Option<ContextSection>,
     #[serde(default)]
+    pub fallback: Option<FallbackSection>,
+    #[serde(default)]
     pub permissions: Option<PermissionsSection>,
     #[serde(default)]
     pub cost: Option<CostSection>,
@@ -479,6 +481,14 @@ pub struct ContextSection {
     pub cap: Option<usize>,
     pub max_iterations: Option<usize>,
     pub max_elapsed_sec: Option<u64>,
+}
+
+/// Harness behavior switches. Defaults preserve the normal recovery behavior;
+/// these controls are useful for controlled benchmark ablations.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct FallbackSection {
+    pub enabled: Option<bool>,
+    pub normalize_tool_calls: Option<bool>,
 }
 
 #[allow(dead_code)]
@@ -818,6 +828,16 @@ pub enum ConfigError {
 }
 
 impl Config {
+    /// Resolve configured ReAct fallback behavior with production defaults.
+    pub fn react_fallback_config(&self) -> crate::harness::react::FallbackConfig {
+        let mut fallback = crate::harness::react::FallbackConfig::default();
+        if let Some(section) = &self.fallback {
+            fallback.enabled = section.enabled.unwrap_or(true);
+            fallback.normalize_tool_calls = section.normalize_tool_calls.unwrap_or(true);
+        }
+        fallback
+    }
+
     /// Load the global (XDG) config, overlay the project-local config, substitute
     /// secrets, and validate.
     ///
@@ -1762,6 +1782,20 @@ mod tests {
             std::fs::create_dir_all(parent).expect("failed to create test parent dir");
         }
         std::fs::write(path, content).expect("failed to write test file");
+    }
+
+    #[test]
+    fn fallback_ablation_settings_preserve_defaults() {
+        let defaults = Config::default().react_fallback_config();
+        assert!(defaults.enabled);
+        assert!(defaults.normalize_tool_calls);
+
+        let config: Config =
+            toml::from_str("[fallback]\nenabled = false\nnormalize_tool_calls = false\n").unwrap();
+        let fallback = config.react_fallback_config();
+        assert!(!fallback.enabled);
+        assert!(!fallback.normalize_tool_calls);
+        assert_eq!(fallback.max_retries_per_turn, 1);
     }
 
     #[test]

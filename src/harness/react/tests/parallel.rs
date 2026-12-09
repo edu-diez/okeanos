@@ -2,6 +2,30 @@ use super::super::*;
 use super::common::*;
 
 #[tokio::test]
+async fn invalid_read_batch_uses_validation_and_native_fallback() {
+    let model = MockModel::frontier("m");
+    model.push_responses(vec![
+        MockModel::tool_call_response("", vec![call("1", "read"), call("2", "read")]),
+        MockModel::text_response("blocked"),
+    ]);
+    let mut tools = ToolRegistry::new();
+    tools.register(crate::tool::ReadTool::new());
+    tools.register(TestTool::new("not-in-fallback"));
+    let mut loop_ = make_loop(model, tools);
+
+    run_one(&mut loop_, "read files").await.unwrap();
+
+    assert_eq!(loop_.model.requested_tool_names()[1], vec!["read"]);
+    assert_eq!(loop_.recovery.invalid, 2);
+    for message in tool_messages(&loop_) {
+        assert!(
+            message.contains("missing required field `path`"),
+            "{message}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn read_only_calls_run_concurrently_and_keep_order() {
     let model = MockModel::frontier("m");
     model.push_responses(vec![

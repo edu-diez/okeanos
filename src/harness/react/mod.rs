@@ -588,6 +588,15 @@ impl<M: Model + 'static> ReactLoop<M> {
     ) -> Result<LoopDecision, ReactError> {
         // THINK: Get model completion
         self.emit_run_meta_once();
+        let call_fallback = self.native_call_fallback();
+        if call_fallback {
+            self.emit_log(
+                LogLevel::Warn,
+                "Retrying failed native tool call with simpler prompt and reduced tool set"
+                    .to_string(),
+            )
+            .await;
+        }
         let model_messages = self.build_model_messages();
         self.refresh_context_snapshot_for(&model_messages);
         let call_span = tracing::info_span!(
@@ -603,12 +612,23 @@ impl<M: Model + 'static> ReactLoop<M> {
             .call_model(&model_messages, shutdown_rx)
             .instrument(call_span.clone())
             .await?;
+        if call_fallback {
+            self.recovery.call_fallback_attempts += 1;
+            self.recovery.call_fallback_pending = false;
+        }
         let verdict = self.observe_output_limit().await;
         let cut_calls = if verdict == output_limit::OutputVerdict::Complete {
             Vec::new()
         } else {
             output_limit::mark_cut_tool_calls(&mut response.tool_calls)
         };
+        // Canonical calls (aliased tool names, argument keys, command shapes) are what get
+        // recorded, validated and approved, so the model sees the form that works.
+        for call in response.tool_calls.iter_mut().flatten() {
+            if self.config.fallback.normalize_tool_calls {
+                self.tools.canonicalize(&mut call.name, &mut call.args);
+            }
+        }
 
         // Record model usage cost
         let cost_before = self.cost_tracker.as_ref().map(|t| t.spent_usd());

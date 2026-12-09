@@ -27,6 +27,18 @@ pub fn check_args(spec: &ToolSpec, args: &mut Value) -> Result<(), String> {
             usage(spec)
         ));
     };
+    if let Some(error) = obj
+        .get(crate::model::tool_args::INVALID_ARGUMENTS_KEY)
+        .and_then(Value::as_str)
+    {
+        return Err(format!(
+            "arguments for `{}` were not valid JSON ({error}), so the call was not run. Send one \
+             JSON object; inside strings escape newlines as \\n, double quotes as \\\" and \
+             backslashes as \\\\. Split very large content across several smaller calls. {}",
+            spec.name,
+            usage(spec)
+        ));
+    }
 
     let mut problems: Vec<String> = Vec::new();
 
@@ -61,13 +73,17 @@ pub fn check_args(spec: &ToolSpec, args: &mut Value) -> Result<(), String> {
         .collect();
     if !missing.is_empty() {
         problems.push(format!(
-            "missing required field{} {}",
+            "missing required field{} {} (the call arrived without {}; if you sent {}, it was \
+             probably too long or malformed: send it again in a smaller or simpler form, not \
+             the same call)",
             if missing.len() > 1 { "s" } else { "" },
             missing
                 .iter()
                 .map(|m| format!("`{m}`"))
                 .collect::<Vec<_>>()
-                .join(", ")
+                .join(", "),
+            if missing.len() > 1 { "them" } else { "it" },
+            if missing.len() > 1 { "them" } else { "it" },
         ));
     }
 
@@ -299,6 +315,14 @@ mod tests {
         assert_eq!(args, json!({}));
         let mut args = json!("oops");
         assert!(check_args(&none, &mut args).is_err());
+    }
+
+    #[test]
+    fn unparseable_arguments_report_the_json_error_not_missing_fields() {
+        let mut args = crate::model::tool_args::parse_tool_arguments("{\"path\": a.rs}");
+        let err = check_args(&spec(), &mut args).unwrap_err();
+        assert!(err.contains("were not valid JSON (expected value"), "{err}");
+        assert!(!err.contains("missing required"), "{err}");
     }
 
     #[test]

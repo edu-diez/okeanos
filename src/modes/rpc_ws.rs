@@ -119,6 +119,9 @@ pub(crate) async fn run_rpc_ws(
 
     // Determine model tier from capabilities
     let model_tier = model_capabilities.tier;
+    // Context-sized resources (tool set, memory, budgets); prompt style follows model_tier.
+    let resource_tier = model_capabilities.resource_tier();
+    let max_context = model_capabilities.max_context;
 
     // Determine context cap from config or capabilities
     let context_cap = config
@@ -136,7 +139,7 @@ pub(crate) async fn run_rpc_ws(
         &project_root,
         &cwd,
         user_config_dir().as_deref(),
-        model_tier,
+        resource_tier,
         &memory_cfg,
     );
     let (system_prompt, prompt_components) = build_system_prompt_with_context_components(
@@ -163,9 +166,10 @@ pub(crate) async fn run_rpc_ws(
 
     // Create tool registry with tier-appropriate tools
     let todo_list = restored_todos;
-    let mut tools = okeanos::tool::builtin_registry(model_tier, edit_format, &todo_list);
+    let mut tools =
+        okeanos::tool::builtin_registry(model_tier, max_context, edit_format, &todo_list);
 
-    register_memory_tool(&mut tools, &memory_cfg, model_tier, &project_root);
+    register_memory_tool(&mut tools, &memory_cfg, resource_tier, &project_root);
     register_skill_tool(
         &mut tools,
         config.model.as_ref().and_then(|m| m.skills_dir.as_deref()),
@@ -297,6 +301,7 @@ pub(crate) async fn run_rpc_ws(
             .unwrap_or(50),
         max_elapsed_sec: config.context.as_ref().and_then(|c| c.max_elapsed_sec),
         generation_params,
+        fallback: config.react_fallback_config(),
         ..Default::default()
     };
 

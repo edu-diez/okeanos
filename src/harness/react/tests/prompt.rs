@@ -114,6 +114,87 @@ fn fallback_keeps_the_original_task_and_compact_project_context() {
     );
 }
 
+#[test]
+fn native_fallback_preserves_complete_tool_exchanges_and_validation_errors() {
+    let mut tools = ToolRegistry::new();
+    tools.register(
+        crate::tool::builtin::EditTool::with_format(crate::tool::builtin::EditFormat::StrReplace)
+            .simplified(),
+    );
+    let mut loop_ = make_loop(MockModel::frontier("m"), tools);
+    loop_
+        .conversation
+        .add_user_message("create snake.py".into())
+        .unwrap();
+    let calls: Vec<_> = (0..8).map(|i| call(&i.to_string(), "edit")).collect();
+    let reasoning = crate::model::ReasoningBlock {
+        provider: "anthropic".into(),
+        text: "prepare the file".into(),
+        signature: Some("test-signature".into()),
+        redacted: false,
+        id: None,
+    };
+    loop_
+        .conversation
+        .add_assistant_message_with(
+            String::new(),
+            Some(calls),
+            Some("prepare the file".into()),
+            crate::model::MessageExtras {
+                reasoning: vec![reasoning.clone()],
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    for i in 0..8 {
+        loop_
+            .conversation
+            .add_tool_message(
+                "Error: missing required field `new_str`".into(),
+                i.to_string(),
+            )
+            .unwrap();
+    }
+    loop_.recovery.call_fallback_pending = true;
+    let request = loop_.build_model_messages();
+    assert!(
+        request[0]
+            .content
+            .contains(crate::model::model_trait::system_prompt_template(
+                ModelTier::Small
+            ))
+    );
+    let assistant = request
+        .iter()
+        .find(|msg| msg.role == ModelRole::Assistant)
+        .unwrap();
+    assert_eq!(assistant.tool_calls.as_ref().unwrap().len(), 8);
+    assert_eq!(assistant.extras.reasoning, vec![reasoning]);
+    assert_eq!(assistant.thinking.as_deref(), Some("prepare the file"));
+    assert_eq!(
+        request
+            .iter()
+            .filter(|msg| msg.role == ModelRole::Tool)
+            .count(),
+        8
+    );
+    assert!(request.last().unwrap().content.contains("new_str"));
+    assert_eq!(request.last().unwrap().tool_call_id.as_deref(), Some("7"));
+}
+
+#[test]
+fn unavailable_write_tool_explains_the_registered_edit_format() {
+    let mut tools = ToolRegistry::new();
+    tools.register(
+        crate::tool::builtin::EditTool::with_format(crate::tool::builtin::EditFormat::StrReplace)
+            .simplified(),
+    );
+    let message = super::super::dispatch::unknown_tool_message("write", &tools);
+    assert!(message.contains("To write a file, use `edit`"));
+    assert!(message.contains("Empty `old_str` creates the file"));
+    assert!(message.contains("\"new_str\""));
+}
+
 #[tokio::test]
 async fn text_validation_feedback_and_schemas_survive_fallback() {
     let mut tools = ToolRegistry::new();

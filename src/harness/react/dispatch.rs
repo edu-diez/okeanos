@@ -13,10 +13,20 @@ pub(super) fn unknown_tool_message(name: &str, tools: &ToolRegistry) -> String {
         })
         .map(|n| format!(" Did you mean `{n}`?"))
         .unwrap_or_default();
-    format!(
+    let mut message = format!(
         "unknown tool: {name}.{suggestion} Available tools: {}",
         names.join(", ")
-    )
+    );
+    if name == "write"
+        && let Some(edit) = tools.get("edit")
+    {
+        let spec = edit.spec();
+        message.push_str(&format!(
+            ". To write a file, use `edit`: {} Schema: {}",
+            spec.description, spec.input_schema
+        ));
+    }
+    message
 }
 
 impl<M: Model + 'static> ReactLoop<M> {
@@ -38,6 +48,12 @@ impl<M: Model + 'static> ReactLoop<M> {
         tool_call: ToolCall,
         shutdown_rx: &mut mpsc::Receiver<()>,
     ) -> Result<ToolResult, ReactError> {
+        // Calls normally arrive canonical; this covers other entry points (idempotent).
+        let mut tool_call = tool_call;
+        if self.config.fallback.normalize_tool_calls {
+            self.tools
+                .canonicalize(&mut tool_call.name, &mut tool_call.args);
+        }
         // Resolve the tool and clone its spec so the policy check doesn't
         // hold an immutable borrow across the mutable approval wait.
         let tool = self
@@ -48,7 +64,6 @@ impl<M: Model + 'static> ReactLoop<M> {
 
         // Coerce near-miss arguments and turn the rest into actionable errors
         // before anything (cache, approval, snapshot) sees the call.
-        let mut tool_call = tool_call;
         crate::tool::schema_check::check_args(&spec, &mut tool_call.args)
             .map_err(ReactError::Tool)?;
 
@@ -283,6 +298,7 @@ impl<M: Model + 'static> ReactLoop<M> {
         if self.call_is_valid(&tool_call) {
             self.recovery.note_call(true);
         } else {
+            self.recovery.call_fallback_pending = true;
             let msg = match self.tools.get(&tool_call.name) {
                 None => "unknown tool",
                 Some(_) => "arguments failed schema check",
@@ -304,7 +320,12 @@ impl<M: Model + 'static> ReactLoop<M> {
             span.record("ok", result.ok);
         }
         let mut result = match outcome {
-            Err(ReactError::Tool(msg)) => self.error_tool_result(&tool_call, msg).await,
+            Err(ReactError::Tool(msg)) => {
+                if tool_call.name == "run" && msg.contains("failed to spawn") {
+                    self.recovery.call_fallback_pending = true;
+                }
+                self.error_tool_result(&tool_call, msg).await
+            }
             Ok(result) => result,
             Err(e) => return Err(e),
         };
@@ -369,7 +390,18 @@ impl<M: Model + 'static> ReactLoop<M> {
                     .await;
                 Err(ReactError::Stopped { reason })
             }
-            Verdict::Nudge(msg) => {
+            Verdict::Nudge(mut msg) => {
+                let validation = match self.tools.get(&tool_call.name) {
+                    Some(tool) => crate::tool::schema_check::check_args(
+                        &tool.spec(),
+                        &mut tool_call.args.clone(),
+                    )
+                    .err(),
+                    None => Some(unknown_tool_message(&tool_call.name, &self.tools)),
+                };
+                if let Some(validation) = validation {
+                    msg.push_str(&format!("\n{validation}"));
+                }
                 self.emit_log(LogLevel::Debug, format!("[stall] {msg}"))
                     .await;
                 Ok(Some(self.error_tool_result(tool_call, msg).await))

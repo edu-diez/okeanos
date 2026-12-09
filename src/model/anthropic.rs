@@ -882,10 +882,7 @@ impl SseStream {
     }
 
     fn tool_args(input: &str) -> Value {
-        if input.trim().is_empty() {
-            return serde_json::json!({});
-        }
-        serde_json::from_str(input).unwrap_or(Value::Null)
+        super::tool_args::parse_tool_arguments(input)
     }
 
     /// Close the open thinking block (if any) into a replayable reasoning block.

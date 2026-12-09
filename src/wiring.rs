@@ -243,8 +243,6 @@ pub(crate) fn apply_cli_overrides(
     okeanos::model::ModelCapabilities,
     okeanos::model::GenerationParams,
 )> {
-    use okeanos::model::default_generation_params;
-
     // Start with config values
     let mut model_name = config
         .model
@@ -255,7 +253,7 @@ pub(crate) fn apply_cli_overrides(
 
     let mut model_capabilities = config.to_model_capabilities(None);
     apply_learned_tier(config, &model_name, &mut model_capabilities);
-    let mut generation_params = default_generation_params(model_capabilities.tier);
+    let mut generation_params = model_capabilities.default_generation_params();
 
     // Apply CLI overrides
     if let Some(ref m) = cli.model {
@@ -265,7 +263,7 @@ pub(crate) fn apply_cli_overrides(
         overridden.model.get_or_insert_with(Default::default).name = Some(m.clone());
         model_capabilities = overridden.to_model_capabilities(None);
         apply_learned_tier(&overridden, &model_name, &mut model_capabilities);
-        generation_params = default_generation_params(model_capabilities.tier);
+        generation_params = model_capabilities.default_generation_params();
     }
 
     // `[models."<id>"]` temperature beats the tier default; the CLI flag below beats it.

@@ -162,11 +162,16 @@ impl<M: Model + 'static> ReactLoop<M> {
             .flatten();
         let complete = cut.as_ref().map_or(content, |(done, _)| *done);
 
-        let calls = match TextToolParser::parse(complete) {
+        let mut calls = match TextToolParser::parse(complete) {
             Ok(calls) => calls,
             Err(TextToolError::NoToolCalls) => Vec::new(),
             Err(e) => return Err(ReactError::Tool(format!("text tool call failed: {e}"))),
         };
+        for call in &mut calls {
+            if self.config.fallback.normalize_tool_calls {
+                self.tools.canonicalize(&mut call.name, &mut call.args);
+            }
+        }
         if !calls.is_empty() {
             let validated = match tool_filter {
                 Some(names) => {

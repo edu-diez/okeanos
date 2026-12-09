@@ -367,14 +367,21 @@ mod tests {
     #[test]
     fn records_builtin_prompt_and_schema_baselines() {
         let budgets = [
-            (ModelTier::Small, 871),
-            (ModelTier::Mid, 1_754),
-            (ModelTier::Frontier, 1_754),
+            // Tiny window: minimal set, including `write` (85 tokens) for creating files.
+            (ModelTier::Small, 8_192, 960),
+            // Weak model with a roomy window: every tool, simplified `edit`.
+            (ModelTier::Small, 1_000_000, 1_754),
+            (ModelTier::Mid, 128_000, 1_754),
+            (ModelTier::Frontier, 200_000, 1_754),
         ];
-        for (tier, schema_ceiling) in budgets {
+        for (tier, max_context, schema_ceiling) in budgets {
             let prompt_tokens = TokenCounter.count_message("system", system_prompt_template(tier));
-            let registry =
-                builtin_registry(tier, EditFormat::default_for_tier(tier), &TodoList::new());
+            let registry = builtin_registry(
+                tier,
+                max_context,
+                EditFormat::default_for_tier(tier),
+                &TodoList::new(),
+            );
             let specs = registry.specs();
             let schema_tokens = tool_schema_tokens(&specs);
             let per_tool = specs

@@ -991,7 +991,7 @@ impl SseStream {
             .enumerate()
             .filter_map(|(i, fc)| {
                 let name = fc.name?;
-                let args = serde_json::from_str(&fc.args).unwrap_or(Value::Null);
+                let args = super::tool_args::parse_tool_arguments(&fc.args);
                 Some(ToolCall {
                     id: format!("call_{}_{}", name, i),
                     name,

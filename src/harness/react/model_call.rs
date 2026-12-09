@@ -33,7 +33,12 @@ impl<M: Model + 'static> ReactLoop<M> {
         // Pass native tool specs only when the model supports native function calling.
         // Models without native FC use text-based parsing via the system prompt snippet.
         let native_tools = if self.model.capabilities().tool_calling {
-            Some(self.tools.specs())
+            Some(if self.native_call_fallback() {
+                self.tools
+                    .filtered_specs(&self.config.fallback.reduced_tool_set)
+            } else {
+                self.tools.specs()
+            })
         } else {
             None
         };

@@ -512,7 +512,7 @@ impl OpenAIModel {
                 .map(|tc| ToolCall {
                     id: tc.id,
                     name: tc.function.name,
-                    args: serde_json::from_str(&tc.function.arguments).unwrap_or(Value::Null),
+                    args: super::tool_args::parse_tool_arguments(&tc.function.arguments),
                     status: crate::events::ToolCallStatus::Ok,
                 })
                 .collect()
@@ -815,7 +815,7 @@ impl SseStream {
             .drain(..)
             .filter_map(|tc| {
                 let name = tc.name?;
-                let args = serde_json::from_str(&tc.arguments).unwrap_or(Value::Null);
+                let args = super::tool_args::parse_tool_arguments(&tc.arguments);
                 Some(ToolCall {
                     id: tc.id.unwrap_or_default(),
                     name,

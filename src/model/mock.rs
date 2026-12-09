@@ -20,6 +20,7 @@ pub struct MockModel {
     streaming: bool,
     /// `max_tokens` of every request, in order.
     max_tokens_seen: Arc<Mutex<Vec<Option<usize>>>>,
+    tool_names_seen: Arc<Mutex<Vec<Vec<String>>>>,
 }
 
 /// A pre-programmed response for the mock model.
@@ -43,6 +44,7 @@ impl MockModel {
             responses: Arc::new(Mutex::new(VecDeque::new())),
             streaming: false,
             max_tokens_seen: Arc::default(),
+            tool_names_seen: Arc::default(),
         }
     }
 
@@ -51,14 +53,30 @@ impl MockModel {
         self.max_tokens_seen.lock().unwrap().clone()
     }
 
+    /// Native tool names advertised on each request.
+    pub fn requested_tool_names(&self) -> Vec<Vec<String>> {
+        self.tool_names_seen.lock().unwrap().clone()
+    }
+
     /// Mark a response as cut off by the output-token limit.
     pub fn truncated(mut response: MockResponse) -> MockResponse {
         response.truncated = true;
         response
     }
 
-    fn next_response(&self, params: &GenerationParams) -> Result<MockResponse, ModelError> {
+    fn next_response(
+        &self,
+        params: &GenerationParams,
+        tools: Option<&[ToolSpec]>,
+    ) -> Result<MockResponse, ModelError> {
         self.max_tokens_seen.lock().unwrap().push(params.max_tokens);
+        self.tool_names_seen.lock().unwrap().push(
+            tools
+                .unwrap_or_default()
+                .iter()
+                .map(|tool| tool.name.clone())
+                .collect(),
+        );
         let response = self
             .responses
             .lock()
@@ -220,9 +238,9 @@ impl Model for MockModel {
         &self,
         _messages: &[ModelMessage],
         params: &GenerationParams,
-        _tools: Option<&[ToolSpec]>,
+        tools: Option<&[ToolSpec]>,
     ) -> Result<ModelResponse, ModelError> {
-        let response = self.next_response(params)?;
+        let response = self.next_response(params, tools)?;
 
         Ok(ModelResponse {
             content: response.content,
@@ -237,12 +255,12 @@ impl Model for MockModel {
         &self,
         _messages: &[ModelMessage],
         params: &GenerationParams,
-        _tools: Option<&[ToolSpec]>,
+        tools: Option<&[ToolSpec]>,
     ) -> Result<
         Pin<Box<dyn Stream<Item = Result<ModelStreamChunk, ModelError>> + Send + 'static>>,
         ModelError,
     > {
-        let response = self.next_response(params)?;
+        let response = self.next_response(params, tools)?;
         let truncated = response.truncated;
 
         let content = response.content;

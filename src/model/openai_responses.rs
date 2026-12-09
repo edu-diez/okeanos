@@ -309,13 +309,7 @@ impl OpenAIResponsesModel {
         let args = item
             .get("arguments")
             .and_then(Value::as_str)
-            .map(|a| {
-                if a.trim().is_empty() {
-                    json!({})
-                } else {
-                    serde_json::from_str(a).unwrap_or(Value::Null)
-                }
-            })
+            .map(super::tool_args::parse_tool_arguments)
             .unwrap_or_else(|| json!({}));
         Some(ToolCall {
             id,
