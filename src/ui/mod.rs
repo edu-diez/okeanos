@@ -563,6 +563,19 @@ impl TerminalApp {
         self.model_picker.show(sources, &self.current_model);
     }
 
+    /// After a `/model` switch, let the user pick a thinking level right away when the
+    /// new model lists any. Esc keeps the current choice.
+    pub fn offer_reasoning_picker(&mut self) {
+        if self.turn_in_progress || self.reasoning_levels.is_empty() {
+            return;
+        }
+        self.reasoning_picker.show(
+            &self.current_model,
+            &self.reasoning_levels,
+            self.current_reasoning.as_deref(),
+        );
+    }
+
     async fn open_reasoning_picker(&mut self) {
         use crate::events::LogLevel;
         if self.turn_in_progress {
@@ -573,7 +586,7 @@ impl TerminalApp {
             self.emit_log(
                 LogLevel::Warn,
                 format!(
-                    "No reasoning levels are known for {}. List them under [models.\"{}\"] reasoning_levels in your config.",
+                    "No reasoning levels are known for {}: the provider's model list does not report them. List them under [models.\"{}\"] reasoning_levels in your config.",
                     self.current_model, self.current_model
                 ),
             )

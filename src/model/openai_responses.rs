@@ -8,8 +8,7 @@ use crate::context::tokens::ModelPricing;
 use crate::events::{ToolCall, ToolCallStatus};
 use crate::model::model_trait::{
     GenerationParams, Model, ModelCapabilities, ModelError, ModelMessage, ModelResponse, ModelRole,
-    ModelStreamChunk, ReasoningBlock, ToolChoice, Usage, is_openai_reasoning_model,
-    retry_after_secs,
+    ModelStreamChunk, ReasoningBlock, ToolChoice, Usage, retry_after_secs,
 };
 use crate::model::openai_native::OpenAIModel;
 use crate::tool::tool_trait::ToolSpec;
@@ -222,7 +221,8 @@ impl OpenAIResponsesModel {
             obj.insert("max_output_tokens".into(), json!(max));
         }
 
-        let reasoning_model = is_openai_reasoning_model(&self.model_id);
+        // Reasoning models (declared by catalog, listing or config) reject sampling params.
+        let reasoning_model = self.capabilities.thinking;
         if !reasoning_model {
             if let Some(t) = params.temperature
                 && self.capabilities.temperature_supported
@@ -233,13 +233,7 @@ impl OpenAIResponsesModel {
                 obj.insert("top_p".into(), json!(p));
             }
         }
-        if self.capabilities.thinking
-            && (is_openai_reasoning_model(&self.model_id)
-                || params
-                    .reasoning
-                    .as_ref()
-                    .is_some_and(|level| level.effort().is_some()))
-        {
+        if reasoning_model {
             if let Some(effort) = params.reasoning.as_ref().and_then(|level| level.effort()) {
                 obj.insert(
                     "reasoning".into(),

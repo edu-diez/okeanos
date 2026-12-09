@@ -58,6 +58,7 @@ use model_call::CallTiming;
 use prompt::tool_overhead_tokens;
 pub use reasoning::ReasoningControl;
 use recording::{current_timestamp, tool_result_from_exec};
+pub use setup::ProviderModelSettings;
 use stall::{StallDetector, Verdict};
 
 /// Result of a single ReAct iteration.

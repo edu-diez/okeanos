@@ -127,6 +127,12 @@ impl<M: Model + 'static> ReactLoop<M> {
     /// Apply `[models."<id>"]` overrides that live in the loop. Call after
     /// `with_verify`.
     pub fn with_model_overrides(mut self, config: &crate::config::Config, model: &str) -> Self {
+        self.apply_model_overrides(config, model);
+        self
+    }
+
+    pub(super) fn apply_model_overrides(&mut self, config: &crate::config::Config, model: &str) {
+        self.recovery.max_parallel = None;
         if let Some((_, o)) = config.model_override(model) {
             self.recovery.max_parallel = o.max_parallel_tools;
             if let Some(cap) = o.tool_output_cap {
@@ -146,7 +152,6 @@ impl<M: Model + 'static> ReactLoop<M> {
         };
         self.recovery.model_id = model.to_string();
         self.recovery.profile_path = crate::model::profile::default_path();
-        self
     }
 
     pub(super) fn project_dir(&self) -> PathBuf {

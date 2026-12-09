@@ -416,6 +416,15 @@ impl ToolRegistry {
         self.tools.remove(name)
     }
 
+    /// Replace one group of eager tools without touching other registrations.
+    pub(crate) fn replace_eager_group(&mut self, names: &mut Vec<String>, tools: Self) {
+        for name in names.iter() {
+            self.tools.remove(name);
+        }
+        *names = tools.names();
+        self.tools.extend(tools.tools);
+    }
+
     /// Get the number of registered tools.
     pub fn len(&self) -> usize {
         self.tools.len()

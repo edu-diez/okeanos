@@ -1,5 +1,11 @@
 use super::*;
 
+pub struct ProviderModelSettings {
+    pub conversation: Conversation,
+    pub tools: ToolRegistry,
+    pub generation_params: crate::model::GenerationParams,
+}
+
 impl<M: Model + 'static> ReactLoop<M> {
     /// Create a new ReAct loop.
     pub fn new(
@@ -106,20 +112,64 @@ impl<M: Model + 'static> ReactLoop<M> {
         &self.model
     }
 
-    /// Replace the model between turns, e.g. after the provider was (re)configured.
+    /// Replace the model between turns for a session-only model switch.
     /// The conversation keeps its history, tier and context cap.
     pub fn set_model(&mut self, model: Arc<M>) -> bool {
-        let model_id = model.model_id().to_string();
-        if self.model.model_id() != model_id {
+        if self.model.model_id() != model.model_id() {
             self.recovery.tier_source = crate::events::ModelTierSource::Session;
         }
-        self.recovery.model_id = model_id.clone();
+        self.recovery.model_id = model.model_id().to_string();
+        self.install_model(model, None)
+    }
+
+    /// Apply fresh provider setup settings without replacing the running session.
+    pub fn reload_provider_model(
+        &mut self,
+        model: Arc<M>,
+        settings: ProviderModelSettings,
+        config: &crate::config::Config,
+        name: &str,
+        tool_names: &mut Vec<String>,
+    ) {
+        let ProviderModelSettings {
+            mut conversation,
+            tools,
+            generation_params,
+        } = settings;
+        conversation.replace_messages(self.conversation.messages().to_vec());
+        self.conversation = conversation;
+        self.tools.replace_eager_group(tool_names, tools);
+        self.recovery = recovery::Recovery {
+            profile_recorded: self.recovery.profile_recorded && self.recovery.model_id == name,
+            ..Default::default()
+        };
+        self.verify = verify::VerifyConfig::from_section(config.verify.as_ref());
+        self.apply_model_overrides(config, name);
+        self.compaction_manager = self.compaction_manager.as_ref().map(|_| {
+            CompactionManager::new(
+                CompactionConfig::from_section(config.compaction.as_ref())
+                    .scaled_for_window(self.conversation.cap().max_tokens),
+            )
+        });
+        let reasoning = generation_params
+            .reasoning
+            .as_ref()
+            .map_or("default", |level| level.as_str())
+            .to_string();
+        self.config.generation_params = generation_params;
+        self.install_model(model, Some(&reasoning));
+    }
+
+    fn install_model(&mut self, model: Arc<M>, configured_reasoning: Option<&str>) -> bool {
         if let Some(tracker) = &mut self.cost_tracker {
-            tracker.set_model(model_id, model.capabilities().clone());
+            tracker.set_model(model.model_id().to_string(), model.capabilities().clone());
         }
         let (reasoning_reset, _) = self
             .reasoning_control
             .set_model_capabilities(model.capabilities());
+        if let Some(level) = configured_reasoning {
+            let _ = self.reasoning_control.set(level);
+        }
         self.model = model;
         self.output_guard.reset_model();
         self.refresh_tool_overhead();

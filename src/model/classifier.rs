@@ -1,8 +1,8 @@
 //! Automatic model tier classification from model name.
 //!
-//! Classifies models into Small/Mid/Frontier tiers based on name patterns,
-//! parameter counts, and known model families. Supports OpenRouter, Ollama,
-//! Hugging Face, and provider-specific naming conventions.
+//! Classifies models into Small/Mid/Frontier tiers from catalog metadata, then from
+//! generic size hints in the id (parameter count, context window). No model or family
+//! names are listed here; provider listings and config supply everything else.
 
 use crate::model::{ModelCache, ModelTier, discovery};
 use once_cell::sync::Lazy;
@@ -26,24 +26,6 @@ static PARAM_REGEX: Lazy<Regex> =
 static CONTEXT_REGEX: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)(\d+(?:\.\d+)?)\s*[kK](?:[^a-z]|$)").unwrap());
 
-/// Provider prefixes to strip for cleaner matching.
-const PROVIDER_PREFIXES: &[&str] = &[
-    "openrouter/",
-    "anthropic/",
-    "openai/",
-    "google/",
-    "meta-llama/",
-    "mistralai/",
-    "qwen/",
-    "nvidia/",
-    "deepseek/",
-    "microsoft/",
-    "cohere/",
-    "north/",
-    "hf/",
-    "huggingface/",
-];
-
 /// Classify a model by name into a tier.
 ///
 /// The model catalog (bundled + models.dev cache) is authoritative; the rest
@@ -62,7 +44,7 @@ pub fn classify_model(name: &str) -> ModelClassification {
 
     let normalized = normalize_model_name(name);
 
-    // 3. Parameter-based classification
+    // 2. Parameter-based classification
     if let Some(params) = extract_params(&normalized) {
         let tier = tier_from_params(params);
         return ModelClassification {
@@ -74,7 +56,7 @@ pub fn classify_model(name: &str) -> ModelClassification {
         };
     }
 
-    // 4. Context window hints
+    // 3. Context window hints
     if let Some(ctx) = extract_context(&normalized) {
         let tier = tier_from_context(ctx);
         return ModelClassification {
@@ -86,18 +68,7 @@ pub fn classify_model(name: &str) -> ModelClassification {
         };
     }
 
-    // 5. Family-based heuristics
-    if let Some(tier) = classify_by_family(&normalized) {
-        return ModelClassification {
-            tier,
-            confidence: 0.7,
-            reason: format!("Classified by model family: {}", normalized),
-            detected_params: None,
-            detected_context: None,
-        };
-    }
-
-    // 6. Default to Mid as safe middle ground
+    // 4. Default to Mid as safe middle ground
     ModelClassification {
         tier: ModelTier::Mid,
         confidence: 0.3,
@@ -109,15 +80,8 @@ pub fn classify_model(name: &str) -> ModelClassification {
 
 /// Normalize model name for matching.
 fn normalize_model_name(name: &str) -> String {
-    let mut s = name.to_lowercase();
-
-    // Strip provider prefixes
-    for prefix in PROVIDER_PREFIXES {
-        if s.starts_with(prefix) {
-            s = s[prefix.len()..].to_string();
-            break;
-        }
-    }
+    // Drop any `vendor/` or `gateway/vendor/` prefix.
+    let mut s = name.rsplit('/').next().unwrap_or(name).to_lowercase();
 
     // Strip common suffixes
     for suffix in &["-instruct", "-chat", "-base", "-preview", "-latest"] {
@@ -127,7 +91,7 @@ fn normalize_model_name(name: &str) -> String {
     }
 
     // Replace separators (but keep dots for version numbers like 1.5)
-    s = s.replace(['/', ':', '_'], "-");
+    s = s.replace([':', '_'], "-");
 
     s
 }
@@ -166,80 +130,6 @@ fn tier_from_context(ctx: usize) -> ModelTier {
         32_001..=128_000 => ModelTier::Mid,
         _ => ModelTier::Frontier,
     }
-}
-
-/// Classify by model family name patterns.
-fn classify_by_family(name: &str) -> Option<ModelTier> {
-    // Small families
-    let small_families = [
-        "phi",
-        "gemma",
-        "tinyllama",
-        "smollm",
-        "minicpm",
-        "mobilellm",
-        "qwen1.5-",
-        "qwen2-0.5b",
-        "qwen2-1.5b",
-        "qwen2.5-0.5b",
-        "qwen2.5-1.5b",
-        "llama-3.2-1b",
-        "llama-3.2-3b",
-    ];
-    for family in &small_families {
-        if name.contains(family) {
-            return Some(ModelTier::Small);
-        }
-    }
-
-    // Mid families (larger variants)
-    let mid_families = [
-        "llama-3-70b",
-        "llama-3.1-70b",
-        "llama-3.3-70b",
-        "qwen-72b",
-        "qwen2.5-72b",
-        "qwen2-72b",
-        "mistral-large",
-        "mistral-medium",
-        "command-r-plus",
-        "command-r",
-        "deepseek-v2",
-        "deepseek-v3",
-        "deepseek-coder-v2",
-        "nemotron-3-ultra",
-        "nemotron-4-340b",
-        "gemma-2-27b",
-        "gemma-27b",
-        "qwen-32b",
-        "qwen2.5-32b",
-        "qwen2-32b",
-        "codellama-34b",
-        "starcoder2-15b",
-    ];
-    for family in &mid_families {
-        if name.contains(family) {
-            return Some(ModelTier::Mid);
-        }
-    }
-
-    // Frontier families
-    let frontier_families = [
-        "gpt-4",
-        "gpt-5",
-        "opus",
-        "ultra",
-        "frontier",
-        "llama-4",
-        "llama-405b",
-    ];
-    for family in &frontier_families {
-        if name.contains(family) {
-            return Some(ModelTier::Frontier);
-        }
-    }
-
-    None
 }
 
 /// Get default capabilities for a tier.
@@ -371,7 +261,7 @@ pub async fn discover_and_classify(model_name: &str, api_key: Option<&str>) -> M
         }
     }
 
-    // Fallback to heuristic classification (param extraction, context hints, family patterns)
+    // Fallback to heuristic classification (param extraction, context hints)
     let classification = classify_model(model_name);
 
     ModelClassification {
@@ -405,11 +295,17 @@ mod tests {
 
     #[test]
     fn test_heuristics_for_uncataloged_models() {
-        assert_eq!(classify_model("claude-3-opus").tier, ModelTier::Frontier);
         assert_eq!(classify_model("llama-3.1-70b").tier, ModelTier::Mid);
         assert_eq!(classify_model("llama-3.1-8b").tier, ModelTier::Small);
         assert_eq!(classify_model("gemma-2-9b").tier, ModelTier::Small);
         assert_eq!(classify_model("mistral-7b").tier, ModelTier::Small);
+        // No size hint and no metadata: names are never recognised, so the
+        // classifier falls back to Mid instead of guessing from branding.
+        for name in ["claude-3-opus", "some-ultra", "vendor/new-frontier-model"] {
+            let result = classify_model(name);
+            assert_eq!(result.tier, ModelTier::Mid, "{name}");
+            assert!(result.confidence < 0.5, "{name}");
+        }
     }
 
     #[test]

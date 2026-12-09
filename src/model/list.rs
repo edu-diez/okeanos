@@ -29,6 +29,9 @@ pub struct ListedModel {
     pub tool_calling: Option<bool>,
     pub vision: Option<bool>,
     pub reasoning: Option<bool>,
+    /// Reasoning efforts the provider says this model accepts.
+    #[serde(default)]
+    pub reasoning_levels: Option<Vec<String>>,
     pub input_per_million: Option<f64>,
     pub output_per_million: Option<f64>,
     pub cache_read_per_million: Option<f64>,
@@ -246,10 +249,24 @@ pub fn parse_model_entries(
             let modality = text(&["architecture.modality", "modality"])?;
             Some(modality.to_ascii_lowercase().contains("image"))
         });
-        let reasoning = boolean(&["supports_reasoning", "reasoning"]).or_else(|| match kind {
+        let reasoning = boolean(&[
+            "supports_reasoning",
+            "reasoning",
+            "capabilities.thinking.supported",
+            "thinking",
+        ])
+        .or_else(|| match kind {
             ProviderKind::OpenAICompatible => parameters.map(|_| has_parameter("reasoning")),
             _ => None,
         });
+        // OpenRouter: `reasoning.supported_efforts`; Anthropic: `capabilities.effort`.
+        let reasoning_levels = lookup_values(
+            row,
+            fields,
+            &["reasoning.supported_efforts", "capabilities.effort"],
+        )
+        .into_iter()
+        .find_map(listed_reasoning_levels);
         let openrouter_price = |key: &str| {
             row.pointer(key)
                 .and_then(|value| {
@@ -275,6 +292,7 @@ pub fn parse_model_entries(
             tool_calling,
             vision,
             reasoning,
+            reasoning_levels,
             input_per_million: price(&["input_cost_per_million_token", "input_per_million"])
                 .or_else(|| {
                     (kind == ProviderKind::OpenAICompatible)
@@ -329,6 +347,7 @@ fn lookup_values<'a>(
         "supports_tools" | "supports_function_calling" => "tool_calling",
         "supports_vision" | "vision" => "vision",
         "supports_reasoning" | "reasoning" => "thinking",
+        "reasoning.supported_efforts" => "reasoning_levels",
         "input_cost_per_million_token" | "input_per_million" => "input_per_million",
         "output_cost_per_million_token" | "output_per_million" => "output_per_million",
         "cache_read_per_million_token" | "cache_read_per_million" => "cache_read_per_million",
@@ -349,6 +368,47 @@ fn lookup_values<'a>(
     }
     values.extend(keys.iter().filter_map(|path| value_at(row, path)));
     values
+}
+
+/// Accept a list of level names, or an object whose keys are levels marked
+/// `{"supported": true}` (ordered from least to most effort). Untrusted values that
+/// are not usable level names are dropped; no usable level means unknown.
+fn listed_reasoning_levels(value: &Value) -> Option<Vec<String>> {
+    let mut levels: Vec<String> = match value {
+        Value::Array(items) => items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
+        Value::Object(map) => {
+            if map.get("supported").and_then(Value::as_bool) == Some(false) {
+                return None;
+            }
+            let mut levels: Vec<String> = map
+                .iter()
+                .filter(|(_, support)| {
+                    support.get("supported").and_then(Value::as_bool) == Some(true)
+                })
+                .map(|(level, _)| level.clone())
+                .collect();
+            levels.sort_by_key(|level| {
+                crate::model::ReasoningLevel::new(level.as_str())
+                    .budget_tokens()
+                    .unwrap_or(usize::MAX)
+            });
+            levels
+        }
+        _ => return None,
+    };
+    let mut seen = std::collections::HashSet::new();
+    levels.retain(|level| {
+        !level.is_empty()
+            && level.trim() == level
+            && level != "default"
+            && !level.chars().any(char::is_control)
+            && seen.insert(level.clone())
+    });
+    (!levels.is_empty()).then_some(levels)
 }
 
 fn value_at<'a>(row: &'a Value, path: &str) -> Option<&'a Value> {
@@ -629,11 +689,11 @@ mod tests {
             (
                 ProviderKind::OpenAICompatible,
                 json!({"data": [{
-                    "id": "nvidia/nemotron-3-ultra-550b-a55b:free",
-                    "name": "Nemotron 3 Ultra (free)"
+                    "id": "vendor/example-model-550b:free",
+                    "name": "Example Model (free)"
                 }]}),
-                "nvidia/nemotron-3-ultra-550b-a55b:free",
-                "Nemotron 3 Ultra (free)",
+                "vendor/example-model-550b:free",
+                "Example Model (free)",
             ),
             (
                 ProviderKind::Anthropic,
@@ -825,6 +885,61 @@ mod tests {
         assert_eq!(model.reasoning, Some(true));
         assert_eq!(model.input_per_million, Some(2.0));
         assert_eq!(model.output_per_million, Some(8.0));
+    }
+
+    #[test]
+    fn reasoning_levels_come_from_the_provider_listing() {
+        let openrouter = json!({"data": [
+            {"id": "a/effort", "supported_parameters": ["reasoning"],
+             "reasoning": {"supported_efforts": ["high", "medium", "low", "high", " ", "default"]}},
+            {"id": "a/any-effort", "supported_parameters": ["reasoning"],
+             "reasoning": {"supported_efforts": null}},
+            {"id": "a/plain", "supported_parameters": ["tools"]}
+        ]});
+        let entries = parse_model_entries(ProviderKind::OpenAICompatible, &openrouter, None);
+        assert_eq!(
+            entries[0].reasoning_levels.as_deref(),
+            None,
+            "null means the gateway set, not a per-model list"
+        );
+        assert_eq!(
+            entries[1].reasoning_levels,
+            Some(vec!["high".into(), "medium".into(), "low".into()])
+        );
+        assert_eq!(entries[1].reasoning, Some(true));
+        assert_eq!(entries[2].reasoning_levels, None);
+
+        let anthropic = json!({"data": [
+            {"id": "claude-new", "type": "model", "capabilities": {
+                "thinking": {"supported": true},
+                "effort": {"supported": true, "xhigh": {"supported": true},
+                    "high": {"supported": true}, "low": {"supported": true},
+                    "max": {"supported": false}, "medium": {"supported": true}}}},
+            {"id": "claude-old", "type": "model", "capabilities": {
+                "thinking": {"supported": false},
+                "effort": {"supported": false, "low": {"supported": true}}}}
+        ]});
+        let entries = parse_model_entries(ProviderKind::Anthropic, &anthropic, None);
+        assert_eq!(
+            entries[0].reasoning_levels,
+            Some(vec![
+                "low".into(),
+                "medium".into(),
+                "high".into(),
+                "xhigh".into()
+            ])
+        );
+        assert_eq!(entries[0].reasoning, Some(true));
+        assert_eq!(entries[1].reasoning_levels, None);
+        assert_eq!(entries[1].reasoning, Some(false));
+
+        let gateway = json!({"data": [{"id": "g", "meta": {"efforts": ["fast", "deep"]}}]});
+        let fields = BTreeMap::from([("reasoning_levels".into(), "meta.efforts".into())]);
+        let entries = parse_model_entries(ProviderKind::OpenAICompatible, &gateway, Some(&fields));
+        assert_eq!(
+            entries[0].reasoning_levels,
+            Some(vec!["fast".into(), "deep".into()])
+        );
     }
 
     #[test]

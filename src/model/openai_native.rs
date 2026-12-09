@@ -8,8 +8,7 @@ use crate::context::tokens::ModelPricing;
 use crate::events::ToolCall;
 use crate::model::model_trait::{
     GenerationParams, Model, ModelCapabilities, ModelError, ModelMessage, ModelResponse, ModelRole,
-    ModelStreamChunk, ToolChoice, Usage, is_context_overflow_message, is_openai_reasoning_model,
-    retry_after_secs,
+    ModelStreamChunk, ToolChoice, Usage, is_context_overflow_message, retry_after_secs,
 };
 #[cfg(test)]
 use crate::tool::builtin::EditFormat;
@@ -564,9 +563,10 @@ impl OpenAIModel {
             _ => OpenAIToolChoice::Auto("auto".to_string()),
         });
 
-        // Reasoning models: `max_completion_tokens`, no sampling params, and an effort level.
-        let reasoning_model = is_openai_reasoning_model(&self.model_id);
-        let reasoning_effort = if reasoning_model && self.capabilities.thinking {
+        // Reasoning models (declared by catalog, listing or config): `max_completion_tokens`,
+        // no sampling params, and an effort level.
+        let reasoning_model = self.capabilities.thinking;
+        let reasoning_effort = if reasoning_model {
             params
                 .reasoning
                 .as_ref()

@@ -1073,6 +1073,7 @@ impl Config {
                             | "vision"
                             | "thinking"
                             | "reasoning"
+                            | "reasoning_levels"
                             | "input_per_million"
                             | "output_per_million"
                             | "cache_read_per_million"
@@ -1700,13 +1701,13 @@ impl Config {
             .and_then(|(_, value)| value.reasoning_levels.clone())
             .or_else(|| provider_section.and_then(|section| section.reasoning_levels.clone()))
             .or_else(|| {
-                let kind = crate::model::registry::ProviderKind::parse(
-                    provider_section.and_then(|section| section.kind.as_deref()),
-                );
-                let base_url = provider_section
-                    .and_then(|section| section.base_url.as_deref())
+                let section = provider_section?;
+                let kind = crate::model::registry::ProviderKind::parse(section.kind.as_deref());
+                let base_url = section
+                    .base_url
+                    .as_deref()
                     .unwrap_or_else(|| kind.default_base_url());
-                crate::model::reasoning::bundled_reasoning_levels(kind, base_url, &model_id)
+                crate::model::list::cached_entry(base_url, &model_id)?.reasoning_levels
             })
             .unwrap_or_default();
         caps.reasoning_levels = reasoning_levels;
@@ -2440,8 +2441,58 @@ reasoning_levels = ["high"]
         }
 
         #[test]
-        fn reasoning_levels_follow_model_provider_bundled_priority() {
-            let bundled: Config = toml::from_str(
+        fn reasoning_levels_follow_model_provider_listing_priority() {
+            let base_url = format!(
+                "https://reasoning-priority-{}.example/v1",
+                std::process::id()
+            );
+            crate::model::list::write_cached_listing(
+                &base_url,
+                &[crate::model::list::ListedModel {
+                    id: "vendor/thinker".into(),
+                    reasoning: Some(true),
+                    reasoning_levels: Some(vec!["low".into(), "high".into()]),
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+            let config = |provider_levels: &str, model_levels: &str| -> Config {
+                toml::from_str(&format!(
+                    r#"
+[model]
+name = "vendor/thinker"
+[provider]
+kind = "openai-compatible"
+base_url = "{base_url}"
+api_key = "test"
+{provider_levels}
+{model_levels}
+"#
+                ))
+                .unwrap()
+            };
+            assert_eq!(
+                config("", "").to_model_capabilities(None).reasoning_levels,
+                ["low", "high"]
+            );
+            assert_eq!(
+                config(r#"reasoning_levels = ["xhigh", "max"]"#, "")
+                    .to_model_capabilities(None)
+                    .reasoning_levels,
+                ["xhigh", "max"]
+            );
+            assert_eq!(
+                config(
+                    r#"reasoning_levels = ["xhigh", "max"]"#,
+                    "[models.\"vendor/thinker\"]\nreasoning_levels = [\"max\"]"
+                )
+                .to_model_capabilities(None)
+                .reasoning_levels,
+                ["max"]
+            );
+
+            // Nothing describes the model: no levels are guessed, whatever its name.
+            let unlisted: Config = toml::from_str(
                 r#"
 [model]
 name = "claude-sonnet-4"
@@ -2451,43 +2502,22 @@ api_key = "test"
 "#,
             )
             .unwrap();
-            assert_eq!(
-                bundled.to_model_capabilities(None).reasoning_levels,
-                ["low", "medium", "high"]
-            );
-
-            let provider: Config = toml::from_str(
-                r#"
-[model]
-name = "claude-sonnet-4"
-[provider]
-kind = "openai-compatible"
-base_url = "https://gateway.test/v1"
-api_key = "test"
-reasoning_levels = ["xhigh", "max"]
-"#,
+            if crate::model::list::cached_entry(
+                crate::model::registry::ProviderKind::Anthropic.default_base_url(),
+                "claude-sonnet-4",
             )
-            .unwrap();
-            assert_eq!(
-                provider.to_model_capabilities(None).reasoning_levels,
-                ["xhigh", "max"]
-            );
-
-            let model: Config = toml::from_str(
-                r#"
-[model]
-name = "claude-sonnet-4"
-[provider]
-kind = "openai-compatible"
-base_url = "https://gateway.test/v1"
-api_key = "test"
-reasoning_levels = ["xhigh", "max"]
-[models."claude-sonnet-4"]
-reasoning_levels = ["max"]
-"#,
-            )
-            .unwrap();
-            assert_eq!(model.to_model_capabilities(None).reasoning_levels, ["max"]);
+            .is_none()
+            {
+                assert!(
+                    unlisted
+                        .to_model_capabilities(None)
+                        .reasoning_levels
+                        .is_empty()
+                );
+            }
+            if let Some(path) = crate::model::list::listing_cache_file_path(&base_url) {
+                let _ = std::fs::remove_file(path);
+            }
         }
 
         #[test]

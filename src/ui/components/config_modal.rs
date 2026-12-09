@@ -89,6 +89,8 @@ pub struct ConfigFormData {
     pub base_url: String,
     pub api_key: String,
     pub model: String,
+    /// Thinking level chosen on the confirm step; `None` is the model's default.
+    pub reasoning: Option<String>,
 }
 
 /// Current step in the stepper (1-indexed).
@@ -315,6 +317,40 @@ impl ConfigModal {
             .find(|entry| entry.id.eq_ignore_ascii_case(self.form.model.trim()))
     }
 
+    /// Thinking levels the provider lists for the selected model (empty when unknown).
+    fn reasoning_levels(&self) -> &[String] {
+        self.selected_listing()
+            .and_then(|entry| entry.reasoning_levels.as_deref())
+            .unwrap_or_default()
+    }
+
+    /// The chosen level if the selected model still accepts it.
+    fn chosen_reasoning(&self) -> Option<&str> {
+        self.form
+            .reasoning
+            .as_deref()
+            .filter(|level| self.reasoning_levels().iter().any(|l| l == level))
+    }
+
+    /// Cycle `default` → levels → `default` on the confirm step.
+    fn cycle_reasoning(&mut self, forward: bool) {
+        let levels = self.reasoning_levels().to_vec();
+        if levels.is_empty() {
+            return;
+        }
+        let options: Vec<Option<String>> = std::iter::once(None)
+            .chain(levels.into_iter().map(Some))
+            .collect();
+        let current = self.chosen_reasoning().map(str::to_string);
+        let index = options.iter().position(|o| *o == current).unwrap_or(0);
+        let next = if forward {
+            (index + 1) % options.len()
+        } else {
+            (index + options.len() - 1) % options.len()
+        };
+        self.form.reasoning = options[next].clone();
+    }
+
     fn model_is_capable(&self) -> bool {
         crate::config::is_known_model(self.form.model.trim())
             || self
@@ -491,7 +527,17 @@ impl ConfigModal {
                 Self::handle_text_input(key, &mut self.form.api_key, &mut self.cursor)
             }
             ConfigStep::Model => self.handle_model_key(key),
-            ConfigStep::Confirm => false, // no text input on confirm
+            ConfigStep::Confirm => match key.code {
+                KeyCode::Left => {
+                    self.cycle_reasoning(false);
+                    true
+                }
+                KeyCode::Right => {
+                    self.cycle_reasoning(true);
+                    true
+                }
+                _ => false,
+            },
         }
     }
 
@@ -1090,6 +1136,22 @@ impl ConfigModal {
                 Span::styled(value, self.theme.style(SemanticRole::CanvasFg)),
             ]));
         }
+        if !self.reasoning_levels().is_empty() {
+            let level = self.chosen_reasoning().unwrap_or("default (model decides)");
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("  {:<12}", "Thinking"),
+                    self.theme.style(SemanticRole::CanvasMuted),
+                ),
+                Span::styled(
+                    format!("◂ {level} ▸"),
+                    self.theme
+                        .style(SemanticRole::CanvasFg)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled("  ←/→ change", self.theme.style(SemanticRole::CanvasMuted)),
+            ]));
+        }
 
         lines.push(Line::from(""));
         let target = user_config_path().map_or_else(
@@ -1150,6 +1212,15 @@ fn user_config_path() -> Option<PathBuf> {
     crate::context::memory::user_config_dir().map(|d| d.join("config.toml"))
 }
 
+fn listed_has_levels(listed: Option<&crate::model::list::ListedModel>) -> bool {
+    listed.is_some_and(|entry| {
+        entry
+            .reasoning_levels
+            .as_ref()
+            .is_some_and(|l| !l.is_empty())
+    })
+}
+
 /// Merge the form into `root`, leaving every other setting alone.
 fn apply_form(
     root: &mut toml::Table,
@@ -1172,7 +1243,25 @@ fn apply_form(
 
     let model = table(root, "model");
     let name = form.model.trim();
+    let same_model = model.get("name").and_then(toml::Value::as_str) == Some(name);
     model.insert("name".into(), name.to_string().into());
+    // A level picked in setup is one the provider lists for this model. Otherwise drop a
+    // level saved for a different model, which would no longer validate; keep a
+    // hand-written one for the same model.
+    let listed_level = form.reasoning.as_deref().filter(|level| {
+        listed
+            .and_then(|entry| entry.reasoning_levels.as_deref())
+            .is_some_and(|levels| levels.iter().any(|l| l == level))
+    });
+    match listed_level {
+        Some(level) => {
+            model.insert("reasoning".into(), level.to_string().into());
+        }
+        None if !same_model || listed_has_levels(listed) => {
+            model.remove("reasoning");
+        }
+        None => {}
+    }
     let listing_has_required =
         listed.is_some_and(|entry| entry.context.is_some() && entry.tool_calling.is_some());
     if !crate::config::is_known_model(name) && !listing_has_required {
@@ -1538,7 +1627,68 @@ mod tests {
             base_url: "https://example.com/v1".into(),
             api_key: key.into(),
             model: "my-model".into(),
+            reasoning: None,
         }
+    }
+
+    #[test]
+    fn test_setup_saves_a_provider_listed_thinking_level() {
+        let listed = crate::model::list::ListedModel {
+            id: "my-model".into(),
+            context: Some(64_000),
+            tool_calling: Some(true),
+            reasoning: Some(true),
+            reasoning_levels: Some(vec!["low".into(), "high".into()]),
+            ..Default::default()
+        };
+        let mut modal = ConfigModal::new(test_theme());
+        modal.show();
+        modal.form = form(ProviderKind::OpenAICompatible, "k");
+        modal.models = ModelList::Loaded(vec![listed.clone()]);
+        modal.step = ConfigStep::Confirm;
+        let right = crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Right,
+            crossterm::event::KeyModifiers::NONE,
+        );
+        let left = crossterm::event::KeyEvent::new(
+            crossterm::event::KeyCode::Left,
+            crossterm::event::KeyModifiers::NONE,
+        );
+        assert_eq!(modal.chosen_reasoning(), None);
+        modal.handle_key(right);
+        assert_eq!(modal.chosen_reasoning(), Some("low"));
+        modal.handle_key(right);
+        modal.handle_key(right);
+        assert_eq!(modal.chosen_reasoning(), None, "wraps back to default");
+        modal.handle_key(left);
+        assert_eq!(modal.chosen_reasoning(), Some("high"));
+
+        let mut root = toml::Table::new();
+        apply_form(&mut root, &modal.form, Some(&listed));
+        assert_eq!(root["model"]["reasoning"].as_str(), Some("high"));
+
+        // Back to default removes the saved level.
+        modal.handle_key(right);
+        apply_form(&mut root, &modal.form, Some(&listed));
+        assert!(root["model"].as_table().unwrap().get("reasoning").is_none());
+
+        // A level saved for another model is dropped when the model changes.
+        root["model"]
+            .as_table_mut()
+            .unwrap()
+            .insert("reasoning".into(), "max".into());
+        let mut other = form(ProviderKind::OpenAICompatible, "k");
+        other.model = "other-model".into();
+        apply_form(&mut root, &other, None);
+        assert!(root["model"].as_table().unwrap().get("reasoning").is_none());
+
+        // A hand-written level for the same unlisted model is kept.
+        root["model"]
+            .as_table_mut()
+            .unwrap()
+            .insert("reasoning".into(), "deep".into());
+        apply_form(&mut root, &other, None);
+        assert_eq!(root["model"]["reasoning"].as_str(), Some("deep"));
     }
 
     fn temp_config() -> (PathBuf, PathBuf) {

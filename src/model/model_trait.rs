@@ -244,13 +244,6 @@ impl ImagePart {
     }
 }
 
-/// OpenAI reasoning families (o-series, gpt-5): they reject `temperature`/`top_p`
-/// and `max_tokens`, and accept `reasoning_effort`.
-pub fn is_openai_reasoning_model(model_id: &str) -> bool {
-    let id = model_id.rsplit('/').next().unwrap_or(model_id);
-    id.starts_with("o1") || id.starts_with("o3") || id.starts_with("o4") || id.starts_with("gpt-5")
-}
-
 /// Rich message parts beyond plain text, kept out of the common literal shape.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct MessageExtras {
