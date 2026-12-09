@@ -1,8 +1,8 @@
 //! Configuration modal component — stepper form for in-TUI provider setup.
 //!
 //! Per tui-design.md §5.11: centered overlay (~70% width, max 100 cols). Stepper flow:
-//! Step 1: Provider kind → Step 2: Base URL → Step 3: API key → Step 4: Model →
-//! Step 5: Confirm & write. Writes `okeanos.toml` at git root/CWD on save.
+//! Step 1: Provider kind → Step 2: Base URL → Step 3: API key → optional SOCKS5 proxy →
+//! Step 5: Model → Step 6: Confirm & write. Writes the user config on save.
 
 use crate::events::ConfigModalAction;
 use crate::ui::theme::{SemanticRole, Theme};
@@ -88,6 +88,8 @@ pub struct ConfigFormData {
     pub provider_kind: Option<ProviderKind>,
     pub base_url: String,
     pub api_key: String,
+    /// Optional SOCKS5/SOCKS5h proxy used only for this provider's API traffic.
+    pub socks5_proxy: String,
     pub model: String,
     /// Thinking level chosen on the confirm step; `None` is the model's default.
     pub reasoning: Option<String>,
@@ -99,8 +101,9 @@ pub enum ConfigStep {
     Provider = 1,
     BaseUrl = 2,
     ApiKey = 3,
-    Model = 4,
-    Confirm = 5,
+    Socks5Proxy = 4,
+    Model = 5,
+    Confirm = 6,
 }
 
 impl ConfigStep {
@@ -110,11 +113,12 @@ impl ConfigStep {
 
     pub fn title(self) -> &'static str {
         match self {
-            ConfigStep::Provider => "Step 1/5 — Provider",
-            ConfigStep::BaseUrl => "Step 2/5 — Base URL",
-            ConfigStep::ApiKey => "Step 3/5 — API Key",
-            ConfigStep::Model => "Step 4/5 — Model",
-            ConfigStep::Confirm => "Step 5/5 — Confirm & Save",
+            ConfigStep::Provider => "Step 1/6 — Provider",
+            ConfigStep::BaseUrl => "Step 2/6 — Base URL",
+            ConfigStep::ApiKey => "Step 3/6 — API Key",
+            ConfigStep::Socks5Proxy => "Step 4/6 — SOCKS5 Proxy",
+            ConfigStep::Model => "Step 5/6 — Model",
+            ConfigStep::Confirm => "Step 6/6 — Confirm & Save",
         }
     }
 }
@@ -234,14 +238,18 @@ impl ConfigModal {
         }
     }
 
-    /// Ask the provider for its model list (once per provider/URL/key, unless `force`).
+    /// Ask the provider for its model list (once per provider/URL/key/proxy, unless `force`).
     /// The result arrives later through [`ConfigModal::poll_models`].
     fn start_model_fetch(&mut self, force: bool) {
         let Some(kind) = self.form.provider_kind else {
             return;
         };
         let base_url = self.form.base_url.trim().to_string();
-        let signature = format!("{kind:?}|{base_url}|{}", self.form.api_key);
+        let signature = format!(
+            "{kind:?}|{base_url}|{}|{}",
+            self.form.api_key,
+            self.form.socks5_proxy.trim()
+        );
         if !force && self.models_for.as_deref() == Some(signature.as_str()) {
             return;
         }
@@ -261,11 +269,19 @@ impl ConfigModal {
             self.models = ModelList::Failed("no async runtime".to_string());
             return;
         };
+        let proxy = self.form.socks5_proxy.trim().to_string();
         let wire = crate::model::registry::ProviderKind::parse(Some(kind.config_kind()));
         let (tx, rx) = tokio::sync::oneshot::channel();
         runtime.spawn(async move {
             let _ = tx.send(
-                crate::model::list::list_model_entries(wire, &base_url, &api_key, None).await,
+                crate::model::list::list_model_entries_with_proxy(
+                    wire,
+                    &base_url,
+                    &api_key,
+                    (!proxy.is_empty()).then_some(proxy.as_str()),
+                    None,
+                )
+                .await,
             );
         });
         self.models = ModelList::Loading;
@@ -526,6 +542,9 @@ impl ConfigModal {
             ConfigStep::ApiKey => {
                 Self::handle_text_input(key, &mut self.form.api_key, &mut self.cursor)
             }
+            ConfigStep::Socks5Proxy => {
+                Self::handle_text_input(key, &mut self.form.socks5_proxy, &mut self.cursor)
+            }
             ConfigStep::Model => self.handle_model_key(key),
             ConfigStep::Confirm => match key.code {
                 KeyCode::Left => {
@@ -599,6 +618,7 @@ impl ConfigModal {
         let text = match self.step {
             ConfigStep::BaseUrl => &mut self.form.base_url,
             ConfigStep::ApiKey => &mut self.form.api_key,
+            ConfigStep::Socks5Proxy => &mut self.form.socks5_proxy,
             ConfigStep::Model => &mut self.form.model,
             ConfigStep::Provider | ConfigStep::Confirm => return,
         };
@@ -671,7 +691,8 @@ impl ConfigModal {
     }
 
     fn next_step(&mut self) {
-        if !self.validate_current_step() {
+        if let Some(error) = self.current_step_error() {
+            self.error = Some(error);
             return;
         }
         self.step = match self.step {
@@ -683,7 +704,8 @@ impl ConfigModal {
                 ConfigStep::BaseUrl
             }
             ConfigStep::BaseUrl => ConfigStep::ApiKey,
-            ConfigStep::ApiKey => ConfigStep::Model,
+            ConfigStep::ApiKey => ConfigStep::Socks5Proxy,
+            ConfigStep::Socks5Proxy => ConfigStep::Model,
             ConfigStep::Model => ConfigStep::Confirm,
             ConfigStep::Confirm => ConfigStep::Confirm,
         };
@@ -700,7 +722,8 @@ impl ConfigModal {
             ConfigStep::Provider => ConfigStep::Provider,
             ConfigStep::BaseUrl => ConfigStep::Provider,
             ConfigStep::ApiKey => ConfigStep::BaseUrl,
-            ConfigStep::Model => ConfigStep::ApiKey,
+            ConfigStep::Socks5Proxy => ConfigStep::ApiKey,
+            ConfigStep::Model => ConfigStep::Socks5Proxy,
             ConfigStep::Confirm => ConfigStep::Model,
         };
         self.error = None;
@@ -712,6 +735,7 @@ impl ConfigModal {
         self.cursor = match self.step {
             ConfigStep::BaseUrl => self.form.base_url.chars().count(),
             ConfigStep::ApiKey => self.form.api_key.chars().count(),
+            ConfigStep::Socks5Proxy => self.form.socks5_proxy.chars().count(),
             ConfigStep::Model => self.form.model.chars().count(),
             _ => 0,
         };
@@ -726,20 +750,34 @@ impl ConfigModal {
         // Same as next_field — single field per step
     }
 
-    fn validate_current_step(&self) -> bool {
+    fn current_step_error(&self) -> Option<String> {
         match self.step {
-            ConfigStep::Provider => self.form.provider_kind.is_some(),
-            ConfigStep::BaseUrl => !self.form.base_url.trim().is_empty(),
-            ConfigStep::ApiKey => {
-                let kind = self.form.provider_kind.unwrap_or(ProviderKind::OpenRouter);
-                if !kind.requires_api_key() {
-                    return true;
-                }
-                !self.form.api_key.trim().is_empty()
+            ConfigStep::Provider if self.form.provider_kind.is_none() => {
+                Some("Choose a provider to continue.".into())
             }
-            ConfigStep::Model => !self.form.model.trim().is_empty(),
-            ConfigStep::Confirm => true,
+            ConfigStep::BaseUrl if self.form.base_url.trim().is_empty() => {
+                Some("Base URL is required.".into())
+            }
+            ConfigStep::ApiKey
+                if self
+                    .form
+                    .provider_kind
+                    .unwrap_or(ProviderKind::OpenRouter)
+                    .requires_api_key()
+                    && self.form.api_key.trim().is_empty() =>
+            {
+                Some("API key is required for this provider.".into())
+            }
+            ConfigStep::Socks5Proxy => validate_socks5_proxy(&self.form.socks5_proxy).err(),
+            ConfigStep::Model if self.form.model.trim().is_empty() => {
+                Some("Model is required.".into())
+            }
+            _ => None,
         }
+    }
+
+    fn validate_current_step(&self) -> bool {
+        self.current_step_error().is_none()
     }
 
     fn abort(&mut self) {
@@ -753,6 +791,10 @@ impl ConfigModal {
 
     fn save_and_complete(&mut self) {
         if !self.validate_current_step() {
+            return;
+        }
+        if let Err(error) = validate_socks5_proxy(&self.form.socks5_proxy) {
+            self.error = Some(error);
             return;
         }
         let kind = self.form.provider_kind.unwrap_or(ProviderKind::OpenRouter);
@@ -809,6 +851,7 @@ impl ConfigModal {
             "provider_kind": self.form.provider_kind.as_ref().map(|p| p.label()),
             "base_url": self.form.base_url,
             "api_key": if self.form.api_key.is_empty() { None } else { Some("***") },
+            "socks5_proxy": if self.form.socks5_proxy.is_empty() { None } else { Some(&self.form.socks5_proxy) },
             "model": self.form.model,
         })
     }
@@ -865,6 +908,7 @@ impl ConfigModal {
             ConfigStep::Provider => self.render_provider_step(&mut lines),
             ConfigStep::BaseUrl => self.render_base_url_step(&mut lines),
             ConfigStep::ApiKey => self.render_api_key_step(&mut lines),
+            ConfigStep::Socks5Proxy => self.render_socks5_proxy_step(&mut lines),
             ConfigStep::Model => {
                 // Room for the list: the body minus the fixed lines around it.
                 let rows = inner.height.saturating_sub(9).clamp(1, 10) as usize;
@@ -1003,6 +1047,33 @@ impl ConfigModal {
         )]));
     }
 
+    fn render_socks5_proxy_step(&self, lines: &mut Vec<Line>) {
+        lines.push(Line::from(vec![Span::styled(
+            "SOCKS5 proxy (optional):",
+            self.theme
+                .style(SemanticRole::CanvasFg)
+                .add_modifier(Modifier::BOLD),
+        )]));
+        lines.push(Line::from(""));
+        lines.push(self.render_text_field(&self.form.socks5_proxy, false));
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![Span::styled(
+            "Leave blank for a direct connection. Use socks5://host:port or socks5h://host:port.",
+            self.theme.style(SemanticRole::CanvasMuted),
+        )]));
+        if let Some(error) = self
+            .current_step_error()
+            .filter(|_| self.step == ConfigStep::Socks5Proxy)
+        {
+            lines.push(Line::from(vec![Span::styled(
+                error,
+                self.theme
+                    .style(SemanticRole::Error)
+                    .add_modifier(Modifier::BOLD),
+            )]));
+        }
+    }
+
     fn render_model_step(&self, lines: &mut Vec<Line>, max_rows: usize) {
         lines.push(Line::from(vec![Span::styled(
             "Model:",
@@ -1119,6 +1190,14 @@ impl ConfigModal {
                 },
             ),
             (
+                "SOCKS5 proxy",
+                if self.form.socks5_proxy.trim().is_empty() {
+                    "(direct connection)".to_string()
+                } else {
+                    self.form.socks5_proxy.trim().to_string()
+                },
+            ),
+            (
                 "Model",
                 self.selected_listing().map_or_else(
                     || self.form.model.clone(),
@@ -1203,6 +1282,20 @@ impl ConfigModal {
     pub fn take_result(&mut self) -> Option<ConfigModalResult> {
         None
     }
+}
+
+/// Validate optional proxy input before it is persisted or used for model listing.
+fn validate_socks5_proxy(value: &str) -> Result<(), String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(());
+    }
+    let url = reqwest::Url::parse(value)
+        .map_err(|error| format!("SOCKS5 proxy must be a valid URL: {error}"))?;
+    if !matches!(url.scheme(), "socks5" | "socks5h") || url.host_str().is_none() {
+        return Err("SOCKS5 proxy must use socks5:// or socks5h:// and include a host.".into());
+    }
+    Ok(())
 }
 
 /// The user-level config file the setup writes (`<user config dir>/config.toml`), which
@@ -1308,6 +1401,12 @@ fn apply_form(
     provider.insert("kind".into(), kind.config_kind().to_string().into());
     provider.insert("base_url".into(), form.base_url.trim().to_string().into());
     provider.insert("api_key".into(), api_key.to_string().into());
+    let proxy = form.socks5_proxy.trim();
+    if proxy.is_empty() {
+        provider.remove("socks5_proxy");
+    } else {
+        provider.insert("socks5_proxy".into(), proxy.to_string().into());
+    }
 
     table(root, "permissions")
         .entry("allow_list")
@@ -1582,6 +1681,8 @@ mod tests {
         modal.form.api_key = "k".into();
         modal.step = ConfigStep::ApiKey;
         modal.next_step();
+        assert_eq!(modal.step, ConfigStep::Socks5Proxy);
+        modal.next_step();
         assert_eq!(modal.step, ConfigStep::Model);
         assert!(matches!(modal.models, ModelList::Loading));
 
@@ -1614,11 +1715,48 @@ mod tests {
         modal.next_step(); // Provider -> BaseUrl
         modal.next_step(); // BaseUrl -> ApiKey (optional for Ollama)
         assert_eq!(modal.step(), ConfigStep::ApiKey);
-        modal.next_step(); // ApiKey -> Model
+        modal.next_step(); // ApiKey -> optional proxy
+        assert_eq!(modal.step(), ConfigStep::Socks5Proxy);
+        modal.next_step(); // Proxy -> Model
         assert_eq!(modal.step(), ConfigStep::Model);
         // A model name is required before moving on.
         modal.next_step();
         assert_eq!(modal.step(), ConfigStep::Model);
+    }
+
+    #[test]
+    fn test_optional_socks5_proxy_validates_and_persists() {
+        let mut modal = ConfigModal::new(test_theme());
+        modal.show();
+        modal.step = ConfigStep::Socks5Proxy;
+        modal.form.socks5_proxy = "https://proxy.example:1080".into();
+        modal.next_step();
+        assert_eq!(modal.step(), ConfigStep::Socks5Proxy);
+        assert_eq!(
+            modal.error.as_deref(),
+            Some("SOCKS5 proxy must use socks5:// or socks5h:// and include a host.")
+        );
+
+        modal.form.socks5_proxy = "socks5h://proxy.example:1080".into();
+        modal.next_step();
+        assert_eq!(modal.step(), ConfigStep::Model);
+
+        let mut root = toml::Table::new();
+        apply_form(&mut root, &modal.form, None);
+        assert_eq!(
+            root["provider"]["socks5_proxy"].as_str(),
+            Some("socks5h://proxy.example:1080")
+        );
+
+        modal.form.socks5_proxy.clear();
+        apply_form(&mut root, &modal.form, None);
+        assert!(
+            root["provider"]
+                .as_table()
+                .unwrap()
+                .get("socks5_proxy")
+                .is_none()
+        );
     }
 
     fn form(kind: ProviderKind, key: &str) -> ConfigFormData {
@@ -1626,6 +1764,7 @@ mod tests {
             provider_kind: Some(kind),
             base_url: "https://example.com/v1".into(),
             api_key: key.into(),
+            socks5_proxy: String::new(),
             model: "my-model".into(),
             reasoning: None,
         }
@@ -1910,7 +2049,12 @@ mod tests {
             let mut modal = ConfigModal::new(test_theme());
             modal.show();
             modal.next_step();
-            for step in [ConfigStep::BaseUrl, ConfigStep::ApiKey, ConfigStep::Model] {
+            for step in [
+                ConfigStep::BaseUrl,
+                ConfigStep::ApiKey,
+                ConfigStep::Socks5Proxy,
+                ConfigStep::Model,
+            ] {
                 modal.step = step;
                 if step == ConfigStep::ApiKey {
                     modal.form.api_key = "sk-test-do-not-display".repeat(10);

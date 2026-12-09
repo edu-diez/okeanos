@@ -56,7 +56,7 @@ pub async fn list_models(
     base_url: &str,
     api_key: &str,
 ) -> Result<Vec<String>, String> {
-    let body = fetch_listing_body(kind, base_url, api_key, LIST_TIMEOUT).await?;
+    let body = fetch_listing_body(kind, base_url, api_key, None, LIST_TIMEOUT).await?;
     let ids = parse_model_ids(kind, &body);
     if ids.is_empty() {
         return Err("the provider returned no models".to_string());
@@ -71,7 +71,18 @@ pub async fn list_model_entries(
     api_key: &str,
     fields: Option<&BTreeMap<String, String>>,
 ) -> Result<Vec<ListedModel>, String> {
-    let body = fetch_listing_body(kind, base_url, api_key, LIST_TIMEOUT).await?;
+    list_model_entries_with_proxy(kind, base_url, api_key, None, fields).await
+}
+
+/// Fetch model entries through a provider-specific SOCKS5 proxy when configured.
+pub async fn list_model_entries_with_proxy(
+    kind: ProviderKind,
+    base_url: &str,
+    api_key: &str,
+    socks5_proxy: Option<&str>,
+    fields: Option<&BTreeMap<String, String>>,
+) -> Result<Vec<ListedModel>, String> {
+    let body = fetch_listing_body(kind, base_url, api_key, socks5_proxy, LIST_TIMEOUT).await?;
     let entries = parse_model_entries(kind, &body, fields);
     if entries.is_empty() {
         return Err("the provider returned no models".to_string());
@@ -84,13 +95,15 @@ async fn fetch_listing_body(
     kind: ProviderKind,
     base_url: &str,
     api_key: &str,
+    socks5_proxy: Option<&str>,
     timeout: Duration,
 ) -> Result<Value, String> {
     let base = base_url.trim().trim_end_matches('/');
     if base.is_empty() {
         return Err("no base URL".to_string());
     }
-    let client = crate::model::http::provider_client();
+    let client = crate::model::http::provider_client(socks5_proxy)
+        .map_err(|error| format!("could not build provider client: {error}"))?;
     let mut request = match kind {
         ProviderKind::Anthropic => client
             .get(format!("{base}/v1/models"))
@@ -556,8 +569,14 @@ pub async fn prepare_startup(config: &crate::config::Config, refresh: bool) {
             }
             let fields = section.listing_fields.clone();
             tokio::spawn(async move {
-                if let Ok(body) =
-                    fetch_listing_body(spec.kind, &spec.base_url, &spec.api_key, LIST_TIMEOUT).await
+                if let Ok(body) = fetch_listing_body(
+                    spec.kind,
+                    &spec.base_url,
+                    &spec.api_key,
+                    spec.socks5_proxy.as_deref(),
+                    LIST_TIMEOUT,
+                )
+                .await
                 {
                     let entries = parse_model_entries(spec.kind, &body, fields.as_ref());
                     if !entries.is_empty()
@@ -601,6 +620,7 @@ pub async fn prepare_startup(config: &crate::config::Config, refresh: bool) {
         spec.kind,
         &spec.base_url,
         &spec.api_key,
+        spec.socks5_proxy.as_deref(),
         STARTUP_LIST_TIMEOUT,
     )
     .await

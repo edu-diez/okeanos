@@ -460,6 +460,8 @@ pub struct ModelCapabilitiesSection {
 pub struct ProviderSection {
     pub kind: Option<String>,
     pub base_url: Option<String>,
+    /// Optional SOCKS5 proxy for this provider's API requests.
+    pub socks5_proxy: Option<String>,
     /// OpenAI only: "chat" (default) or "responses".
     #[serde(default)]
     pub wire_api: Option<String>,
@@ -1050,6 +1052,18 @@ impl Config {
                     .map(|(k, p)| (format!("providers.{k}"), p)),
             )
         {
+            if let Some(proxy) = &section.socks5_proxy {
+                let url = reqwest::Url::parse(proxy).map_err(|error| ConfigError::Validation {
+                    message: format!("{label}.socks5_proxy must be a valid SOCKS5 URL: {error}"),
+                })?;
+                if !matches!(url.scheme(), "socks5" | "socks5h") || url.host_str().is_none() {
+                    return Err(ConfigError::Validation {
+                        message: format!(
+                            "{label}.socks5_proxy must use the socks5:// or socks5h:// scheme and include a host"
+                        ),
+                    });
+                }
+            }
             if let Some(levels) = &section.reasoning_levels {
                 validate_reasoning_levels(levels, &format!("{label}.reasoning_levels"))?;
             }
@@ -2407,6 +2421,21 @@ name = "gpt-4o"
             assert_eq!(caps.max_context, 128_000); // bundled catalog value
             assert_eq!(caps.max_output, 16_384);
             assert_eq!(caps.tier, crate::model::ModelTier::Frontier);
+        }
+
+        #[test]
+        fn provider_socks5_proxy_validation_rejects_non_socks_and_malformed_urls() {
+            let config = |proxy: &str| -> Config {
+                toml::from_str(&format!(
+                    "[provider]\napi_key = \"test\"\nsocks5_proxy = \"{proxy}\"\n"
+                ))
+                .unwrap()
+            };
+            assert!(config("socks5://127.0.0.1:1080").validate().is_ok());
+            assert!(config("socks5h://proxy.example:1080").validate().is_ok());
+            let error = config("https://proxy.example:1080").validate().unwrap_err();
+            assert!(error.to_string().contains("socks5:// or socks5h://"));
+            assert!(config("socks5://").validate().is_err());
         }
 
         #[test]

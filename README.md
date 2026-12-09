@@ -100,7 +100,11 @@ Minimal `~/.config/okeanos/config.toml`:
 kind = "openai-compatible"
 base_url = "https://openrouter.ai/api/v1"
 api_key = "{env:OPENROUTER_API_KEY}"
+# Optional: route only this provider's chat, streaming, and model-list traffic.
+# socks5_proxy = "socks5://127.0.0.1:1080"
 ```
+
+`provider.socks5_proxy` (or `providers.<name>.socks5_proxy`) accepts only `socks5://` or `socks5h://` URLs. It affects that provider's model requests and model listing only; web fetching, MCP, telemetry, and catalog discovery remain direct.
 
 Secrets are referenced with `{env:VAR}` or `{file:path}` and never stored in the file.
 

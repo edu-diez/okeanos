@@ -16,7 +16,7 @@ required-features = ["config-file"]
 clap = { version = "4.5", features = ["derive"] }
 clap_complete = "4.5"
 tokio = { version = "1.43", features = ["rt", "macros", "time", "signal", "process", "io-std", "io-util", "sync", "net"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "json", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "json", "stream", "socks"] }
 thiserror = "1.0"
 anyhow = "1.0"
 serde_json = "1.0"

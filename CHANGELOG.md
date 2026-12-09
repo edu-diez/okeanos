@@ -6,6 +6,8 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 
 ## [Unreleased]
 ### Added
+- Provider setup now offers an optional per-provider SOCKS5 proxy field. It validates `socks5://` and `socks5h://` URLs, uses the setting when loading that provider's models, and saves it as `[provider] socks5_proxy`.
+- Providers may set `socks5_proxy` (`socks5://` or `socks5h://`) independently for model chat, streaming, and model-list traffic. Explicit proxy-client build failures do not fall back to direct traffic; web fetch, MCP, OTLP, and catalog/discovery remain unaffected.
 - Choose a thinking level without editing the config: provider setup shows a `Thinking` row on its confirm step (`←`/`→`) when the provider lists levels for the model, and `/model` opens the thinking picker after switching to such a model.
 - The status bar shows the active conversation tier beside the model. `/context` explains whether it came from classification, config, a learned profile, an adaptive downgrade, or was retained after a model switch.
 ### Changed
