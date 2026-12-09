@@ -1,6 +1,6 @@
 {
   "name": "okeanos",
-  "version": "0.46.0",
+  "version": "0.47.0",
   "description": "Autonomous coding agent harness",
   "license": "AGPL-3.0-or-later",
   "repository": {
@@ -18,11 +18,11 @@
     "okeanos": "npm/cli.js"
   },
   "optionalDependencies": {
-    "okeanos-darwin-arm64": "0.46.0",
-    "okeanos-darwin-x64": "0.46.0",
-    "okeanos-linux-arm64": "0.46.0",
-    "okeanos-linux-x64": "0.46.0",
-    "okeanos-win32-x64": "0.46.0"
+    "okeanos-darwin-arm64": "0.47.0",
+    "okeanos-darwin-x64": "0.47.0",
+    "okeanos-linux-arm64": "0.47.0",
+    "okeanos-linux-x64": "0.47.0",
+    "okeanos-win32-x64": "0.47.0"
   },
   "files": [
     "npm/cli.js",

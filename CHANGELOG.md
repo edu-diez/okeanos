@@ -5,6 +5,8 @@ All notable changes to okeanos are documented here. The format follows [Keep a C
 Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](docs/roadmap.md).
 
 ## [Unreleased]
+
+## [0.47.0]
 ### Added
 - Provider setup now offers an optional per-provider SOCKS5 proxy field. It validates `socks5://` and `socks5h://` URLs, uses the setting when loading that provider's models, and saves it as `[provider] socks5_proxy`.
 - Providers may set `socks5_proxy` (`socks5://` or `socks5h://`) independently for model chat, streaming, and model-list traffic. Explicit proxy-client build failures do not fall back to direct traffic; web fetch, MCP, OTLP, and catalog/discovery remain unaffected.
