@@ -193,6 +193,13 @@ pub trait Tool: Send + Sync {
         None
     }
 
+    /// Rewrite equivalent argument shapes a model may send into the schema's form (for
+    /// example a whole command line in `run.command`). Runs before validation and the
+    /// permission check, so approval always sees exactly what executes. Never invent values.
+    fn normalize_args(&self, args: &mut Value) {
+        let _ = args;
+    }
+
     /// Get the tool as `&dyn Any` for downcasting.
     fn as_any(&self) -> &dyn std::any::Any;
 
@@ -324,6 +331,26 @@ impl ToolRegistry {
         self.tools.get(name).cloned()
     }
 
+    /// Rewrite a model's call into this registry's canonical form before it is validated,
+    /// approved or recorded: tool names other agents use (`bash`, `write_file`, ...) map to
+    /// the registered built-in, argument keys they use (`cmd`, `file_path`, `old_string`, ...)
+    /// map to ours, and the tool's own [`Tool::normalize_args`] runs. A registered tool's
+    /// own name is never aliased. Returns whether anything changed.
+    pub fn canonicalize(&self, name: &mut String, args: &mut Value) -> bool {
+        let before = (name.clone(), args.clone());
+        if !self.tools.contains_key(name.as_str())
+            && let Some(target) = crate::tool::aliases::tool_alias(name)
+            && self.tools.contains_key(target)
+        {
+            *name = target.to_string();
+        }
+        if let Some(tool) = self.tools.get(name.as_str()) {
+            crate::tool::aliases::rename_arg_keys(&tool.spec(), args);
+            tool.normalize_args(args);
+        }
+        (name.as_str(), &*args) != (before.0.as_str(), &before.1)
+    }
+
     /// Get a tool by name as a trait object reference (for backward compatibility).
     pub fn get_ref(&self, name: &str) -> Option<&dyn Tool> {
         self.tools.get(name).map(|a| a.as_ref())
@@ -387,6 +414,15 @@ impl ToolRegistry {
     /// Remove a tool.
     pub fn remove(&mut self, name: &str) -> Option<Arc<dyn Tool>> {
         self.tools.remove(name)
+    }
+
+    /// Replace one group of eager tools without touching other registrations.
+    pub(crate) fn replace_eager_group(&mut self, names: &mut Vec<String>, tools: Self) {
+        for name in names.iter() {
+            self.tools.remove(name);
+        }
+        *names = tools.names();
+        self.tools.extend(tools.tools);
     }
 
     /// Get the number of registered tools.

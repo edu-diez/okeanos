@@ -11,6 +11,9 @@ use std::hash::{Hash, Hasher};
 const REPEAT_WARN: u32 = 3;
 /// Identical consecutive calls before the loop is stopped.
 const REPEAT_STOP: u32 = 5;
+/// Polling calls can legitimately repeat while a background task is running.
+const POLL_REPEAT_WARN: u32 = 8;
+const POLL_REPEAT_STOP: u32 = 12;
 /// Alternating calls (A, B, A, B) before a nudge.
 const OSCILLATION_WARN: usize = 4;
 /// Alternating calls before the loop is stopped.
@@ -63,13 +66,18 @@ impl StallDetector {
             self.recent.pop_front();
         }
 
-        if self.repeat >= REPEAT_STOP {
+        let (warn_at, stop_at) = if matches!(name, "job_output" | "wait_agent") {
+            (POLL_REPEAT_WARN, POLL_REPEAT_STOP)
+        } else {
+            (REPEAT_WARN, REPEAT_STOP)
+        };
+        if self.repeat >= stop_at {
             return Verdict::Stop(format!(
                 "repeated identical `{name}` call {} times without progress",
                 self.repeat
             ));
         }
-        if self.repeat >= REPEAT_WARN {
+        if self.repeat >= warn_at {
             return Verdict::Nudge(format!(
                 "this exact `{name}` call was already made {} times with the same arguments. \
                  Do not repeat it; change your approach or finish.",
@@ -113,6 +121,10 @@ impl StallDetector {
         if ok {
             self.failure_key = None;
             self.failures = 0;
+            if polling_made_progress(name, output) {
+                self.recent.clear();
+                self.repeat = 0;
+            }
             return Verdict::Continue;
         }
         let key = failure_key(name, output);
@@ -137,6 +149,18 @@ impl StallDetector {
             ));
         }
         Verdict::Continue
+    }
+}
+
+fn polling_made_progress(name: &str, output: &str) -> bool {
+    match name {
+        "job_output" => {
+            let mut lines = output.lines();
+            let status = lines.next().unwrap_or_default();
+            !status.contains("[running]") || lines.any(|line| !line.trim().is_empty())
+        }
+        "wait_agent" => !output.contains("status=\"running\""),
+        _ => false,
     }
 }
 
@@ -195,6 +219,56 @@ mod tests {
         let mut d = StallDetector::default();
         for (n, v) in [("a", 1), ("b", 2), ("a", 1), ("c", 3)] {
             assert_eq!(call(&mut d, n, v), Verdict::Continue);
+        }
+    }
+
+    #[test]
+    fn background_job_polling_gets_a_longer_but_bounded_repeat_window() {
+        let mut d = StallDetector::default();
+        for _ in 0..7 {
+            assert_eq!(
+                d.observe_call("job_output", &json!({"id": 1})),
+                Verdict::Continue
+            );
+        }
+        assert!(matches!(
+            d.observe_call("job_output", &json!({"id": 1})),
+            Verdict::Nudge(_)
+        ));
+        for _ in 0..3 {
+            assert!(matches!(
+                d.observe_call("job_output", &json!({"id": 1})),
+                Verdict::Nudge(_)
+            ));
+        }
+        assert!(matches!(
+            d.observe_call("job_output", &json!({"id": 1})),
+            Verdict::Stop(_)
+        ));
+    }
+
+    #[test]
+    fn polling_with_new_output_resets_the_repeat_counter() {
+        let mut d = StallDetector::default();
+        for _ in 0..7 {
+            assert_eq!(
+                d.observe_call("job_output", &json!({"id": 1})),
+                Verdict::Continue
+            );
+        }
+        assert_eq!(
+            d.observe_result(
+                "job_output",
+                true,
+                "job 1 [running] command (1s)\nnew output"
+            ),
+            Verdict::Continue
+        );
+        for _ in 0..7 {
+            assert_eq!(
+                d.observe_call("job_output", &json!({"id": 1})),
+                Verdict::Continue
+            );
         }
     }
 

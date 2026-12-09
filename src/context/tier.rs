@@ -96,8 +96,15 @@ impl TierConfig {
     }
 
     /// Create a tier config from model capabilities (allows override from config).
+    /// Sampling and thinking replay follow the tier; budgets (output tokens, tool-result
+    /// cap, selective context) follow [`ModelCapabilities::resource_tier`], so a weak model
+    /// with a roomy window is not starved.
     pub fn from_capabilities(capabilities: &ModelCapabilities) -> Self {
         let mut config = Self::for_tier(capabilities.tier);
+        let resources = Self::for_tier(capabilities.resource_tier());
+        config.generation_params.max_tokens = resources.generation_params.max_tokens;
+        config.selective_context = resources.selective_context;
+        config.tool_output_cap = resources.tool_output_cap;
         if capabilities.max_output > 0 {
             config.generation_params.max_tokens = Some(capabilities.max_output.min(8192));
         }
@@ -154,5 +161,35 @@ mod tests {
         };
         let config = TierConfig::from_capabilities(&capabilities);
         assert_eq!(config.generation_params.max_tokens, Some(1024));
+    }
+
+    #[test]
+    fn weak_models_with_roomy_windows_get_mid_budgets_and_small_sampling() {
+        let roomy = ModelCapabilities {
+            tier: ModelTier::Small,
+            max_context: 1_000_000,
+            ..Default::default()
+        };
+        let config = TierConfig::from_capabilities(&roomy);
+        let mid = TierConfig::for_tier(ModelTier::Mid);
+        assert_eq!(config.tool_output_cap, mid.tool_output_cap);
+        assert_eq!(
+            config.generation_params.max_tokens,
+            mid.generation_params.max_tokens
+        );
+        assert_eq!(config.generation_params.temperature, Some(0.2));
+        let params = roomy.default_generation_params();
+        assert_eq!(params.max_tokens, mid.generation_params.max_tokens);
+        assert_eq!(params.temperature, Some(0.2));
+
+        let tiny = ModelCapabilities {
+            max_context: 8_192,
+            ..roomy
+        };
+        assert_eq!(
+            TierConfig::from_capabilities(&tiny).tool_output_cap,
+            TierConfig::for_tier(ModelTier::Small).tool_output_cap
+        );
+        assert_eq!(tiny.default_generation_params().max_tokens, Some(2048));
     }
 }

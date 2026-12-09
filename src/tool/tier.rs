@@ -12,32 +12,39 @@ use crate::tool::builtin::{
 use crate::tool::todo::{TodoList, TodoTool};
 use crate::tool::tool_trait::ToolRegistry;
 
-/// Build the built-in registry for `tier`.
+/// Build the built-in registry for a model of `tier` with a `max_context` window.
 ///
-/// - Small: `read`, `edit` (single-format schema), `run`, plus the read-only search tools
-///   `grep` and `glob` (so searching never needs an approval-gated `run`).
-/// - Mid/Frontier: adds `todo`, `ask`, `write`, `delete`, `job_output`, `job_kill`; `edit`
-///   is available everywhere so targeted changes never need a full rewrite.
+/// The tier shapes how tools are presented (Small gets a single-format `edit` schema); the
+/// window decides which tools fit ([`ModelTier::resource_tier`]):
+/// - Small resources (window under 32k or unknown): `read`, `write`, `edit`, `run`, plus the
+///   read-only search tools `grep` and `glob` (so searching never needs an approval-gated
+///   `run`).
+/// - Otherwise: adds `todo`, `ask`, `delete`, `job_output`, `job_kill`, `web_fetch`, so a weak
+///   model with a roomy window is never missing a tool it needs (e.g. polling a background
+///   job it started).
 pub fn builtin_registry(
     tier: ModelTier,
+    max_context: usize,
     edit_format: EditFormat,
     todo_list: &TodoList,
 ) -> ToolRegistry {
-    builtin_registry_inner(tier, edit_format, todo_list, None)
+    builtin_registry_inner(tier, max_context, edit_format, todo_list, None)
 }
 
 /// Build the tier-appropriate built-ins bound to one session's execution scope.
 pub fn builtin_registry_with_workspace(
     tier: ModelTier,
+    max_context: usize,
     edit_format: EditFormat,
     todo_list: &TodoList,
     scope: std::sync::Arc<crate::tool::workspace::WorkspaceScope>,
 ) -> ToolRegistry {
-    builtin_registry_inner(tier, edit_format, todo_list, Some(scope))
+    builtin_registry_inner(tier, max_context, edit_format, todo_list, Some(scope))
 }
 
 fn builtin_registry_inner(
     tier: ModelTier,
+    max_context: usize,
     edit_format: EditFormat,
     todo_list: &TodoList,
     scope: Option<std::sync::Arc<crate::tool::workspace::WorkspaceScope>>,
@@ -57,6 +64,10 @@ fn builtin_registry_inner(
         edit
     });
     tools.register(match &scope {
+        Some(scope) => WriteTool::new().with_workspace_scope(scope.clone()),
+        None => WriteTool::new(),
+    });
+    tools.register(match &scope {
         Some(scope) => RunTool::new().with_workspace_scope(scope.clone()),
         None => RunTool::new(),
     });
@@ -68,13 +79,9 @@ fn builtin_registry_inner(
         Some(scope) => GlobTool::new().with_workspace_scope(scope.clone()),
         None => GlobTool::new(),
     });
-    if tier != ModelTier::Small {
+    if tier.resource_tier(max_context) != ModelTier::Small {
         tools.register(TodoTool::new(todo_list.clone()));
         tools.register(AskTool::new());
-        tools.register(match &scope {
-            Some(scope) => WriteTool::new().with_workspace_scope(scope.clone()),
-            None => WriteTool::new(),
-        });
         tools.register(match &scope {
             Some(scope) => DeleteTool::new().with_workspace_scope(scope.clone()),
             None => DeleteTool::new(),
@@ -95,14 +102,22 @@ fn builtin_registry_inner(
 /// Shrink `tools` in place after a mid-session downgrade to `tier`, so the
 /// registry matches what [`builtin_registry`] would have produced. Never adds
 /// tools a larger tier would have.
-pub fn downgrade_registry(tools: &mut ToolRegistry, tier: ModelTier, edit_format: EditFormat) {
+pub fn downgrade_registry(
+    tools: &mut ToolRegistry,
+    tier: ModelTier,
+    max_context: usize,
+    edit_format: EditFormat,
+) {
     if tier != ModelTier::Small {
+        return;
+    }
+    tools.register(EditTool::with_format(edit_format).simplified());
+    if tier.resource_tier(max_context) != ModelTier::Small {
         return;
     }
     for name in [
         "todo",
         "ask",
-        "write",
         "delete",
         "job_output",
         "job_kill",
@@ -110,54 +125,85 @@ pub fn downgrade_registry(tools: &mut ToolRegistry, tier: ModelTier, edit_format
     ] {
         tools.remove(name);
     }
-    tools.register(EditTool::with_format(edit_format).simplified());
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn downgrade_matches_small_registry() {
-        let mut reg = builtin_registry(ModelTier::Mid, EditFormat::Diff, &TodoList::new());
-        downgrade_registry(&mut reg, ModelTier::Small, EditFormat::StrReplace);
-        let mut got: Vec<String> = reg.specs().into_iter().map(|s| s.name).collect();
-        got.sort();
-        assert_eq!(got, ["edit", "glob", "grep", "read", "run"]);
-        let edit = reg.specs().into_iter().find(|s| s.name == "edit").unwrap();
-        assert!(edit.input_schema.get("oneOf").is_none());
-    }
+    const TINY: usize = 8_192;
+    const ROOMY: usize = 1_000_000;
 
-    fn names(tier: ModelTier) -> Vec<String> {
-        builtin_registry(tier, EditFormat::StrReplace, &TodoList::new())
+    fn names(tier: ModelTier, max_context: usize) -> Vec<String> {
+        builtin_registry(tier, max_context, EditFormat::StrReplace, &TodoList::new())
             .specs()
             .into_iter()
             .map(|s| s.name)
             .collect()
     }
 
+    fn sorted(reg: &ToolRegistry) -> Vec<String> {
+        let mut got: Vec<String> = reg.specs().into_iter().map(|s| s.name).collect();
+        got.sort();
+        got
+    }
+
     #[test]
-    fn small_tier_is_minimal() {
+    fn downgrade_matches_the_small_registry_for_the_window() {
+        for max_context in [TINY, ROOMY] {
+            let mut reg = builtin_registry(
+                ModelTier::Mid,
+                max_context,
+                EditFormat::Diff,
+                &TodoList::new(),
+            );
+            downgrade_registry(
+                &mut reg,
+                ModelTier::Small,
+                max_context,
+                EditFormat::StrReplace,
+            );
+            assert_eq!(sorted(&reg), {
+                let mut want = names(ModelTier::Small, max_context);
+                want.sort();
+                want
+            });
+            let edit = reg.specs().into_iter().find(|s| s.name == "edit").unwrap();
+            assert!(edit.input_schema.get("oneOf").is_none());
+        }
+    }
+
+    #[test]
+    fn small_tier_in_a_tiny_window_is_minimal() {
         assert_eq!(
-            names(ModelTier::Small),
-            ["edit", "glob", "grep", "read", "run"]
+            names(ModelTier::Small, TINY),
+            ["edit", "glob", "grep", "read", "run", "write"]
         );
+        assert_eq!(names(ModelTier::Small, 0), names(ModelTier::Small, TINY));
     }
 
     #[test]
-    fn small_tier_edit_schema_is_simplified() {
-        let reg = builtin_registry(ModelTier::Small, EditFormat::StrReplace, &TodoList::new());
-        let edit = reg.specs().into_iter().find(|s| s.name == "edit").unwrap();
-        assert!(edit.input_schema.get("oneOf").is_none());
+    fn small_tier_edit_schema_is_simplified_at_any_window() {
+        for max_context in [TINY, ROOMY] {
+            let reg = builtin_registry(
+                ModelTier::Small,
+                max_context,
+                EditFormat::StrReplace,
+                &TodoList::new(),
+            );
+            let edit = reg.specs().into_iter().find(|s| s.name == "edit").unwrap();
+            assert!(edit.input_schema.get("oneOf").is_none());
+        }
     }
 
     #[test]
-    fn larger_tiers_get_edit_and_search() {
-        for tier in [ModelTier::Mid, ModelTier::Frontier] {
-            let n = names(tier);
+    fn roomy_windows_get_every_tool_whatever_the_tier() {
+        for tier in [ModelTier::Small, ModelTier::Mid, ModelTier::Frontier] {
+            let n = names(tier, ROOMY);
             for t in [
                 "edit",
                 "write",
+                "delete",
                 "grep",
                 "glob",
                 "todo",

@@ -33,7 +33,12 @@ impl<M: Model + 'static> ReactLoop<M> {
         // Pass native tool specs only when the model supports native function calling.
         // Models without native FC use text-based parsing via the system prompt snippet.
         let native_tools = if self.model.capabilities().tool_calling {
-            Some(self.tools.specs())
+            Some(if self.native_call_fallback() {
+                self.tools
+                    .filtered_specs(&self.config.fallback.reduced_tool_set)
+            } else {
+                self.tools.specs()
+            })
         } else {
             None
         };
@@ -43,6 +48,9 @@ impl<M: Model + 'static> ReactLoop<M> {
             let attempt_no = attempt;
             let mut generation_params = self.config.generation_params.clone();
             generation_params.reasoning = self.reasoning_control.current();
+            if let Some(budget) = self.output_guard.budget() {
+                generation_params.max_tokens = Some(budget);
+            }
             // Get a streaming response from the model
             let stream_result = tokio::select! {
                 biased;

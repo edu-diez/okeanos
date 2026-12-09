@@ -8,8 +8,7 @@ use crate::context::tokens::ModelPricing;
 use crate::events::ToolCall;
 use crate::model::model_trait::{
     GenerationParams, Model, ModelCapabilities, ModelError, ModelMessage, ModelResponse, ModelRole,
-    ModelStreamChunk, ToolChoice, Usage, is_context_overflow_message, is_openai_reasoning_model,
-    retry_after_secs,
+    ModelStreamChunk, ToolChoice, Usage, is_context_overflow_message, retry_after_secs,
 };
 #[cfg(test)]
 use crate::tool::builtin::EditFormat;
@@ -512,7 +511,7 @@ impl OpenAIModel {
                 .map(|tc| ToolCall {
                     id: tc.id,
                     name: tc.function.name,
-                    args: serde_json::from_str(&tc.function.arguments).unwrap_or(Value::Null),
+                    args: super::tool_args::parse_tool_arguments(&tc.function.arguments),
                     status: crate::events::ToolCallStatus::Ok,
                 })
                 .collect()
@@ -564,9 +563,10 @@ impl OpenAIModel {
             _ => OpenAIToolChoice::Auto("auto".to_string()),
         });
 
-        // Reasoning models: `max_completion_tokens`, no sampling params, and an effort level.
-        let reasoning_model = is_openai_reasoning_model(&self.model_id);
-        let reasoning_effort = if reasoning_model && self.capabilities.thinking {
+        // Reasoning models (declared by catalog, listing or config): `max_completion_tokens`,
+        // no sampling params, and an effort level.
+        let reasoning_model = self.capabilities.thinking;
+        let reasoning_effort = if reasoning_model {
             params
                 .reasoning
                 .as_ref()
@@ -815,7 +815,7 @@ impl SseStream {
             .drain(..)
             .filter_map(|tc| {
                 let name = tc.name?;
-                let args = serde_json::from_str(&tc.arguments).unwrap_or(Value::Null);
+                let args = super::tool_args::parse_tool_arguments(&tc.arguments);
                 Some(ToolCall {
                     id: tc.id.unwrap_or_default(),
                     name,

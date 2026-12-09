@@ -41,6 +41,15 @@ pub(crate) async fn cmd_models(
             }
             print_effective(cli, name, &c);
         }
+        ModelsAction::ResetTier { name } => {
+            let reset = okeanos::model::profile::reset(name)
+                .context("failed to reset learned model tier")?;
+            if reset {
+                println!("Reset learned tier for {name}");
+            } else {
+                println!("No learned tier stored for {name}");
+            }
+        }
     }
     Ok(())
 }

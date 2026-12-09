@@ -17,9 +17,9 @@ pub mod openai;
 pub mod openai_native;
 pub mod openai_responses;
 pub mod profile;
-pub mod reasoning;
 pub mod registry;
 pub mod text_tool;
+pub mod tool_args;
 
 pub use anthropic::{AnthropicModel, DEFAULT_BASE_URL as ANTHROPIC_DEFAULT_BASE_URL};
 pub use cache::ModelCache;

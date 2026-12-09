@@ -260,6 +260,8 @@ pub struct Config {
     #[serde(default)]
     pub context: Option<ContextSection>,
     #[serde(default)]
+    pub fallback: Option<FallbackSection>,
+    #[serde(default)]
     pub permissions: Option<PermissionsSection>,
     #[serde(default)]
     pub cost: Option<CostSection>,
@@ -458,6 +460,8 @@ pub struct ModelCapabilitiesSection {
 pub struct ProviderSection {
     pub kind: Option<String>,
     pub base_url: Option<String>,
+    /// Optional SOCKS5 proxy for this provider's API requests.
+    pub socks5_proxy: Option<String>,
     /// OpenAI only: "chat" (default) or "responses".
     #[serde(default)]
     pub wire_api: Option<String>,
@@ -479,6 +483,14 @@ pub struct ContextSection {
     pub cap: Option<usize>,
     pub max_iterations: Option<usize>,
     pub max_elapsed_sec: Option<u64>,
+}
+
+/// Harness behavior switches. Defaults preserve the normal recovery behavior;
+/// these controls are useful for controlled benchmark ablations.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct FallbackSection {
+    pub enabled: Option<bool>,
+    pub normalize_tool_calls: Option<bool>,
 }
 
 #[allow(dead_code)]
@@ -818,6 +830,16 @@ pub enum ConfigError {
 }
 
 impl Config {
+    /// Resolve configured ReAct fallback behavior with production defaults.
+    pub fn react_fallback_config(&self) -> crate::harness::react::FallbackConfig {
+        let mut fallback = crate::harness::react::FallbackConfig::default();
+        if let Some(section) = &self.fallback {
+            fallback.enabled = section.enabled.unwrap_or(true);
+            fallback.normalize_tool_calls = section.normalize_tool_calls.unwrap_or(true);
+        }
+        fallback
+    }
+
     /// Load the global (XDG) config, overlay the project-local config, substitute
     /// secrets, and validate.
     ///
@@ -1030,6 +1052,18 @@ impl Config {
                     .map(|(k, p)| (format!("providers.{k}"), p)),
             )
         {
+            if let Some(proxy) = &section.socks5_proxy {
+                let url = reqwest::Url::parse(proxy).map_err(|error| ConfigError::Validation {
+                    message: format!("{label}.socks5_proxy must be a valid SOCKS5 URL: {error}"),
+                })?;
+                if !matches!(url.scheme(), "socks5" | "socks5h") || url.host_str().is_none() {
+                    return Err(ConfigError::Validation {
+                        message: format!(
+                            "{label}.socks5_proxy must use the socks5:// or socks5h:// scheme and include a host"
+                        ),
+                    });
+                }
+            }
             if let Some(levels) = &section.reasoning_levels {
                 validate_reasoning_levels(levels, &format!("{label}.reasoning_levels"))?;
             }
@@ -1053,6 +1087,7 @@ impl Config {
                             | "vision"
                             | "thinking"
                             | "reasoning"
+                            | "reasoning_levels"
                             | "input_per_million"
                             | "output_per_million"
                             | "cache_read_per_million"
@@ -1680,13 +1715,13 @@ impl Config {
             .and_then(|(_, value)| value.reasoning_levels.clone())
             .or_else(|| provider_section.and_then(|section| section.reasoning_levels.clone()))
             .or_else(|| {
-                let kind = crate::model::registry::ProviderKind::parse(
-                    provider_section.and_then(|section| section.kind.as_deref()),
-                );
-                let base_url = provider_section
-                    .and_then(|section| section.base_url.as_deref())
+                let section = provider_section?;
+                let kind = crate::model::registry::ProviderKind::parse(section.kind.as_deref());
+                let base_url = section
+                    .base_url
+                    .as_deref()
                     .unwrap_or_else(|| kind.default_base_url());
-                crate::model::reasoning::bundled_reasoning_levels(kind, base_url, &model_id)
+                crate::model::list::cached_entry(base_url, &model_id)?.reasoning_levels
             })
             .unwrap_or_default();
         caps.reasoning_levels = reasoning_levels;
@@ -1762,6 +1797,20 @@ mod tests {
             std::fs::create_dir_all(parent).expect("failed to create test parent dir");
         }
         std::fs::write(path, content).expect("failed to write test file");
+    }
+
+    #[test]
+    fn fallback_ablation_settings_preserve_defaults() {
+        let defaults = Config::default().react_fallback_config();
+        assert!(defaults.enabled);
+        assert!(defaults.normalize_tool_calls);
+
+        let config: Config =
+            toml::from_str("[fallback]\nenabled = false\nnormalize_tool_calls = false\n").unwrap();
+        let fallback = config.react_fallback_config();
+        assert!(!fallback.enabled);
+        assert!(!fallback.normalize_tool_calls);
+        assert_eq!(fallback.max_retries_per_turn, 1);
     }
 
     #[test]
@@ -2375,6 +2424,21 @@ name = "gpt-4o"
         }
 
         #[test]
+        fn provider_socks5_proxy_validation_rejects_non_socks_and_malformed_urls() {
+            let config = |proxy: &str| -> Config {
+                toml::from_str(&format!(
+                    "[provider]\napi_key = \"test\"\nsocks5_proxy = \"{proxy}\"\n"
+                ))
+                .unwrap()
+            };
+            assert!(config("socks5://127.0.0.1:1080").validate().is_ok());
+            assert!(config("socks5h://proxy.example:1080").validate().is_ok());
+            let error = config("https://proxy.example:1080").validate().unwrap_err();
+            assert!(error.to_string().contains("socks5:// or socks5h://"));
+            assert!(config("socks5://").validate().is_err());
+        }
+
+        #[test]
         fn test_model_section_overrides_survive_catalog_and_validate_wire_api() {
             let dir = tmp_dir();
             let path = dir.join("config.toml");
@@ -2406,8 +2470,58 @@ reasoning_levels = ["high"]
         }
 
         #[test]
-        fn reasoning_levels_follow_model_provider_bundled_priority() {
-            let bundled: Config = toml::from_str(
+        fn reasoning_levels_follow_model_provider_listing_priority() {
+            let base_url = format!(
+                "https://reasoning-priority-{}.example/v1",
+                std::process::id()
+            );
+            crate::model::list::write_cached_listing(
+                &base_url,
+                &[crate::model::list::ListedModel {
+                    id: "vendor/thinker".into(),
+                    reasoning: Some(true),
+                    reasoning_levels: Some(vec!["low".into(), "high".into()]),
+                    ..Default::default()
+                }],
+            )
+            .unwrap();
+            let config = |provider_levels: &str, model_levels: &str| -> Config {
+                toml::from_str(&format!(
+                    r#"
+[model]
+name = "vendor/thinker"
+[provider]
+kind = "openai-compatible"
+base_url = "{base_url}"
+api_key = "test"
+{provider_levels}
+{model_levels}
+"#
+                ))
+                .unwrap()
+            };
+            assert_eq!(
+                config("", "").to_model_capabilities(None).reasoning_levels,
+                ["low", "high"]
+            );
+            assert_eq!(
+                config(r#"reasoning_levels = ["xhigh", "max"]"#, "")
+                    .to_model_capabilities(None)
+                    .reasoning_levels,
+                ["xhigh", "max"]
+            );
+            assert_eq!(
+                config(
+                    r#"reasoning_levels = ["xhigh", "max"]"#,
+                    "[models.\"vendor/thinker\"]\nreasoning_levels = [\"max\"]"
+                )
+                .to_model_capabilities(None)
+                .reasoning_levels,
+                ["max"]
+            );
+
+            // Nothing describes the model: no levels are guessed, whatever its name.
+            let unlisted: Config = toml::from_str(
                 r#"
 [model]
 name = "claude-sonnet-4"
@@ -2417,43 +2531,22 @@ api_key = "test"
 "#,
             )
             .unwrap();
-            assert_eq!(
-                bundled.to_model_capabilities(None).reasoning_levels,
-                ["low", "medium", "high"]
-            );
-
-            let provider: Config = toml::from_str(
-                r#"
-[model]
-name = "claude-sonnet-4"
-[provider]
-kind = "openai-compatible"
-base_url = "https://gateway.test/v1"
-api_key = "test"
-reasoning_levels = ["xhigh", "max"]
-"#,
+            if crate::model::list::cached_entry(
+                crate::model::registry::ProviderKind::Anthropic.default_base_url(),
+                "claude-sonnet-4",
             )
-            .unwrap();
-            assert_eq!(
-                provider.to_model_capabilities(None).reasoning_levels,
-                ["xhigh", "max"]
-            );
-
-            let model: Config = toml::from_str(
-                r#"
-[model]
-name = "claude-sonnet-4"
-[provider]
-kind = "openai-compatible"
-base_url = "https://gateway.test/v1"
-api_key = "test"
-reasoning_levels = ["xhigh", "max"]
-[models."claude-sonnet-4"]
-reasoning_levels = ["max"]
-"#,
-            )
-            .unwrap();
-            assert_eq!(model.to_model_capabilities(None).reasoning_levels, ["max"]);
+            .is_none()
+            {
+                assert!(
+                    unlisted
+                        .to_model_capabilities(None)
+                        .reasoning_levels
+                        .is_empty()
+                );
+            }
+            if let Some(path) = crate::model::list::listing_cache_file_path(&base_url) {
+                let _ = std::fs::remove_file(path);
+            }
         }
 
         #[test]

@@ -106,8 +106,8 @@ impl EditTool {
     fn simple_spec(&self) -> ToolSpec {
         let (description, properties, required) = match self.default_format {
             EditFormat::StrReplace => (
-                "Replace text in a file. `old_str` must match one place in the file; copy it \
-                 exactly from the file (include a few surrounding lines if it is not unique).",
+                "Replace text in a file. `old_str` must match the file exactly, once. Empty \
+                 `old_str` creates the file or appends `new_str` (write long files in parts).",
                 serde_json::json!({
                     "path": {"type": "string", "description": "Path to the file."},
                     "old_str": {"type": "string", "description": "Exact text to replace."},
@@ -163,16 +163,16 @@ impl Tool for EditTool {
                     },
                     "format": {
                         "type": "string",
-                        "description": "Edit format: 'diff', 'whole_file', or 'str_replace'. Defaults to model's preferred format.",
+                        "description": "Edit format. Defaults to model's preferred format.",
                         "enum": ["diff", "whole_file", "str_replace"]
                     },
                     "content": {
                         "type": "string",
-                        "description": "For 'diff': unified diff/patch content. For 'whole_file': new file content. For 'str_replace': not used directly."
+                        "description": "For 'diff': unified diff/patch content. For 'whole_file': new file content."
                     },
                     "old_str": {
                         "type": "string",
-                        "description": "For 'str_replace': the text to find and replace."
+                        "description": "For 'str_replace': text to replace. Empty creates the file or appends new_str (write long files in parts)."
                     },
                     "new_str": {
                         "type": "string",
@@ -384,6 +384,16 @@ fn plan_edit(
     let new_content = match &op {
         EditOp::Diff(patch) => apply_diff_with_validation(&original, patch)?,
         EditOp::WholeFile(content) => content.clone(),
+        EditOp::StrReplace { old_str, new_str } if old_str.is_empty() => {
+            append_text(&original, new_str)
+        }
+        EditOp::StrReplace { .. } if !existed => {
+            return Err(ToolError::InvalidArgs(format!(
+                "'{}' does not exist. To create it, call edit with an empty old_str and the \
+                 file content as new_str.",
+                path.display()
+            )));
+        }
         EditOp::StrReplace { old_str, new_str } => {
             let (content, used_fuzzy) = replace_forgiving(&original, old_str, new_str)?;
             fuzzy = used_fuzzy;
@@ -399,6 +409,17 @@ fn plan_edit(
         text_format,
         fuzzy,
     })
+}
+
+/// Append `addition` to `original`, starting it on a new line when the file does not end with one.
+fn append_text(original: &str, addition: &str) -> String {
+    let mut out = String::with_capacity(original.len() + addition.len() + 1);
+    out.push_str(original);
+    if !original.is_empty() && !original.ends_with('\n') && !addition.starts_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(addition);
+    out
 }
 
 /// Apply a unified diff/patch with preflight validation.
@@ -1101,24 +1122,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_edit_tool_str_replace_empty_old_str_fails() {
+    async fn empty_old_str_creates_then_appends_parts() {
         let dir = tempdir().unwrap();
-        let file_path = dir.path().join("test.txt");
-        fs::write(&file_path, "hello\n").unwrap();
+        let file_path = dir.path().join("game.py");
+        let tool = EditTool::with_format(EditFormat::StrReplace).simplified();
+        let part = |text: &str| json!({"path": file_path.to_str().unwrap(), "old_str": "", "new_str": text});
 
-        let tool = EditTool::with_format(EditFormat::StrReplace);
-        let result = tool
-            .execute(json!({
-                "path": file_path.to_str().unwrap(),
-                "format": "str_replace",
-                "old_str": "",
-                "new_str": "hi"
-            }))
-            .await;
+        let preview = tool.preview(&part("import curses")).unwrap();
+        assert_eq!(preview.kind, ChangeKind::Create);
+        tool.execute(part("import curses")).await.unwrap();
+        tool.execute(part("def main():\n    pass\n")).await.unwrap();
+        tool.execute(part("main()\n")).await.unwrap();
+        assert_eq!(
+            fs::read_to_string(&file_path).unwrap(),
+            "import curses\ndef main():\n    pass\nmain()\n"
+        );
 
-        assert!(result.is_err());
-        let err = result.unwrap_err().to_string();
-        assert!(err.contains("empty"));
+        let missing = dir.path().join("missing.py");
+        let err = tool
+            .execute(json!({"path": missing.to_str().unwrap(), "old_str": "x", "new_str": "y"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("does not exist") && err.contains("empty old_str"),
+            "{err}"
+        );
+        assert!(!missing.exists());
     }
 
     #[tokio::test]

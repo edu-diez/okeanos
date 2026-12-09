@@ -36,6 +36,7 @@ pub struct LayoutRects {
     pub header: Rect,
     pub conversation: Rect,
     pub right_rail: Option<Rect>,
+    pub sidebar_toggle: Option<Rect>,
     pub status_bar: Rect,
     pub modal: Rect,
     pub command_palette: Rect,
@@ -45,9 +46,14 @@ pub struct LayoutRects {
 impl LayoutRects {
     /// Calculate layout for the given terminal size and theme.
     pub fn new(area: Rect, theme: &Theme) -> Self {
+        Self::with_sidebar(area, theme, false)
+    }
+
+    /// Calculate the layout with an optional, user-opened sidebar.
+    pub fn with_sidebar(area: Rect, theme: &Theme, sidebar_open: bool) -> Self {
         let mode = Self::determine_mode(area, theme);
-        let (header, conversation, right_rail, status_bar) =
-            Self::calculate_main_regions(area, theme, mode);
+        let (header, conversation, right_rail, sidebar_toggle, status_bar) =
+            Self::calculate_main_regions(area, theme, mode, sidebar_open);
 
         // Modal is centered overlay
         let modal = Self::centered_rect(80, 50, area);
@@ -58,6 +64,7 @@ impl LayoutRects {
             header,
             conversation,
             right_rail,
+            sidebar_toggle,
             status_bar,
             modal,
             command_palette,
@@ -89,12 +96,13 @@ impl LayoutRects {
         area: Rect,
         _theme: &Theme,
         mode: LayoutMode,
-    ) -> (Rect, Rect, Option<Rect>, Rect) {
+        sidebar_open: bool,
+    ) -> (Rect, Rect, Option<Rect>, Option<Rect>, Rect) {
         let status_bar_height = 1;
 
         match mode {
-            LayoutMode::Comfortable | LayoutMode::Short => {
-                // Header, side-by-side panes and the persistent status bar.
+            LayoutMode::Comfortable | LayoutMode::Short if sidebar_open => {
+                // Reserve a narrow tab beside the conversation and sidebar.
                 let main_layout = Layout::default()
                     .direction(Direction::Vertical)
                     .constraints([
@@ -117,9 +125,35 @@ impl LayoutRects {
                     .split(main_layout[1]);
 
                 let conversation = middle_layout[0];
-                let right_rail = Some(middle_layout[1]);
+                let rail_and_toggle = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([Constraint::Min(1), Constraint::Length(3)])
+                    .split(middle_layout[1]);
+                let right_rail = Some(rail_and_toggle[0]);
+                let sidebar_toggle = Some(rail_and_toggle[1]);
 
-                (header, conversation, right_rail, status_bar)
+                (header, conversation, right_rail, sidebar_toggle, status_bar)
+            }
+            LayoutMode::Comfortable | LayoutMode::Short => {
+                let main_layout = Layout::default()
+                    .direction(Direction::Vertical)
+                    .constraints([
+                        Constraint::Length(1),
+                        Constraint::Min(10),
+                        Constraint::Length(status_bar_height),
+                    ])
+                    .split(area);
+                let middle_layout = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([Constraint::Min(70), Constraint::Length(3)])
+                    .split(main_layout[1]);
+                (
+                    main_layout[0],
+                    middle_layout[0],
+                    None,
+                    Some(middle_layout[1]),
+                    main_layout[2],
+                )
             }
             LayoutMode::Minimum | LayoutMode::Narrow => {
                 // Single column: header (1), conversation (rest), status bar (1).
@@ -134,7 +168,7 @@ impl LayoutRects {
                     .constraints(constraints)
                     .split(area);
 
-                (layout[0], layout[1], None, layout[2])
+                (layout[0], layout[1], None, None, layout[2])
             }
         }
     }
@@ -237,7 +271,18 @@ mod tests {
         let area = Rect::new(0, 0, 120, 40);
         let layout = LayoutRects::new(area, &theme);
         assert_eq!(layout.mode, LayoutMode::Comfortable);
-        assert!(layout.has_right_rail());
+        assert!(!layout.has_right_rail());
+        assert!(layout.sidebar_toggle.is_some());
+        assert!(layout.conversation.width > 100);
+        let open = LayoutRects::with_sidebar(area, &theme, true);
+        assert!(open.has_right_rail());
+        assert!(open.sidebar_toggle.is_some());
+        assert!(open.conversation.width < layout.conversation.width);
+        assert_eq!(open.conversation.right(), open.right_rail.unwrap().x);
+        assert_eq!(
+            open.right_rail.unwrap().right(),
+            open.sidebar_toggle.unwrap().x
+        );
 
         // Minimum: 80x24
         let area = Rect::new(0, 0, 80, 24);
@@ -255,19 +300,21 @@ mod tests {
         let area = Rect::new(0, 0, 120, 30);
         let layout = LayoutRects::new(area, &theme);
         assert_eq!(layout.mode, LayoutMode::Short);
-        assert!(layout.has_right_rail());
+        assert!(!layout.has_right_rail());
+        assert!(LayoutRects::with_sidebar(area, &theme, true).has_right_rail());
     }
 
     #[test]
     fn test_comfortable_layout_dimensions() {
         let theme = Theme::default_dark();
         let area = Rect::new(0, 0, 120, 40);
-        let layout = LayoutRects::new(area, &theme);
+        let layout = LayoutRects::with_sidebar(area, &theme, true);
 
         assert_eq!(layout.header.height, 1);
         assert_eq!(layout.status_bar.height, 1);
         assert_eq!(layout.conversation.width, 90);
-        assert_eq!(layout.right_rail.unwrap().width, 30);
+        assert_eq!(layout.right_rail.unwrap().width, 27);
+        assert_eq!(layout.sidebar_toggle.unwrap().width, 3);
     }
 
     #[test]

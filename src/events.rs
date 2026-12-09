@@ -256,6 +256,12 @@ pub struct Todo {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Status {
     pub model: String,
+    /// Effective tier used by the current conversation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<crate::model::ModelTier>,
+    /// Why the effective tier was selected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier_source: Option<ModelTierSource>,
     /// Active reasoning level; omitted when the provider uses its default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<String>,
@@ -275,6 +281,36 @@ pub struct Status {
     /// MCP availability; absent when no MCP server is configured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp: Option<McpSummary>,
+}
+
+/// Origin of the tier currently used by the session.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelTierSource {
+    /// The model's tier was inferred from available model metadata.
+    #[default]
+    Classifier,
+    /// A user tier override is active.
+    Config,
+    /// A previously learned per-model tier is active.
+    LearnedProfile,
+    /// The harness lowered the tier in this session after invalid tool calls.
+    AdaptiveDowngrade,
+    /// The session retained its current tier after switching models.
+    Session,
+}
+
+impl std::fmt::Display for ModelTierSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let label = match self {
+            Self::Classifier => "automatic classification",
+            Self::Config => "configuration override",
+            Self::LearnedProfile => "learned model profile",
+            Self::AdaptiveDowngrade => "adaptive downgrade this session",
+            Self::Session => "tier retained for this session",
+        };
+        f.write_str(label)
+    }
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

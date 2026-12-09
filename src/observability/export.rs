@@ -144,6 +144,7 @@ pub fn replay_responses(entries: &[SessionEntry]) -> Vec<MockResponse> {
             thinking: m.thinking.clone(),
             usage: usages.next().flatten(),
             should_error: None,
+            truncated: false,
         })
         .collect()
 }

@@ -160,6 +160,11 @@ pub enum ModelsAction {
         #[arg(value_name = "MODEL")]
         name: String,
     },
+    /// Reset the learned tier for a model.
+    ResetTier {
+        #[arg(value_name = "MODEL")]
+        name: String,
+    },
 }
 
 /// Config subcommands.
@@ -468,5 +473,22 @@ impl Cli {
     /// Check if this is a run command (explicit or implicit).
     pub fn is_run(&self) -> bool {
         matches!(self.command, Some(Command::Run { .. }) | None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_models_reset_tier() {
+        let cli =
+            Cli::try_parse_from(["okeanos", "models", "reset-tier", "example/model"]).unwrap();
+        assert!(matches!(
+            cli.command,
+            Some(Command::Models {
+                action: ModelsAction::ResetTier { name }
+            }) if name == "example/model"
+        ));
     }
 }

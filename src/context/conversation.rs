@@ -176,6 +176,11 @@ impl Conversation {
         &self.system_prompt
     }
 
+    /// Get the source components used to assemble the system prompt.
+    pub fn prompt_components(&self) -> &PromptComponents {
+        &self.prompt_components
+    }
+
     /// Get the message history.
     pub fn messages(&self) -> &[Message] {
         &self.messages

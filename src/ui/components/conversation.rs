@@ -367,13 +367,15 @@ impl ConversationPane {
         self.scroll_to_bottom();
     }
 
-    /// Rebuild the pane from a resumed session's logged events: messages as in
-    /// [`load_history`](Self::load_history), plus the notices (errors, retries, compaction…)
-    /// at the points where they happened. Other events are ignored.
+    /// Rebuild the pane from a resumed session's durable events. Tool calls and results go
+    /// through the ordinary event path so their collapsed rows and exploration groups match a
+    /// live transcript. Stream-only thinking, diffs and live tool output are intentionally not
+    /// replayed; final assistant messages and tool results are authoritative.
     pub fn load_events(&mut self, events: &[Event]) {
         for event in events {
             match event {
                 Event::Message(msg) => self.load_message(msg),
+                Event::ToolCall(_) | Event::ToolResult(_) => self.handle_event(event),
                 other => self.add_notice(other),
             }
         }
@@ -533,6 +535,7 @@ impl ConversationPane {
     /// Add a new message to the conversation. An assistant message replaces the block
     /// streamed from `thinking` events for the same model call, keeping its open state.
     fn add_message(&mut self, message: Message) {
+        self.hide_completed_inspection_thinking(&message);
         let mut rendered = RenderedMessage {
             message,
             tool_calls: Vec::new(),
@@ -554,6 +557,46 @@ impl ConversationPane {
         }
 
         self.push_item(rendered);
+    }
+
+    /// Hide the reasoning from a completed inspection iteration as the next one begins. This is
+    /// deliberately limited to presentation; both assistant entries and all tool events remain
+    /// independently addressable in the transcript and session log.
+    fn hide_completed_inspection_thinking(&mut self, message: &Message) {
+        if message.role != MessageRole::Assistant
+            || !message.content.trim().is_empty()
+            || message
+                .tool_calls
+                .as_ref()
+                .is_none_or(|calls| calls.len() != 1)
+            || !message
+                .tool_calls
+                .as_ref()
+                .is_some_and(|calls| is_read_only_call(&calls[0]))
+        {
+            return;
+        }
+
+        let Some(previous) = self.messages.back_mut() else {
+            return;
+        };
+        if previous.notice.is_some()
+            || previous.message.role != MessageRole::Assistant
+            || !previous.message.content.trim().is_empty()
+            || previous.is_streaming
+            || previous.thinking_pending
+            || previous.tool_calls.len() != 1
+            || !is_read_only_call(&previous.tool_calls[0].call)
+            || !previous.tool_results.iter().any(|result| {
+                result.result.id == previous.tool_calls[0].call.id && result.result.ok
+            })
+        {
+            return;
+        }
+
+        previous.message.thinking = None;
+        previous.thinking_open = None;
+        previous.last_update = Instant::now();
     }
 
     /// Stream a thinking delta into the block above the answer that is being generated.
@@ -1420,9 +1463,10 @@ impl ConversationPane {
             ),
             Span::styled(glyph.to_string(), self.theme.style(role)),
             Span::styled(
-                format!(" Explored · {}{status}", kinds.join(", ")),
-                self.theme.style(role),
+                format!(" Explored · {}", kinds.join(", ")),
+                self.theme.style(SemanticRole::Tool),
             ),
+            Span::styled(status, self.theme.style(role)),
         ])
     }
 
@@ -1631,7 +1675,6 @@ impl ConversationPane {
             }
         }
         if let Some(r) = result.map(|r| &r.result)
-            && (tc.diff.is_none() || !r.ok)
             && !r.output.is_empty()
         {
             lines.push(detail("output:", muted));
@@ -1746,20 +1789,12 @@ impl ConversationPane {
         let mut groups = Vec::new();
         let mut start = 0;
         while start < msg.tool_calls.len() {
-            if !matches!(
-                msg.tool_calls[start].call.name.as_str(),
-                "read" | "grep" | "glob"
-            ) {
+            if !is_read_only_call(&msg.tool_calls[start].call) {
                 start += 1;
                 continue;
             }
             let mut end = start + 1;
-            while end < msg.tool_calls.len()
-                && matches!(
-                    msg.tool_calls[end].call.name.as_str(),
-                    "read" | "grep" | "glob"
-                )
-            {
+            while end < msg.tool_calls.len() && is_read_only_call(&msg.tool_calls[end].call) {
                 end += 1;
             }
             if end - start > 1 {
@@ -1799,6 +1834,11 @@ impl ConversationPane {
     pub fn captures_mouse(&self) -> bool {
         self.dragging_scrollbar
     }
+}
+
+/// Whether a call is a local, read-only inspection operation eligible for exploration grouping.
+fn is_read_only_call(call: &ToolCall) -> bool {
+    matches!(call.name.as_str(), "read" | "grep" | "glob")
 }
 
 /// The readable thinking of a message, if it has any.
@@ -2576,6 +2616,50 @@ mod tests {
     }
 
     #[test]
+    fn completed_inspection_hides_the_previous_thinking_block() {
+        let mut pane = ConversationPane::new(test_theme());
+        pane.set_reduced_motion(true);
+        pane.handle_event(&Event::Message(Message {
+            role: MessageRole::Assistant,
+            content: String::new(),
+            tool_calls: None,
+            tool_call_id: None,
+            ts: 1,
+            thinking: Some("first inspect files".to_string()),
+            extras: Default::default(),
+        }));
+        running_call(
+            &mut pane,
+            "first",
+            "grep",
+            serde_json::json!({"pattern": "TODO"}),
+        );
+        pane.handle_event(&finished("first", "grep", true, "match", 1));
+        pane.handle_event(&Event::Message(Message {
+            role: MessageRole::Assistant,
+            content: String::new(),
+            tool_calls: Some(vec![ToolCall {
+                id: "second".to_string(),
+                name: "read".to_string(),
+                args: serde_json::json!({"path": "src/lib.rs"}),
+                status: ToolCallStatus::Pending,
+            }]),
+            tool_call_id: None,
+            ts: 2,
+            thinking: Some("then inspect implementation".to_string()),
+            extras: Default::default(),
+        }));
+
+        assert!(pane.messages[0].message.thinking.is_none());
+        assert_eq!(
+            pane.messages[1].message.thinking.as_deref(),
+            Some("then inspect implementation")
+        );
+        let text = screen_text(&mut pane, 18);
+        assert!(text.contains("▶ ✓ grep"), "{text}");
+    }
+
+    #[test]
     fn read_only_activity_groups_expand_and_preserve_failures_and_results() {
         use crate::ui::components::test_util::click;
         let mut pane = assistant_pane();
@@ -2880,6 +2964,21 @@ mod tests {
                     assert!(!text.contains("@@"), "collapsed rows hide the hunks");
                 }
             }
+        }
+
+        #[test]
+        fn expanded_successful_diff_keeps_the_tool_output() {
+            let mut pane = pane_with(diff_of("a\n", "b\n"), true);
+            pane.handle_event(&finished("e1", "edit", true, "updated src/lib.rs", 1));
+            pane.toggle_expand(0, true, 0);
+            let text = screen_text(&mut pane, 100, 24);
+            assert!(text.contains("@@ -1 +1 @@"), "{text}");
+            assert!(text.contains("output:"), "{text}");
+            assert!(text.contains("updated src/lib.rs"), "{text}");
+            assert!(
+                !text.contains("\"path\""),
+                "arguments remain replaced by the diff"
+            );
         }
 
         #[test]

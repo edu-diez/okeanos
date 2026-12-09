@@ -85,9 +85,10 @@ impl CatalogEntry {
     }
 
     /// Tier derived from capabilities rather than names: Small cannot call
-    /// tools, has a tiny window, or is priced under $1/M output; Frontier is a
-    /// large-window tool caller priced at $2+/M output (price is the only
-    /// portable quality signal; unpriced models stay Mid); the rest is Mid.
+    /// tools, has a tiny window, or is a sub-128k-window model priced under
+    /// $1/M output; Frontier is a large-window tool caller priced at $2+/M
+    /// output (price is the only portable quality signal; unpriced models stay
+    /// Mid); the rest, including cheap large-window open models, is Mid.
     pub fn tier(&self) -> ModelTier {
         tier_for_capabilities(self.context, self.tool_calling, self.output_per_million)
     }
@@ -98,10 +99,13 @@ pub fn tier_for_capabilities(
     tool_calling: bool,
     output_per_million: f64,
 ) -> ModelTier {
-    let cheap = output_per_million > 0.0 && output_per_million < 1.0;
+    let large = context >= 128_000;
+    // Cheap large open models are capable enough for the Mid tool set;
+    // a low price only marks small-window models as Small.
+    let cheap = output_per_million > 0.0 && output_per_million < 1.0 && !large;
     if !tool_calling || context < 32_000 || cheap {
         ModelTier::Small
-    } else if context >= 128_000 && output_per_million >= 2.0 {
+    } else if large && output_per_million >= 2.0 {
         ModelTier::Frontier
     } else {
         ModelTier::Mid
@@ -370,7 +374,10 @@ mod tests {
         e.output_per_million = 1.5;
         assert_eq!(e.tier(), ModelTier::Mid);
         e.output_per_million = 0.6;
-        assert_eq!(e.tier(), ModelTier::Small);
+        assert_eq!(e.tier(), ModelTier::Mid, "cheap large-window model");
+        e.context = 64_000;
+        assert_eq!(e.tier(), ModelTier::Small, "cheap small-window model");
+        e.context = 200_000;
         e.output_per_million = 1.5;
         e.context = 16_000;
         assert_eq!(e.tier(), ModelTier::Small);

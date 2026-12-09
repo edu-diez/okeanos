@@ -141,6 +141,9 @@ pub(crate) async fn acp_new_session(
 
     let (event_tx, event_rx) = okeanos::events::event_channel();
     let model_tier = model_capabilities.tier;
+    // Context-sized resources (tool set, memory, budgets); prompt style follows model_tier.
+    let resource_tier = model_capabilities.resource_tier();
+    let max_context = model_capabilities.max_context;
     let context_cap = config
         .context
         .as_ref()
@@ -155,7 +158,7 @@ pub(crate) async fn acp_new_session(
         &project_root,
         &cwd,
         user_config_dir().as_deref(),
-        model_tier,
+        resource_tier,
         &memory_cfg,
     );
     let skills_dir = config.model.as_ref().and_then(|m| m.skills_dir.as_deref());
@@ -171,11 +174,12 @@ pub(crate) async fn acp_new_session(
     let todo_list = TodoList::new();
     let mut tools = okeanos::tool::builtin_registry_with_workspace(
         model_tier,
+        max_context,
         edit_format,
         &todo_list,
         execution_scope.clone(),
     );
-    register_memory_tool(&mut tools, &memory_cfg, model_tier, &project_root);
+    register_memory_tool(&mut tools, &memory_cfg, resource_tier, &project_root);
     register_skill_tool(&mut tools, skills_dir, &project_root);
     #[cfg(feature = "mcp")]
     let _mcp_client = { init_mcp_client(&mut tools, config).await? };
@@ -200,6 +204,7 @@ pub(crate) async fn acp_new_session(
             .unwrap_or(50),
         max_elapsed_sec: config.context.as_ref().and_then(|c| c.max_elapsed_sec),
         generation_params,
+        fallback: config.react_fallback_config(),
         ..Default::default()
     };
 

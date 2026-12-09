@@ -47,6 +47,35 @@ read-only tools (delegate broad searches to the `explore` agent), then call `exi
 a concrete step-by-step plan. Do not start implementing until it is approved.";
 
 impl<M: Model + 'static> ReactLoop<M> {
+    pub(super) fn append_execution_context(&self, prompt: &mut String) {
+        let cwd = self
+            .tools
+            .get("run")
+            .and_then(|tool| {
+                tool.as_any()
+                    .downcast_ref::<crate::tool::RunTool>()
+                    .and_then(|tool| tool.working_dir())
+                    .map(std::path::Path::to_path_buf)
+            })
+            .or_else(|| {
+                self.workspace_scope
+                    .as_ref()
+                    .map(|scope| scope.base_dir().to_path_buf())
+            })
+            .or_else(|| std::env::current_dir().ok());
+        prompt.push_str(&format!(
+            "\n\n## Execution environment\nHost OS: {}. Commands must match this OS; \
+             no shell or aliases are implicit.",
+            std::env::consts::OS,
+        ));
+        if let Some(cwd) = cwd {
+            prompt.push_str(&format!(
+                "\nWorking directory (JSON string): {}",
+                serde_json::json!(cwd),
+            ));
+        }
+    }
+
     /// Describe the context assembled for the next model request.
     pub fn context_breakdown(&self) -> crate::context::ContextBreakdown {
         let request = self.build_model_messages();
@@ -57,11 +86,14 @@ impl<M: Model + 'static> ReactLoop<M> {
         &self,
         request: &[ModelMessage],
     ) -> crate::context::ContextBreakdown {
-        self.conversation.estimate_request(
-            &self.tools.specs(),
-            request,
-            self.model.capabilities().tool_calling,
-        )
+        let specs = if self.native_call_fallback() {
+            self.tools
+                .filtered_specs(&self.config.fallback.reduced_tool_set)
+        } else {
+            self.tools.specs()
+        };
+        self.conversation
+            .estimate_request(&specs, request, self.model.capabilities().tool_calling)
     }
 
     /// Share a live context estimate with the UI or RPC transport.
@@ -194,20 +226,57 @@ impl<M: Model + 'static> ReactLoop<M> {
     pub(super) fn build_simpler_model_messages(&self) -> Vec<ModelMessage> {
         use crate::model::model_trait::system_prompt_template;
 
-        let simpler_prompt = system_prompt_template(ModelTier::Small);
+        let mut simpler_prompt = system_prompt_template(ModelTier::Small).to_string();
+        self.append_execution_context(&mut simpler_prompt);
+        if self.policy.mode() == crate::harness::policy::PermissionMode::Plan {
+            simpler_prompt.push_str(PLAN_MODE_NOTE);
+        }
+        let specs = self
+            .tools
+            .filtered_specs(&self.config.fallback.reduced_tool_set);
+        if !self.model.capabilities().tool_calling {
+            simpler_prompt.push_str(&TextToolParser::generate_system_prompt_snippet(&specs));
+        }
+        append_fallback_project_context(&mut simpler_prompt, self.conversation.prompt_components());
         let mut messages = Vec::with_capacity(self.conversation.message_count() + 1);
 
         messages.push(ModelMessage {
             role: ModelRole::System,
-            content: simpler_prompt.to_string(),
+            content: simpler_prompt,
             ..Default::default()
         });
 
         // Include recent history only (fewer turns for simpler prompt).
         let max_turns = 3;
         let history = self.conversation.messages();
-        let start = history.len().saturating_sub(max_turns * 2);
-        for msg in &history[start..] {
+        let mut start = history.len().saturating_sub(max_turns * 2);
+        // Keep the entire native exchange when the history window cuts into tool results.
+        if self.model.capabilities().tool_calling {
+            while start > 0 && history[start].role == crate::events::MessageRole::Tool {
+                start -= 1;
+            }
+        }
+        let task_index = history
+            .iter()
+            .rposition(|msg| msg.role == crate::events::MessageRole::User && !msg.extras.steered);
+        let mut selected: Vec<usize> = (start..history.len()).collect();
+        if let Some(task_index) = task_index
+            && !selected.contains(&task_index)
+        {
+            selected.push(task_index);
+            selected.sort_unstable();
+        }
+        let native_history = self
+            .model
+            .capabilities()
+            .tool_calling
+            .then(|| self.conversation.to_model_messages());
+        for index in selected {
+            if let Some(history) = &native_history {
+                messages.push(history[index + 1].clone());
+                continue;
+            }
+            let msg = &history[index];
             messages.push(ModelMessage {
                 role: match msg.role {
                     crate::events::MessageRole::User => ModelRole::User,
@@ -228,13 +297,23 @@ impl<M: Model + 'static> ReactLoop<M> {
             });
         }
 
+        if !self.model.capabilities().tool_calling {
+            serialize_text_tool_exchange(&mut messages);
+        }
         messages
     }
 
     /// Build the model messages, injecting a text-based tool schema into the
     /// system prompt when the model does not support native function calling.
     pub(super) fn build_model_messages(&self) -> Vec<ModelMessage> {
+        if self.native_call_fallback() {
+            return self.build_simpler_model_messages();
+        }
         let mut messages = self.conversation.to_model_messages();
+
+        if let Some(system_msg) = messages.first_mut() {
+            self.append_execution_context(&mut system_msg.content);
+        }
 
         if self.policy.mode() == crate::harness::policy::PermissionMode::Plan
             && let Some(system_msg) = messages.first_mut()
@@ -267,6 +346,71 @@ impl<M: Model + 'static> ReactLoop<M> {
             });
         }
 
+        if !self.model.capabilities().tool_calling {
+            serialize_text_tool_exchange(&mut messages);
+        }
         messages
+    }
+}
+
+fn append_fallback_project_context(
+    prompt: &mut String,
+    components: &crate::context::conversation::PromptComponents,
+) {
+    const MAX_CONTEXT_BYTES: usize = 4_000;
+    let mut remaining = MAX_CONTEXT_BYTES;
+    for instruction in &components.instructions {
+        if remaining == 0 {
+            break;
+        }
+        let content = truncate_at_char_boundary(&instruction.content, remaining);
+        prompt.push_str(&format!(
+            "\n\n## Project instructions: {}\n{}",
+            instruction.path.display(),
+            content
+        ));
+        remaining = remaining.saturating_sub(content.len());
+    }
+    for (heading, text) in [
+        ("Memory index", &components.memory_index),
+        ("Skills index", &components.skills_index),
+    ] {
+        if remaining == 0 || text.is_empty() {
+            continue;
+        }
+        let content = truncate_at_char_boundary(text, remaining);
+        prompt.push_str(&format!("\n\n## {heading}\n{content}"));
+        remaining = remaining.saturating_sub(content.len());
+    }
+}
+
+fn truncate_at_char_boundary(text: &str, max_bytes: usize) -> &str {
+    let mut end = text.len().min(max_bytes);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+fn serialize_text_tool_exchange(messages: &mut [ModelMessage]) {
+    for message in messages {
+        match message.role {
+            ModelRole::Assistant => {
+                if let Some(calls) = message.tool_calls.take() {
+                    for call in calls {
+                        message.content.push_str(&format!(
+                            "\n<tool_call name=\"{}\">{}</tool_call>",
+                            call.name, call.args
+                        ));
+                    }
+                }
+            }
+            ModelRole::Tool => {
+                message.role = ModelRole::User;
+                message.content = format!("Tool result:\n{}", message.content);
+                message.tool_call_id = None;
+            }
+            _ => {}
+        }
     }
 }

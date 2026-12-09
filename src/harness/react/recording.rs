@@ -227,6 +227,8 @@ impl<M: Model + 'static> ReactLoop<M> {
 
         self.reasoning_control.update_status(crate::events::Status {
             model: self.model.model_id().to_string(),
+            tier: Some(self.conversation.tier()),
+            tier_source: Some(self.recovery.tier_source),
             provider_configured: !self.model.model_id().is_empty(),
             tokens_in,
             cache_read_tokens: self.cache_read_tokens_total,

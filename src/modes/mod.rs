@@ -22,15 +22,16 @@ pub(crate) async fn run_with_prompt(cli: &Cli, prompt: Option<String>) -> anyhow
     if handle_untrusted_project(cli, &config) {
         config = Config::load_raw(cli.root.as_deref()).context("failed to load configuration")?;
     }
+    if let Some(name) = &cli.model {
+        config.model.get_or_insert_with(Default::default).name = Some(name.clone());
+    }
     let refresh = config
         .model
         .as_ref()
         .and_then(|model| model.catalog_refresh)
         .unwrap_or(true);
     okeanos::model::list::prepare_startup(&config, refresh).await;
-    config
-        .validate()
-        .context("configuration validation failed")?;
+    let startup_warning = validate_startup_config(cli, &mut config)?;
     tracing::info!("configuration loaded");
     if refresh && std::env::var_os("OKEANOS_OFFLINE").is_none() {
         okeanos::model::catalog::spawn_background_refresh();
@@ -90,10 +91,133 @@ pub(crate) async fn run_with_prompt(cli: &Cli, prompt: Option<String>) -> anyhow
     }
 
     match cli.mode() {
-        Mode::Interactive => run_interactive(cli, &config, prompt).await,
+        Mode::Interactive => run_interactive(cli, &config, prompt, startup_warning).await,
         Mode::Headless => run_headless(cli, &config, prompt).await,
         Mode::Rpc => run_rpc(cli, &config, prompt).await,
         Mode::RpcWs => run_rpc_ws(cli, &config, prompt).await,
         Mode::Acp => run_acp(cli, &config).await,
+    }
+}
+
+fn validate_startup_config(cli: &Cli, config: &mut Config) -> anyhow::Result<Option<String>> {
+    let missing = config
+        .model
+        .as_ref()
+        .and_then(|model| model.name.as_deref())
+        .map(|name| {
+            (
+                name.to_string(),
+                config.missing_required_model_capabilities(name),
+            )
+        });
+    if cfg!(feature = "tui")
+        && cli.mode() == Mode::Interactive
+        && !cli.dry_run
+        && let Some((name, missing)) = missing
+        && !missing.is_empty()
+    {
+        let mut recovery = config.clone();
+        let model = recovery.model.as_mut().expect("selected model exists");
+        model.name = None;
+        model.reasoning = None;
+        recovery
+            .validate()
+            .context("configuration validation failed")?;
+        *config = recovery;
+        return Ok(Some(format!(
+            "Cannot use selected model '{name}': missing {}. The provider may no longer list it, or its metadata could not be loaded. Choose a replacement with /model, or use /provider to save a new default. Your configuration has not been changed.",
+            missing.join(" and ")
+        )));
+    }
+    config
+        .validate()
+        .context("configuration validation failed")?;
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    fn unresolved_model() -> Config {
+        Config {
+            model: Some(okeanos::config::ModelSection {
+                name: Some("retired-provider/model-no-longer-listed:free".into()),
+                reasoning: Some("previously-supported-level".into()),
+                ..Default::default()
+            }),
+            provider: Some(okeanos::config::ProviderSection {
+                base_url: Some("https://example.invalid/v1".into()),
+                api_key: Some("test-key".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn startup_recovers_missing_model_without_changing_provider_or_original_config() {
+        let cli = Cli::try_parse_from(["okeanos"]).unwrap();
+        let original = unresolved_model();
+        let mut config = original.clone();
+        let warning = validate_startup_config(&cli, &mut config).unwrap().unwrap();
+        assert!(warning.contains("retired-provider/model-no-longer-listed:free"));
+        assert!(warning.contains("/model"));
+        assert!(warning.contains("/provider"));
+        assert!(config.model.as_ref().unwrap().name.is_none());
+        assert!(config.model.as_ref().unwrap().reasoning.is_none());
+        assert_eq!(
+            config.provider.as_ref().unwrap().api_key,
+            original.provider.as_ref().unwrap().api_key
+        );
+        assert_eq!(
+            config.provider.as_ref().unwrap().base_url,
+            original.provider.as_ref().unwrap().base_url
+        );
+        assert!(original.model.as_ref().unwrap().name.is_some());
+        config.validate().unwrap();
+    }
+
+    #[test]
+    fn startup_keeps_noninteractive_and_dry_run_validation_strict() {
+        for flag in ["--headless", "--rpc", "--acp", "--dry-run"] {
+            let cli = Cli::try_parse_from(["okeanos", flag]).unwrap();
+            let mut config = unresolved_model();
+            let error = validate_startup_config(&cli, &mut config).unwrap_err();
+            assert!(format!("{error:#}").contains("is missing context size"));
+            assert!(config.model.as_ref().unwrap().name.is_some());
+        }
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn startup_recovery_does_not_hide_other_configuration_errors() {
+        let cli = Cli::try_parse_from(["okeanos"]).unwrap();
+        let mut config = unresolved_model();
+        config.provider.as_mut().unwrap().kind = Some("invalid-provider-kind".into());
+        let error = validate_startup_config(&cli, &mut config).unwrap_err();
+        assert!(format!("{error:#}").contains("provider.kind"));
+        assert!(config.model.as_ref().unwrap().name.is_some());
+    }
+
+    #[test]
+    fn startup_accepts_declared_capabilities_without_recovery() {
+        let cli = Cli::try_parse_from(["okeanos"]).unwrap();
+        let mut config = unresolved_model();
+        let section = config.model.as_mut().unwrap();
+        section.reasoning = None;
+        section.capabilities = Some(okeanos::config::ModelCapabilitiesSection {
+            max_context: Some(32768),
+            tool_calling: Some(false),
+            ..Default::default()
+        });
+        assert!(
+            validate_startup_config(&cli, &mut config)
+                .unwrap()
+                .is_none()
+        );
+        assert!(config.model.as_ref().unwrap().name.is_some());
     }
 }

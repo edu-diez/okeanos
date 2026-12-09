@@ -66,6 +66,8 @@ pub struct ProviderSpec {
     pub wire_api: WireApi,
     pub base_url: String,
     pub api_key: String,
+    /// Optional per-provider SOCKS5 proxy used for chat, streaming, and model listings.
+    pub socks5_proxy: Option<String>,
     pub reasoning_body: Option<serde_json::Value>,
 }
 
@@ -82,6 +84,7 @@ impl ProviderSpec {
                 .clone()
                 .unwrap_or_else(|| kind.default_base_url().to_string()),
             api_key: api_key.to_string(),
+            socks5_proxy: section.socks5_proxy.clone(),
             reasoning_body: section
                 .reasoning_body
                 .as_ref()
@@ -117,10 +120,10 @@ pub fn build_model(
     model_id: &str,
     caps: ModelCapabilities,
     pricing: Option<ModelPricing>,
-) -> Arc<dyn Model + Send + Sync> {
-    let client = crate::model::http::provider_client();
+) -> Result<Arc<dyn Model + Send + Sync>, reqwest::Error> {
+    let client = crate::model::http::provider_client(spec.socks5_proxy.as_deref())?;
     let (url, key) = (spec.base_url.as_str(), spec.api_key.as_str());
-    match (spec.kind, spec.wire_api) {
+    Ok(match (spec.kind, spec.wire_api) {
         (ProviderKind::Anthropic, _) => Arc::new(AnthropicModel::new(
             client, url, key, model_id, caps, pricing,
         )),
@@ -137,7 +140,7 @@ pub fn build_model(
             OpenRouterModel::new(client, url, key, model_id, caps, pricing)
                 .with_reasoning_body(spec.reasoning_body.clone()),
         ),
-    }
+    })
 }
 
 /// Build the model named `name` from configuration, with catalog pricing.
@@ -150,7 +153,17 @@ pub fn build_from_config(
     let (spec, model_id) = resolve(config, name);
     let spec = spec?;
     let pricing = catalog::pricing(&model_id);
-    Some(build_model(&spec, &model_id, caps.clone(), pricing))
+    match build_model(&spec, &model_id, caps.clone(), pricing) {
+        Ok(model) => Some(model),
+        Err(error) => {
+            tracing::error!(
+                provider = %spec.base_url,
+                proxy = ?spec.socks5_proxy,
+                "failed to build provider HTTP client; refusing direct fallback: {error}"
+            );
+            None
+        }
+    }
 }
 
 #[cfg(all(test, feature = "config-file"))]
@@ -198,6 +211,7 @@ base_url = "https://proxy.example"
         let spec = ProviderSpec::from_section(cfg.provider.as_ref().unwrap()).unwrap();
         assert_eq!(spec.wire_api, WireApi::Responses);
         assert_eq!(spec.base_url, "https://proxy.example");
+        assert_eq!(spec.socks5_proxy, None);
         assert!(ProviderSpec::from_section(&ProviderSection::default()).is_none());
         let defaulted = ProviderSpec::from_section(&ProviderSection {
             kind: Some("google".into()),
@@ -206,6 +220,31 @@ base_url = "https://proxy.example"
         })
         .unwrap();
         assert_eq!(defaulted.base_url, crate::model::GOOGLE_DEFAULT_BASE_URL);
+    }
+
+    #[test]
+    fn named_provider_keeps_its_own_proxy() {
+        let cfg = config(
+            r#"
+[provider]
+api_key = "default"
+socks5_proxy = "socks5://default.proxy:1080"
+
+[providers.work]
+api_key = "work"
+socks5_proxy = "socks5h://work.proxy:1080"
+"#,
+        );
+        let (default, _) = resolve(&cfg, "unprefixed-model");
+        let (work, _) = resolve(&cfg, "work/model");
+        assert_eq!(
+            default.unwrap().socks5_proxy.as_deref(),
+            Some("socks5://default.proxy:1080")
+        );
+        assert_eq!(
+            work.unwrap().socks5_proxy.as_deref(),
+            Some("socks5h://work.proxy:1080")
+        );
     }
 
     #[test]
@@ -225,7 +264,7 @@ base_url = "https://proxy.example"
             })
             .unwrap();
             let caps = crate::model::default_capabilities_for_tier(crate::model::ModelTier::Mid);
-            let model = build_model(&spec, "some-model", caps, None);
+            let model = build_model(&spec, "some-model", caps, None).unwrap();
             assert_eq!(model.model_id(), "some-model");
         }
     }

@@ -7,12 +7,19 @@ use crate::prelude::*;
 pub(crate) enum ActiveModel {
     Mock(MockModel),
     Provider(Arc<dyn Model + Send + Sync>),
+    #[cfg(feature = "tui")]
+    Unavailable(ModelCapabilities),
 }
 
 impl ActiveModel {
     /// True for the stand-in used when no provider is configured.
     pub(crate) fn is_mock(&self) -> bool {
         matches!(self, ActiveModel::Mock(_))
+    }
+
+    #[cfg(feature = "tui")]
+    pub(crate) fn is_unavailable(&self) -> bool {
+        matches!(self, ActiveModel::Unavailable(_))
     }
 }
 
@@ -22,6 +29,8 @@ impl Model for ActiveModel {
         match self {
             ActiveModel::Mock(m) => m.capabilities(),
             ActiveModel::Provider(m) => m.capabilities(),
+            #[cfg(feature = "tui")]
+            ActiveModel::Unavailable(caps) => caps,
         }
     }
 
@@ -29,6 +38,8 @@ impl Model for ActiveModel {
         match self {
             ActiveModel::Mock(m) => m.model_id(),
             ActiveModel::Provider(m) => m.model_id(),
+            #[cfg(feature = "tui")]
+            ActiveModel::Unavailable(_) => "unavailable-model",
         }
     }
 
@@ -41,6 +52,10 @@ impl Model for ActiveModel {
         match self {
             ActiveModel::Mock(m) => m.complete(messages, params, tools).await,
             ActiveModel::Provider(m) => m.complete(messages, params, tools).await,
+            #[cfg(feature = "tui")]
+            ActiveModel::Unavailable(_) => Err(ModelError::MissingCapability(
+                "select a usable model with /model or /provider".into(),
+            )),
         }
     }
 
@@ -56,6 +71,10 @@ impl Model for ActiveModel {
         match self {
             ActiveModel::Mock(m) => m.stream(messages, params, tools).await,
             ActiveModel::Provider(m) => m.stream(messages, params, tools).await,
+            #[cfg(feature = "tui")]
+            ActiveModel::Unavailable(_) => Err(ModelError::MissingCapability(
+                "select a usable model with /model or /provider".into(),
+            )),
         }
     }
 
@@ -63,6 +82,8 @@ impl Model for ActiveModel {
         match self {
             ActiveModel::Mock(m) => m.require_capability(capability),
             ActiveModel::Provider(m) => m.require_capability(capability),
+            #[cfg(feature = "tui")]
+            ActiveModel::Unavailable(_) => Err(ModelError::MissingCapability(capability.into())),
         }
     }
 
@@ -73,6 +94,8 @@ impl Model for ActiveModel {
         match self {
             ActiveModel::Mock(_) => Ok(None),
             ActiveModel::Provider(m) => m.compact_native(request).await,
+            #[cfg(feature = "tui")]
+            ActiveModel::Unavailable(_) => Ok(None),
         }
     }
 }
@@ -220,8 +243,6 @@ pub(crate) fn apply_cli_overrides(
     okeanos::model::ModelCapabilities,
     okeanos::model::GenerationParams,
 )> {
-    use okeanos::model::default_generation_params;
-
     // Start with config values
     let mut model_name = config
         .model
@@ -232,7 +253,7 @@ pub(crate) fn apply_cli_overrides(
 
     let mut model_capabilities = config.to_model_capabilities(None);
     apply_learned_tier(config, &model_name, &mut model_capabilities);
-    let mut generation_params = default_generation_params(model_capabilities.tier);
+    let mut generation_params = model_capabilities.default_generation_params();
 
     // Apply CLI overrides
     if let Some(ref m) = cli.model {
@@ -242,7 +263,7 @@ pub(crate) fn apply_cli_overrides(
         overridden.model.get_or_insert_with(Default::default).name = Some(m.clone());
         model_capabilities = overridden.to_model_capabilities(None);
         apply_learned_tier(&overridden, &model_name, &mut model_capabilities);
-        generation_params = default_generation_params(model_capabilities.tier);
+        generation_params = model_capabilities.default_generation_params();
     }
 
     // `[models."<id>"]` temperature beats the tier default; the CLI flag below beats it.

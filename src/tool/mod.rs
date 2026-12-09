@@ -3,6 +3,7 @@
 //! Provides the `Tool` trait, `ToolRegistry`, built-in tools, and result caching.
 
 pub mod agent;
+pub mod aliases;
 pub mod ask;
 pub mod builtin;
 pub mod cache;

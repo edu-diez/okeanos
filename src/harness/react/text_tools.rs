@@ -1,16 +1,7 @@
+use super::output_limit::{CutOff, OutputVerdict, continue_unless_stopped};
 use super::*;
 
 impl<M: Model + 'static> ReactLoop<M> {
-    /// Decide what to do when a native-tool-calling model replied without
-    /// tool calls. A reply is final unless it was cut off by the token limit.
-    pub(super) fn decide_without_tools(&self, content: String) -> LoopDecision {
-        if self.last_truncated {
-            LoopDecision::Continue
-        } else {
-            LoopDecision::Complete(content)
-        }
-    }
-
     /// Execute text-based tool calls with fallback support.
     ///
     /// On malformed/failed tool calls, retries with a simpler prompt and
@@ -50,6 +41,7 @@ impl<M: Model + 'static> ReactLoop<M> {
 
                 let simpler_messages = self.build_simpler_model_messages();
                 let simpler_response = self.call_model(&simpler_messages, shutdown_rx).await?;
+                self.observe_output_limit().await;
 
                 // Add assistant message from fallback attempt.
                 self.conversation
@@ -146,6 +138,12 @@ impl<M: Model + 'static> ReactLoop<M> {
             .await;
         if let Err(ReactError::Tool(msg)) = &result {
             self.note_invalid_call("text-tool-call", msg).await;
+            let feedback = format!(
+                "Tool call rejected before execution: {msg}. Correct the call using the \
+                 advertised tool schema; do not repeat the same invalid arguments."
+            );
+            self.add_model_feedback(feedback, "[invalid-call] sent validation feedback")
+                .await?;
         }
         result
     }
@@ -156,41 +154,62 @@ impl<M: Model + 'static> ReactLoop<M> {
         shutdown_rx: &mut mpsc::Receiver<()>,
         tool_filter: Option<&[String]>,
     ) -> Result<LoopDecision, ReactError> {
-        match TextToolParser::parse(content) {
-            Ok(calls) => {
-                if calls.is_empty() {
-                    return self.check_completion(content);
-                }
+        // A reply cut off inside a tool call must not be "repaired" by the lenient parser and
+        // executed with partial arguments: run only the complete calls before it.
+        let verdict = self.output_guard.last().clone();
+        let cut = (verdict != OutputVerdict::Complete)
+            .then(|| TextToolParser::split_unclosed(content))
+            .flatten();
+        let complete = cut.as_ref().map_or(content, |(done, _)| *done);
 
-                let validated = match tool_filter {
-                    Some(names) => {
-                        let specs = self.tools.filtered_specs(names);
-                        TextToolParser::validate_against_specs(&calls, &specs)
-                            .map_err(|e| ReactError::Tool(format!("text tool call failed: {e}")))?
-                    }
-                    None => TextToolParser::validate(&calls, &self.tools)
-                        .map_err(|e| ReactError::Tool(format!("text tool call failed: {e}")))?,
-                };
-
-                for (i, call) in validated.into_iter().enumerate() {
-                    let tool_call = ToolCall {
-                        id: format!("text-call-{}-{}", self.iteration, i),
-                        name: call.name,
-                        args: call.args,
-                        status: ToolCallStatus::Pending,
-                    };
-                    let result = self.execute_tool_or_error(tool_call, shutdown_rx).await?;
-                    self.record_tool_result(result).await?;
-                }
-                Ok(LoopDecision::Continue)
+        let mut calls = match TextToolParser::parse(complete) {
+            Ok(calls) => calls,
+            Err(TextToolError::NoToolCalls) => Vec::new(),
+            Err(e) => return Err(ReactError::Tool(format!("text tool call failed: {e}"))),
+        };
+        for call in &mut calls {
+            if self.config.fallback.normalize_tool_calls {
+                self.tools.canonicalize(&mut call.name, &mut call.args);
             }
-            Err(TextToolError::NoToolCalls) => self.check_completion(content),
-            Err(e) => Err(ReactError::Tool(format!("text tool call failed: {e}"))),
         }
-    }
+        if !calls.is_empty() {
+            let validated = match tool_filter {
+                Some(names) => {
+                    let specs = self.tools.filtered_specs(names);
+                    TextToolParser::validate_against_specs(&calls, &specs)
+                        .map_err(|e| ReactError::Tool(format!("text tool call failed: {e}")))?
+                }
+                None => TextToolParser::validate(&calls, &self.tools)
+                    .map_err(|e| ReactError::Tool(format!("text tool call failed: {e}")))?,
+            };
 
-    /// A reply without tool calls is final unless it was truncated.
-    pub(super) fn check_completion(&self, content: &str) -> Result<LoopDecision, ReactError> {
-        Ok(self.decide_without_tools(content.to_string()))
+            for (i, call) in validated.into_iter().enumerate() {
+                let tool_call = ToolCall {
+                    id: format!("text-call-{}-{}", self.iteration, i),
+                    name: call.name,
+                    args: call.args,
+                    status: ToolCallStatus::Pending,
+                };
+                let result = self.execute_tool_or_error(tool_call, shutdown_rx).await?;
+                self.record_tool_result(result).await?;
+            }
+        }
+
+        if let Some((_, name)) = cut {
+            if let OutputVerdict::Stop(reason) = &verdict {
+                return Err(ReactError::Stopped {
+                    reason: reason.clone(),
+                });
+            }
+            let name = name.unwrap_or_else(|| "tool".to_string());
+            let notice = self.truncation_notice(&verdict, CutOff::ToolCall(&name));
+            self.add_model_feedback(notice, "[output-limit] rejected a cut-off tool call")
+                .await?;
+            return Ok(LoopDecision::Continue);
+        }
+        if calls.is_empty() {
+            return self.finish_without_tools(content, &verdict).await;
+        }
+        continue_unless_stopped(&verdict)
     }
 }

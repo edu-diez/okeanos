@@ -4,15 +4,17 @@ pub(crate) async fn run_interactive(
     cli: &Cli,
     config: &Config,
     prompt: Option<String>,
+    startup_warning: Option<String>,
 ) -> anyhow::Result<()> {
     #[cfg(feature = "tui")]
     {
-        run_interactive_tui(cli, config, prompt).await
+        run_interactive_tui(cli, config, prompt, startup_warning).await
     }
     #[cfg(not(feature = "tui"))]
     {
         let _ = apply_cli_overrides(cli, config)?;
         let _ = prompt;
+        let _ = startup_warning;
         Err::<(), anyhow::Error>(
             okeanos::HarnessError::UnsupportedMode(
                 "interactive TUI (compile with --features tui)".into(),
@@ -28,11 +30,18 @@ pub(crate) async fn run_interactive_tui(
     cli: &Cli,
     config: &Config,
     prompt: Option<String>,
+    startup_warning: Option<String>,
 ) -> anyhow::Result<()> {
     use okeanos::ui::ThemeVariant;
 
     // Apply CLI overrides to config
-    let (model_name, model_capabilities, generation_params) = apply_cli_overrides(cli, config)?;
+    let (model_name, model_capabilities, generation_params) = if startup_warning.is_some() {
+        let caps = config.to_model_capabilities(None);
+        let params = caps.default_generation_params();
+        ("unavailable-model".to_string(), caps, params)
+    } else {
+        apply_cli_overrides(cli, config)?
+    };
 
     // Determine project root (CWD or --root)
     let project_root = cli
@@ -130,67 +139,41 @@ pub(crate) async fn run_interactive_tui(
         None
     };
 
-    // Determine model tier from capabilities
-    let model_tier = model_capabilities.tier;
-
-    // Determine context cap from config or capabilities
-    let context_cap = config
-        .context
-        .as_ref()
-        .and_then(|c| c.cap)
-        .unwrap_or(model_capabilities.max_context)
-        .max(1);
-
-    let model = build_active_model(config, &model_name, &model_capabilities);
+    let model = interactive_startup_model(
+        config,
+        &model_name,
+        &model_capabilities,
+        startup_warning.is_some(),
+    );
 
     // Check provider configuration status for welcome screen
-    let provider_configured = config
-        .provider
-        .as_ref()
-        .is_some_and(|p| p.api_key.as_ref().is_some_and(|k| !k.is_empty()));
+    let provider_configured = !okeanos::ui::components::ModelSource::from_config(config).is_empty();
     let configured_model = config.model.as_ref().and_then(|m| m.name.clone());
-
-    // Build conversation with system prompt and context cap
-    let memory_cfg = MemoryConfig::from_section(config.memory.as_ref());
-    let project_ctx = ProjectContext::load(
-        &project_root,
-        &cwd,
-        user_config_dir().as_deref(),
-        model_tier,
-        &memory_cfg,
-    );
-    let (system_prompt, prompt_components) = build_system_prompt_with_context_components(
-        model_tier,
-        config.model.as_ref().and_then(|m| m.skills_dir.as_deref()),
-        &project_ctx,
-    )
-    .context("failed to build system prompt")?;
 
     // Create cost tracker (always on; `[cost]` only adds limits)
     let cost_tracker = build_cost_tracker(config, &model_name, &model_capabilities);
 
-    // Extract edit_format before model_capabilities is moved into Conversation
-    let edit_format = model_capabilities.edit_format;
-
-    let mut conversation = Conversation::with_system_prompt_components(
-        system_prompt,
-        context_cap,
+    let mut model_tools = InteractiveModelTools {
+        todos: restored_todos,
+        names: Vec::new(),
+    };
+    let settings = interactive_model_settings(
+        config,
         model_capabilities,
-        prompt_components,
-    );
-
-    restore_messages(&mut conversation, restored_messages);
-
-    // Create tool registry with tier-appropriate tools (using restored todo list)
-    let todo_list = restored_todos;
-    let mut tools = okeanos::tool::builtin_registry(model_tier, edit_format, &todo_list);
-
-    register_memory_tool(&mut tools, &memory_cfg, model_tier, &project_root);
-    register_skill_tool(
-        &mut tools,
-        config.model.as_ref().and_then(|m| m.skills_dir.as_deref()),
+        generation_params,
         &project_root,
-    );
+        &cwd,
+        &model_tools.todos,
+    )?;
+    let okeanos::harness::react::ProviderModelSettings {
+        mut conversation,
+        tools,
+        generation_params,
+    } = settings;
+    #[cfg(feature = "mcp")]
+    let mut tools = tools;
+    restore_messages(&mut conversation, restored_messages);
+    model_tools.names = tools.names();
 
     // Initialize MCP client and register discovered tools (feature-gated)
     #[cfg(feature = "mcp")]
@@ -228,6 +211,7 @@ pub(crate) async fn run_interactive_tui(
             .unwrap_or(50),
         max_elapsed_sec: config.context.as_ref().and_then(|c| c.max_elapsed_sec),
         generation_params,
+        fallback: config.react_fallback_config(),
         ..Default::default()
     };
 
@@ -276,6 +260,16 @@ pub(crate) async fn run_interactive_tui(
             .unwrap_or_default()
     }));
     tui_app.set_config_status(provider_configured, configured_model);
+    let skip_welcome = !initial_prompt.is_empty() || cli.resume.is_some();
+    if skip_welcome {
+        tui_app.welcome_screen.hide();
+    } else if let Some(user_dir) = okeanos::context::memory::user_config_dir() {
+        if let Err(error) = tui_app.welcome_screen.prepare_startup(&user_dir, false) {
+            tracing::warn!(%error, "Could not save welcome state; the introduction may appear again");
+        }
+    } else {
+        tracing::warn!("Could not find the user config directory to save welcome state");
+    }
 
     // Get the approval receiver from the TUI app for the ReAct loop
     let approval_rx = tui_app
@@ -346,9 +340,214 @@ pub(crate) async fn run_interactive_tui(
         loop_,
         composer_rx,
         session_manager,
-        initial_prompt,
+        (initial_prompt, startup_warning),
+        model_tools,
     )
     .await
+}
+
+#[cfg(feature = "tui")]
+struct InteractiveModelTools {
+    todos: TodoList,
+    names: Vec<String>,
+}
+
+#[cfg(feature = "tui")]
+fn interactive_model_settings(
+    config: &Config,
+    caps: ModelCapabilities,
+    generation_params: GenerationParams,
+    project_root: &std::path::Path,
+    cwd: &std::path::Path,
+    todos: &TodoList,
+) -> anyhow::Result<okeanos::harness::react::ProviderModelSettings> {
+    let memory_cfg = MemoryConfig::from_section(config.memory.as_ref());
+    let resource_tier = caps.resource_tier();
+    let skills_dir = config.model.as_ref().and_then(|m| m.skills_dir.as_deref());
+    let project_ctx = ProjectContext::load(
+        project_root,
+        cwd,
+        user_config_dir().as_deref(),
+        resource_tier,
+        &memory_cfg,
+    );
+    let (prompt, components) =
+        build_system_prompt_with_context_components(caps.tier, skills_dir, &project_ctx)
+            .context("failed to build system prompt")?;
+    let context_cap = config
+        .context
+        .as_ref()
+        .and_then(|c| c.cap)
+        .unwrap_or(caps.max_context)
+        .max(1);
+    let mut tools =
+        okeanos::tool::builtin_registry(caps.tier, caps.max_context, caps.edit_format, todos);
+    register_memory_tool(&mut tools, &memory_cfg, resource_tier, project_root);
+    register_skill_tool(&mut tools, skills_dir, project_root);
+    Ok(okeanos::harness::react::ProviderModelSettings {
+        conversation: Conversation::with_system_prompt_components(
+            prompt,
+            context_cap,
+            caps,
+            components,
+        ),
+        tools,
+        generation_params,
+    })
+}
+
+#[cfg(feature = "tui")]
+fn interactive_startup_model(
+    config: &Config,
+    name: &str,
+    caps: &ModelCapabilities,
+    recovering: bool,
+) -> Arc<ActiveModel> {
+    if recovering {
+        Arc::new(ActiveModel::Unavailable(caps.clone()))
+    } else {
+        build_active_model(config, name, caps)
+    }
+}
+
+#[cfg(all(test, feature = "tui"))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn recovery_never_builds_a_provider_with_guessed_capabilities() {
+        let config = Config {
+            provider: Some(okeanos::config::ProviderSection {
+                base_url: Some("https://example.invalid/v1".into()),
+                api_key: Some("test-key".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let caps = ModelCapabilities::default();
+        let normal = interactive_startup_model(&config, "some-model", &caps, false);
+        assert!(!normal.is_mock());
+        assert!(!normal.is_unavailable());
+        let recovery = interactive_startup_model(&config, "unavailable-model", &caps, true);
+        assert!(recovery.is_unavailable());
+        let params = GenerationParams::default();
+        assert!(matches!(
+            recovery.complete(&[], &params, None).await,
+            Err(ModelError::MissingCapability(_))
+        ));
+        assert!(matches!(
+            recovery.stream(&[], &params, None).await,
+            Err(ModelError::MissingCapability(_))
+        ));
+    }
+
+    #[test]
+    fn saved_provider_uses_restart_settings_before_the_first_prompt() {
+        use clap::Parser;
+        use okeanos::events::Event;
+        use okeanos::model::ModelTier;
+
+        let cli = Cli::parse_from(["okeanos"]);
+        let config = Config {
+            model: Some(okeanos::config::ModelSection {
+                name: Some("fixture-chat".into()),
+                ..Default::default()
+            }),
+            provider: Some(okeanos::config::ProviderSection {
+                base_url: Some("https://example.invalid/v1".into()),
+                api_key: Some("test-key".into()),
+                ..Default::default()
+            }),
+            models: [(
+                "fixture-chat".into(),
+                okeanos::config::ModelOverride {
+                    max_context: Some(64_000),
+                    max_output: Some(8192),
+                    tool_calling: Some(true),
+                    ..Default::default()
+                },
+            )]
+            .into(),
+            ..Default::default()
+        };
+        let cwd = std::env::current_dir().unwrap();
+        let todos = TodoList::new();
+        let todo = todos.add("keep this todo".into());
+        let initial = Config::default().to_model_capabilities(None);
+        let mut state = interactive_model_settings(
+            &Config::default(),
+            initial.clone(),
+            initial.default_generation_params(),
+            &cwd,
+            &cwd,
+            &todos,
+        )
+        .unwrap();
+        assert_eq!(state.conversation.tier(), ModelTier::Frontier);
+        state
+            .conversation
+            .add_user_message("keep this history".into())
+            .unwrap();
+        let mut model_tools = InteractiveModelTools {
+            names: state.tools.names(),
+            todos,
+        };
+        let (tx, mut events) = tokio::sync::broadcast::channel(8);
+        let mut loop_ = ReactLoop::new(
+            Arc::new(ActiveModel::Unavailable(initial)),
+            state.conversation,
+            state.tools,
+            ReactConfig {
+                generation_params: state.generation_params,
+                ..Default::default()
+            },
+            tx,
+        )
+        .with_project_root(cwd.clone())
+        .with_agent_registry(Arc::new(
+            config
+                .load_agent_registry(Arc::new(ToolRegistry::new()))
+                .unwrap(),
+        ));
+
+        let (name, caps, params) = apply_cli_overrides(&cli, &config).unwrap();
+        assert_eq!(caps.tier, ModelTier::Mid);
+        let expected =
+            interactive_model_settings(&config, caps, params, &cwd, &cwd, &model_tools.todos)
+                .unwrap();
+        apply_saved_provider(&cli, &config, &mut loop_, &mut model_tools).unwrap();
+
+        let Event::Status(status) = events.try_recv().unwrap() else {
+            panic!("provider reload must emit updated status before any prompt");
+        };
+        assert_eq!(status.model, name);
+        assert_eq!(status.tier, Some(ModelTier::Mid));
+        assert_eq!(
+            status.tier_source,
+            Some(okeanos::events::ModelTierSource::Classifier)
+        );
+        assert_eq!(status.context.unwrap().cap_tokens, 64_000);
+        assert_eq!(
+            loop_.conversation().system_prompt(),
+            expected.conversation.system_prompt()
+        );
+        assert_eq!(
+            loop_.config().generation_params.max_tokens,
+            expected.generation_params.max_tokens
+        );
+        assert_eq!(
+            loop_.config().generation_params.temperature,
+            expected.generation_params.temperature
+        );
+        assert_eq!(
+            loop_.conversation().messages()[0].content,
+            "keep this history"
+        );
+        assert_eq!(model_tools.todos.get(&todo.id).unwrap().title, todo.title);
+        assert_eq!(model_tools.names, expected.tools.names());
+        assert!(loop_.tools().has("agent"));
+        assert!(loop_.tools().has("todo"));
+    }
 }
 
 /// Run the TUI and ReAct loop in a single task.
@@ -357,13 +556,14 @@ pub(crate) async fn run_interactive_tui(
 /// between frames), so tokens stream in, approvals can be answered and Esc/Ctrl+C can
 /// cancel. `initial_prompt` is submitted first, like a typed prompt.
 #[cfg(feature = "tui")]
-pub(crate) async fn run_tui_and_loop(
+async fn run_tui_and_loop(
     cli: &Cli,
     mut tui_app: okeanos::ui::TerminalApp,
     mut loop_: okeanos::harness::react::ReactLoop<ActiveModel>,
     mut composer_rx: tokio::sync::mpsc::Receiver<String>,
     session_manager: std::sync::Arc<tokio::sync::Mutex<okeanos::session::log::SessionManager>>,
-    initial_prompt: Option<String>,
+    (initial_prompt, startup_warning): (Option<String>, Option<String>),
+    mut model_tools: InteractiveModelTools,
 ) -> anyhow::Result<()> {
     // Set up signal handling for graceful shutdown
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::mpsc::channel(1);
@@ -387,6 +587,17 @@ pub(crate) async fn run_tui_and_loop(
     // The session log gets its own subscriber, so the UI draining its events doesn't
     // starve it.
     let mut log_rx = tui_app.event_sender().subscribe();
+    if let Some(warning) = startup_warning {
+        tui_app.welcome_screen.hide();
+        tui_app
+            .emit_log(okeanos::events::LogLevel::Warn, warning)
+            .await;
+        if tui_app.provider_configured {
+            tui_app.open_model_picker().await;
+        } else {
+            tui_app.open_config_modal();
+        }
+    }
     loop_.emit_status().await;
     let mut pending_prompt = initial_prompt;
 
@@ -406,7 +617,7 @@ pub(crate) async fn run_tui_and_loop(
 
         // A provider was just saved in the configuration modal: switch to it.
         if tui_app.take_provider_reload() {
-            reload_provider(cli, &mut loop_, &mut tui_app).await;
+            reload_provider(cli, &mut loop_, &mut tui_app, &mut model_tools).await;
         }
 
         // A model was picked with `/model`: switch to it.
@@ -665,8 +876,21 @@ async fn run_turn(
 
     // Without a provider the loop would answer from the offline mock model. Send the
     // user to the setup instead of pretending the task ran.
-    if loop_.model().is_mock() && std::env::var_os("OKEANOS_REPLAY_SESSION").is_none() {
+    if loop_.model().is_unavailable()
+        || (loop_.model().is_mock() && std::env::var_os("OKEANOS_REPLAY_SESSION").is_none())
+    {
         tui_app.input_composer.paste(&user_prompt);
+        if tui_app.provider_configured {
+            tui_app
+                .emit_log(
+                    LogLevel::Warn,
+                    "No usable model is selected. Choose one with /model or save a new default with /provider."
+                        .to_string(),
+                )
+                .await;
+            tui_app.open_model_picker().await;
+            return Ok(());
+        }
         tui_app
             .emit_log(
                 LogLevel::Warn,
@@ -732,52 +956,62 @@ async fn reload_provider(
     cli: &Cli,
     loop_: &mut okeanos::harness::react::ReactLoop<ActiveModel>,
     tui_app: &mut okeanos::ui::TerminalApp,
+    model_tools: &mut InteractiveModelTools,
 ) {
     use okeanos::events::LogLevel;
 
-    let loaded = Config::load_raw(cli.root.as_deref()).and_then(|c| c.validate().map(|()| c));
-    let (level, message) = match loaded {
-        Err(e) => (
-            LogLevel::Error,
-            format!("Saved, but the configuration did not reload: {e}"),
-        ),
-        Ok(config) => {
-            let (name, caps, _) = match apply_cli_overrides(cli, &config) {
-                Ok(values) => values,
-                Err(error) => {
-                    tui_app.emit_log(LogLevel::Error, error.to_string()).await;
-                    return;
-                }
-            };
-            let model = build_active_model(&config, &name, &caps);
-            if model.is_mock() {
-                (
-                    LogLevel::Error,
-                    "Saved, but the configuration has no usable provider (is an API key set?)."
-                        .to_string(),
-                )
-            } else {
-                let reasoning_reset = loop_.set_model(model);
-                tui_app.set_current_model(&name);
-                tui_app.set_reasoning_options(
-                    &name,
-                    loop_.reasoning_levels(),
-                    loop_.reasoning_level().map(|level| level.to_string()),
-                );
-                if reasoning_reset {
-                    tui_app
-                        .emit_log(
-                            LogLevel::Info,
-                            "Thinking reset to default because the new model does not support the selected level."
-                                .to_string(),
-                        )
-                        .await;
-                }
-                (LogLevel::Info, format!("Now using {name}."))
-            }
+    let result = (|| {
+        let config = Config::load_raw(cli.root.as_deref())?;
+        config.validate()?;
+        apply_saved_provider(cli, &config, loop_, model_tools)
+    })();
+    match result {
+        Ok(name) => {
+            tui_app.set_current_model(&name);
+            tui_app.set_reasoning_options(
+                &name,
+                loop_.reasoning_levels(),
+                loop_.reasoning_level().map(|level| level.to_string()),
+            );
+            tui_app
+                .emit_log(LogLevel::Info, format!("Now using {name}."))
+                .await;
         }
-    };
-    tui_app.emit_log(level, message).await;
+        Err(error) => {
+            tui_app
+                .emit_log(
+                    LogLevel::Error,
+                    format!("Saved, but the provider did not reload: {error:#}"),
+                )
+                .await;
+        }
+    }
+}
+
+#[cfg(feature = "tui")]
+fn apply_saved_provider(
+    cli: &Cli,
+    config: &Config,
+    loop_: &mut ReactLoop<ActiveModel>,
+    model_tools: &mut InteractiveModelTools,
+) -> anyhow::Result<String> {
+    let (name, caps, params) = apply_cli_overrides(cli, config)?;
+    let missing = config.missing_required_model_capabilities(&name);
+    anyhow::ensure!(
+        missing.is_empty(),
+        "model '{name}' is missing {}",
+        missing.join(" and ")
+    );
+    let model = build_active_model(config, &name, &caps);
+    anyhow::ensure!(!model.is_mock(), "no usable provider (is an API key set?)");
+    let cwd = std::env::current_dir().context("failed to get CWD")?;
+    let root = loop_
+        .project_root()
+        .map_or(cwd.as_path(), |path| path.as_path());
+    let settings =
+        interactive_model_settings(config, caps, params, root, &cwd, &model_tools.todos)?;
+    loop_.reload_provider_model(model, settings, config, &name, &mut model_tools.names);
+    Ok(name)
 }
 
 /// Switch the running loop to `name` (`model` or `<provider>/<model>`) picked with `/model`.
@@ -834,6 +1068,7 @@ async fn switch_model(
                 loop_.reasoning_levels(),
                 loop_.reasoning_level().map(|level| level.to_string()),
             );
+            tui_app.offer_reasoning_picker();
             if reasoning_reset {
                 tui_app
                     .emit_log(

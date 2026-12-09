@@ -1,8 +1,8 @@
 //! Command palette component — centered overlay per tui-design.md §5.7.
 //!
-//! Lists `/undo`, `/redo`, `/help`, `/approve`, `/deny`, `/todos`, `/logs`.
-//! Prefix/fuzzy match as you type; Esc closes; Enter runs.
+//! Lists built-in commands and hosts the session permission-mode picker.
 
+use crate::harness::PermissionMode;
 use crate::ui::theme::{SemanticRole, Theme};
 use ratatui::{
     buffer::Buffer,
@@ -20,8 +20,9 @@ pub enum CommandAction {
     Help,
     Undo,
     Redo,
-    Approve,
-    Deny,
+    Permissions,
+    SetPermissionMode(PermissionMode),
+    Sidebar,
     Todos,
     Logs,
     Compact,
@@ -41,8 +42,9 @@ impl CommandAction {
             CommandAction::Help => "/help",
             CommandAction::Undo => "/undo",
             CommandAction::Redo => "/redo",
-            CommandAction::Approve => "/approve",
-            CommandAction::Deny => "/deny",
+            CommandAction::Permissions => "/permissions",
+            CommandAction::SetPermissionMode(mode) => mode.as_str(),
+            CommandAction::Sidebar => "/sidebar",
             CommandAction::Todos => "/todos",
             CommandAction::Logs => "/logs",
             CommandAction::Compact => "/compact",
@@ -62,12 +64,18 @@ impl CommandAction {
             CommandAction::Help => "Show help",
             CommandAction::Undo => "Undo last action",
             CommandAction::Redo => "Redo last undone action",
-            CommandAction::Approve => "Approve pending tool call",
-            CommandAction::Deny => "Deny pending tool call",
+            CommandAction::Permissions => "Choose this session's permission mode",
+            CommandAction::SetPermissionMode(mode) => match mode {
+                PermissionMode::Default => "Ask before privileged tools",
+                PermissionMode::AcceptEdits => "Auto-approve file writes",
+                PermissionMode::Plan => "Read-only; honor process/network allow rules",
+                PermissionMode::Yolo => "Auto-approve except for ask/deny rules",
+            },
+            CommandAction::Sidebar => "Show or hide the sidebar",
             CommandAction::Todos => "Show/hide todo panel",
             CommandAction::Logs => "Show/hide log panel",
             CommandAction::Compact => "Compact context (summarize history)",
-            CommandAction::Context => "Show estimated model context usage",
+            CommandAction::Context => "Show context usage breakdown",
             CommandAction::Mcp => "Show enabled MCP servers and available tools",
             CommandAction::Rotate => "Rotate session log (start new segment)",
             CommandAction::Provider => "Add or change a provider (setup)",
@@ -93,8 +101,8 @@ impl CommandAction {
             CommandAction::Help,
             CommandAction::Undo,
             CommandAction::Redo,
-            CommandAction::Approve,
-            CommandAction::Deny,
+            CommandAction::Permissions,
+            CommandAction::Sidebar,
             CommandAction::Todos,
             CommandAction::Logs,
             CommandAction::Compact,
@@ -116,6 +124,7 @@ pub struct CommandPalette {
     theme: Arc<Theme>,
     reduced_motion: bool,
     visible: bool,
+    current_permission: Option<PermissionMode>,
     on_execute: Option<Box<dyn FnMut(CommandAction) + Send + Sync>>,
     /// Palette panel and list rects/offset from the last render, for mouse hit-testing.
     panel_area: Cell<RRect>,
@@ -134,6 +143,7 @@ impl CommandPalette {
             theme,
             reduced_motion,
             visible: false,
+            current_permission: None,
             on_execute: None,
             panel_area: Cell::new(RRect::default()),
             list_area: Cell::new(RRect::default()),
@@ -202,14 +212,42 @@ impl CommandPalette {
     /// Show the command palette.
     pub fn show(&mut self) {
         self.visible = true;
+        self.current_permission = None;
         self.query.clear();
         self.filtered = CommandAction::all();
         self.list_state.select(Some(0));
     }
 
+    /// Show the permission modes with the active mode selected.
+    pub fn show_permissions(&mut self, current: PermissionMode) {
+        self.visible = true;
+        self.current_permission = Some(current);
+        self.query.clear();
+        self.filtered = [
+            PermissionMode::Default,
+            PermissionMode::AcceptEdits,
+            PermissionMode::Plan,
+            PermissionMode::Yolo,
+        ]
+        .map(CommandAction::SetPermissionMode)
+        .to_vec();
+        self.list_state.select(
+            self.filtered
+                .iter()
+                .position(|action| *action == CommandAction::SetPermissionMode(current)),
+        );
+        self.panel_area.set(RRect::default());
+        self.list_area.set(RRect::default());
+    }
+
+    pub fn is_selecting_permissions(&self) -> bool {
+        self.current_permission.is_some()
+    }
+
     /// Hide the command palette.
     pub fn hide(&mut self) {
         self.visible = false;
+        self.current_permission = None;
         self.query.clear();
         self.filtered = CommandAction::all();
         self.list_state.select(None);
@@ -238,6 +276,13 @@ impl CommandPalette {
         use crossterm::event::{KeyCode, KeyModifiers};
 
         match key.code {
+            KeyCode::Char('c')
+                if self.is_selecting_permissions()
+                    && key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                self.hide();
+                true
+            }
             KeyCode::Esc => {
                 self.hide();
                 true
@@ -254,6 +299,7 @@ impl CommandPalette {
                 self.select_prev();
                 true
             }
+            _ if self.is_selecting_permissions() => true,
             KeyCode::Char(c) => {
                 self.query.push(c);
                 self.filter();
@@ -331,18 +377,32 @@ impl CommandPalette {
             return;
         }
 
-        Clear.render(area, buf);
-
+        let picking_permissions = self.is_selecting_permissions();
         // Palette dimensions
         let palette_width = (area.width as f32 * 0.8).clamp(50.0, 80.0) as u16;
-        let item_height = (self.filtered.len() as u16 + 3).min(15); // max 15 items
-        let palette_height = item_height + 4; // border + padding
+        let palette_height = if picking_permissions {
+            self.filtered.len() as u16 + 3
+        } else {
+            (self.filtered.len() as u16 + 3).min(15) + 4
+        };
 
         let palette_area = centered_rect(palette_width, palette_height, area);
+        Clear.render(
+            if picking_permissions {
+                palette_area
+            } else {
+                area
+            },
+            buf,
+        );
 
         // Background block
         let block = Block::default()
-            .title(" Commands ")
+            .title(if picking_permissions {
+                " Permission mode "
+            } else {
+                " Commands "
+            })
             .borders(Borders::ALL)
             .border_style(
                 self.theme
@@ -374,20 +434,27 @@ impl CommandPalette {
             .split(inner);
 
         // Query input line
-        let query_line = Line::from(vec![
-            Span::styled(
-                "> ",
-                self.theme
-                    .style(SemanticRole::Tool)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(&self.query, self.theme.style(SemanticRole::CanvasFg)),
-            if self.filtered.is_empty() {
-                Span::styled(" (no matches)", self.theme.style(SemanticRole::CanvasMuted))
-            } else {
-                Span::raw("")
-            },
-        ]);
+        let query_line = if picking_permissions {
+            Line::from(Span::styled(
+                "↑/↓ choose · Enter set · Esc cancel",
+                self.theme.style(SemanticRole::CanvasMuted),
+            ))
+        } else {
+            Line::from(vec![
+                Span::styled(
+                    "> ",
+                    self.theme
+                        .style(SemanticRole::Tool)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(&self.query, self.theme.style(SemanticRole::CanvasFg)),
+                if self.filtered.is_empty() {
+                    Span::styled(" (no matches)", self.theme.style(SemanticRole::CanvasMuted))
+                } else {
+                    Span::raw("")
+                },
+            ])
+        };
         Paragraph::new(query_line)
             .alignment(Alignment::Left)
             .render(layout[0], buf);
@@ -400,7 +467,7 @@ impl CommandPalette {
                 .enumerate()
                 .map(|(idx, action)| {
                     let is_selected = self.list_state.selected() == Some(idx);
-                    self.render_command_item(idx, action, is_selected)
+                    self.render_command_item(action, is_selected)
                 })
                 .collect();
 
@@ -441,32 +508,26 @@ impl CommandPalette {
     }
 
     /// Render a single command item.
-    fn render_command_item(
-        &self,
-        _idx: usize,
-        action: &CommandAction,
-        is_selected: bool,
-    ) -> ListItem<'_> {
+    fn render_command_item(&self, action: &CommandAction, is_selected: bool) -> ListItem<'_> {
         let cmd = action.command().to_string();
         let desc = action.description().to_string();
 
-        let (cmd_style, desc_style) = if is_selected {
-            (
-                self.theme
-                    .style(SemanticRole::CanvasFg)
-                    .add_modifier(Modifier::BOLD),
-                self.theme.style(SemanticRole::CanvasMuted),
-            )
+        let cmd_style = if *action == CommandAction::SetPermissionMode(PermissionMode::Yolo) {
+            self.theme.style(SemanticRole::Error)
+        } else if is_selected {
+            self.theme
+                .style(SemanticRole::CanvasFg)
+                .add_modifier(Modifier::BOLD)
         } else {
-            (
-                self.theme.style(SemanticRole::Tool),
-                self.theme.style(SemanticRole::CanvasMuted),
-            )
+            self.theme.style(SemanticRole::Tool)
         };
-
+        let desc_style = self.theme.style(SemanticRole::CanvasMuted);
+        let current = self
+            .current_permission
+            .is_some_and(|mode| *action == CommandAction::SetPermissionMode(mode));
         let line = Line::from(vec![
             Span::styled(cmd, cmd_style),
-            Span::raw("  "),
+            Span::styled(if current { " (current)  " } else { "  " }, desc_style),
             Span::styled(desc, desc_style),
         ]);
 
@@ -490,6 +551,7 @@ impl Default for CommandPalette {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use std::sync::Arc;
 
     fn test_theme() -> Arc<Theme> {
@@ -501,7 +563,77 @@ mod tests {
         let palette = CommandPalette::new(test_theme());
         assert!(!palette.is_visible());
         assert_eq!(palette.query(), "");
-        assert_eq!(palette.filtered.len(), 14);
+    }
+
+    #[test]
+    fn permissions_replaces_approval_shortcuts_in_palette_and_composer() {
+        let mut palette = CommandPalette::new(test_theme());
+        palette.show();
+        for command in ["/permissions", "/approve", "/deny"] {
+            let expected = (command == "/permissions").then_some(CommandAction::Permissions);
+            assert_eq!(CommandAction::parse(command), expected);
+            palette.query = command.into();
+            palette.filter();
+            assert_eq!(palette.filtered.first(), expected.as_ref());
+        }
+    }
+
+    #[test]
+    fn permission_picker_starts_at_current_mode_and_only_commits_on_confirmation() {
+        let mut palette = CommandPalette::new(test_theme());
+        let (tx, rx) = std::sync::mpsc::channel();
+        palette.on_execute(move |action| tx.send(action).unwrap());
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+
+        // Opening from the palette dispatches a request to show the modes, not a mode change.
+        palette.show();
+        for ch in "permissions".chars() {
+            palette.handle_key(key(KeyCode::Char(ch)));
+        }
+        palette.handle_key(key(KeyCode::Enter));
+        assert_eq!(rx.try_recv().unwrap(), CommandAction::Permissions);
+
+        palette.show_permissions(PermissionMode::Plan);
+        palette.handle_key(key(KeyCode::Down));
+        assert!(rx.try_recv().is_err());
+        palette.handle_key(key(KeyCode::Esc));
+        assert!(!palette.is_visible());
+        assert!(rx.try_recv().is_err());
+
+        palette.show_permissions(PermissionMode::Plan);
+        palette.handle_key(key(KeyCode::Down));
+        palette.handle_key(key(KeyCode::Enter));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            CommandAction::SetPermissionMode(PermissionMode::Yolo)
+        );
+        assert!(!palette.is_visible());
+    }
+
+    #[test]
+    fn permission_picker_marks_current_mode_and_accepts_mouse_selection() {
+        let mut palette = CommandPalette::new(test_theme());
+        let (tx, rx) = std::sync::mpsc::channel();
+        palette.on_execute(move |action| tx.send(action).unwrap());
+        for (width, height) in [(80, 24), (120, 40)] {
+            palette.show_permissions(PermissionMode::Yolo);
+            let area = RRect::new(0, 0, width, height);
+            let mut buffer = Buffer::empty(area);
+            palette.render(area, &mut buffer);
+            let output: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
+            assert!(output.contains("default  Ask before privileged tools"));
+            assert!(output.contains("accept-edits  Auto-approve file writes"));
+            assert!(output.contains("plan  Read-only"));
+            assert!(output.contains("yolo (current)  Auto-approve except for ask/deny rules"));
+
+            let list = palette.list_area.get();
+            palette.handle_mouse(click(list.x + 2, list.y));
+            assert_eq!(
+                rx.try_recv().unwrap(),
+                CommandAction::SetPermissionMode(PermissionMode::Default)
+            );
+            assert!(!palette.is_visible());
+        }
     }
 
     #[test]
@@ -511,6 +643,15 @@ mod tests {
             Some(CommandAction::Thinking)
         );
         assert_eq!(CommandAction::Thinking.command(), "/thinking");
+    }
+
+    #[test]
+    fn sidebar_command_is_available_from_palette_and_composer() {
+        assert_eq!(
+            CommandAction::parse("/sidebar"),
+            Some(CommandAction::Sidebar)
+        );
+        assert_eq!(CommandAction::Sidebar.command(), "/sidebar");
     }
 
     #[test]
@@ -587,8 +728,6 @@ mod tests {
         assert_eq!(CommandAction::Help.command(), "/help");
         assert_eq!(CommandAction::Undo.command(), "/undo");
         assert_eq!(CommandAction::Redo.command(), "/redo");
-        assert_eq!(CommandAction::Approve.command(), "/approve");
-        assert_eq!(CommandAction::Deny.command(), "/deny");
         assert_eq!(CommandAction::Todos.command(), "/todos");
         assert_eq!(CommandAction::Logs.command(), "/logs");
         assert_eq!(CommandAction::Compact.command(), "/compact");

@@ -41,6 +41,7 @@ mod config;
 mod dispatch;
 mod error;
 mod model_call;
+mod output_limit;
 mod parallel;
 mod prompt;
 mod reasoning;
@@ -57,6 +58,7 @@ use model_call::CallTiming;
 use prompt::tool_overhead_tokens;
 pub use reasoning::ReasoningControl;
 use recording::{current_timestamp, tool_result_from_exec};
+pub use setup::ProviderModelSettings;
 use stall::{StallDetector, Verdict};
 
 /// Result of a single ReAct iteration.
@@ -146,6 +148,8 @@ pub struct ReactLoop<M: Model> {
     recovery: recovery::Recovery,
     /// Whether the last model response was cut off by the output token limit.
     last_truncated: bool,
+    /// Recovery state for cut-off and empty replies.
+    output_guard: output_limit::OutputGuard,
     /// Provider-reported prompt/completion tokens summed over the loop's calls.
     tokens_in_total: u64,
     /// Prompt tokens served from the provider cache over the loop's calls.
@@ -298,6 +302,7 @@ impl<M: Model + 'static> ReactLoop<M> {
 
         // Take initial snapshot
         self.take_snapshot("Session start").await?;
+        self.output_guard.reset_turn();
         self.begin_recovery_turn().await;
 
         // Set up cross-platform signal handling for Ctrl-C / SIGINT
@@ -462,6 +467,7 @@ impl<M: Model + 'static> ReactLoop<M> {
         self.iteration = 0;
         self.start_time = Instant::now();
         self.stall.reset();
+        self.output_guard.reset_turn();
         self.begin_recovery_turn().await;
 
         let mut shutdown_rx = shutdown_rx;
@@ -583,6 +589,15 @@ impl<M: Model + 'static> ReactLoop<M> {
     ) -> Result<LoopDecision, ReactError> {
         // THINK: Get model completion
         self.emit_run_meta_once();
+        let call_fallback = self.native_call_fallback();
+        if call_fallback {
+            self.emit_log(
+                LogLevel::Warn,
+                "Retrying failed native tool call with simpler prompt and reduced tool set"
+                    .to_string(),
+            )
+            .await;
+        }
         let model_messages = self.build_model_messages();
         self.refresh_context_snapshot_for(&model_messages);
         let call_span = tracing::info_span!(
@@ -594,10 +609,27 @@ impl<M: Model + 'static> ReactLoop<M> {
             cache_read_tokens = tracing::field::Empty,
         );
         self.last_call = None;
-        let response = self
+        let mut response = self
             .call_model(&model_messages, shutdown_rx)
             .instrument(call_span.clone())
             .await?;
+        if call_fallback {
+            self.recovery.call_fallback_attempts += 1;
+            self.recovery.call_fallback_pending = false;
+        }
+        let verdict = self.observe_output_limit().await;
+        let cut_calls = if verdict == output_limit::OutputVerdict::Complete {
+            Vec::new()
+        } else {
+            output_limit::mark_cut_tool_calls(&mut response.tool_calls)
+        };
+        // Canonical calls (aliased tool names, argument keys, command shapes) are what get
+        // recorded, validated and approved, so the model sees the form that works.
+        for call in response.tool_calls.iter_mut().flatten() {
+            if self.config.fallback.normalize_tool_calls {
+                self.tools.canonicalize(&mut call.name, &mut call.args);
+            }
+        }
 
         // Record model usage cost
         let cost_before = self.cost_tracker.as_ref().map(|t| t.spent_usd());
@@ -671,16 +703,26 @@ impl<M: Model + 'static> ReactLoop<M> {
         })
         .await;
 
-        // If there are native tool calls, execute them.
+        // If there are native tool calls, execute them. Calls cut off by the output limit are
+        // never executed: the model gets an error result explaining what happened.
         if let Some(tool_calls) = response.tool_calls {
             if tool_calls.is_empty() {
-                return Ok(self.decide_without_tools(response.content));
+                return self.finish_without_tools(&response.content, &verdict).await;
             }
 
-            self.run_tool_calls(tool_calls, shutdown_rx).await?;
+            let (cut, complete): (Vec<_>, Vec<_>) = tool_calls
+                .into_iter()
+                .enumerate()
+                .partition(|(i, _)| cut_calls.contains(i));
+            let complete: Vec<_> = complete.into_iter().map(|(_, call)| call).collect();
+            if !complete.is_empty() {
+                self.run_tool_calls(complete, shutdown_rx).await?;
+            }
+            self.reject_cut_tool_calls(cut.into_iter().map(|(_, call)| call).collect(), &verdict)
+                .await?;
 
             // After tool execution, continue to next iteration
-            return Ok(LoopDecision::Continue);
+            return output_limit::continue_unless_stopped(&verdict);
         }
 
         // No native tool calls. For models without native function calling,
@@ -695,7 +737,7 @@ impl<M: Model + 'static> ReactLoop<M> {
                 .await;
         }
 
-        Ok(self.decide_without_tools(response.content))
+        self.finish_without_tools(&response.content, &verdict).await
     }
 
     /// Emit an interrupted event to the event stream.

@@ -22,6 +22,11 @@ async fn startup_status_has_model_context_and_mcp_details_without_a_user_prompt(
         panic!("initial event must expose status before any prompt");
     };
     assert_eq!(status.model, "initial-model");
+    assert_eq!(status.tier, Some(crate::model::ModelTier::Frontier));
+    assert_eq!(
+        status.tier_source,
+        Some(crate::events::ModelTierSource::Classifier)
+    );
     assert!(loop_.conversation.messages().is_empty());
     let context = status.context.unwrap();
     assert_eq!(context.cap_tokens, 100_000);
@@ -38,6 +43,11 @@ async fn startup_status_has_model_context_and_mcp_details_without_a_user_prompt(
         panic!("a model switch must refresh status even without a prompt");
     };
     assert_eq!(status.model, "new-model");
+    assert_eq!(status.tier, Some(crate::model::ModelTier::Frontier));
+    assert_eq!(
+        status.tier_source,
+        Some(crate::events::ModelTierSource::Session)
+    );
 }
 
 #[tokio::test]

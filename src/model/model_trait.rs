@@ -52,6 +52,19 @@ pub enum ModelTier {
 }
 
 impl ModelTier {
+    /// Tier that sizes resources (tool set, output tokens, tool-result cap, memory) for a
+    /// model of this tier with a `max_context` window. The tier describes how capable the
+    /// model is; the window decides how much it can hold. A weak model with a roomy window
+    /// gets Mid resources (prompt style and simpler schemas still follow the real tier);
+    /// Small resources are only for windows under 32k or unknown windows.
+    pub fn resource_tier(self, max_context: usize) -> ModelTier {
+        if self == ModelTier::Small && max_context >= ROOMY_CONTEXT {
+            ModelTier::Mid
+        } else {
+            self
+        }
+    }
+
     /// Ordering used for downgrades: small < mid < frontier.
     pub fn rank(self) -> u8 {
         match self {
@@ -72,6 +85,22 @@ impl ModelTier {
 }
 
 impl ModelCapabilities {
+    /// [`ModelTier::resource_tier`] for this model's tier and context window.
+    pub fn resource_tier(&self) -> ModelTier {
+        self.tier.resource_tier(self.max_context)
+    }
+
+    /// Default generation parameters: sampling follows the tier, the output budget
+    /// follows [`Self::resource_tier`] and never exceeds a declared `max_output`.
+    pub fn default_generation_params(&self) -> GenerationParams {
+        let mut params = default_generation_params(self.tier);
+        params.max_tokens = default_generation_params(self.resource_tier()).max_tokens;
+        if self.max_output > 0 {
+            params.max_tokens = params.max_tokens.map(|t| t.min(self.max_output));
+        }
+        params
+    }
+
     /// Lower the declared tier to `tier` (never raises). The edit format follows
     /// the tier only if it was still the old tier's default.
     pub fn lower_tier(&mut self, tier: ModelTier) {
@@ -213,13 +242,6 @@ impl ImagePart {
     pub fn data_url(&self) -> String {
         format!("data:{};base64,{}", self.media_type, self.data)
     }
-}
-
-/// OpenAI reasoning families (o-series, gpt-5): they reject `temperature`/`top_p`
-/// and `max_tokens`, and accept `reasoning_effort`.
-pub fn is_openai_reasoning_model(model_id: &str) -> bool {
-    let id = model_id.rsplit('/').next().unwrap_or(model_id);
-    id.starts_with("o1") || id.starts_with("o3") || id.starts_with("o4") || id.starts_with("gpt-5")
 }
 
 /// Rich message parts beyond plain text, kept out of the common literal shape.
@@ -506,6 +528,9 @@ impl Model for Arc<dyn Model + Send + Sync> {
         (**self).require_capability(capability)
     }
 }
+
+/// Context window from which a Small-tier model gets Mid-sized resources.
+pub const ROOMY_CONTEXT: usize = 32_000;
 
 /// Default generation parameters per tier.
 pub fn default_generation_params(tier: ModelTier) -> GenerationParams {

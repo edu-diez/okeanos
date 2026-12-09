@@ -6,7 +6,8 @@ Rules:
 3. Edit with small exact replacements. Copy the old text exactly from what you read; never retype it from memory.
 4. After an edit, read the changed lines or run the project's check, and fix what it reports.
 5. If a tool returns an error, read it, change your call accordingly, and try once more. Never repeat the same failing call.
-6. Keep replies short. When the task is done, say what you changed and stop.
+6. Your reply length is limited. Keep each tool call small, and write a long file in several parts instead of one call.
+7. Keep replies short. When the task is done, say what you changed and stop.
 
 Example task: "rename helper `foo` to `bar` in util.py"
 - search for `foo` in util.py

@@ -94,6 +94,9 @@ kind = "openai-compatible"
 base_url = "https://openrouter.ai/api/v1"
 # API key: use {env:VAR} or {file:path} for secret substitution
 # api_key = "{env:OPENROUTER_API_KEY}"
+# Optional per-provider SOCKS5 proxy for model requests and model listings only.
+# Use socks5:// or socks5h://; web_fetch, MCP, telemetry, and catalog discovery stay direct.
+# socks5_proxy = "socks5://127.0.0.1:1080"
 
 # Durable memory: AGENTS.md / CLAUDE.md instructions + MEMORY.md index (all optional)
 # [memory]

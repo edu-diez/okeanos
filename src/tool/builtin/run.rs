@@ -15,8 +15,11 @@
 //! - On timeout the whole process tree is killed (Unix: SIGTERM → grace → SIGKILL on the process
 //!   group; Windows: Job Object) and the output produced so far is returned with
 //!   `timed_out: true`. If the future is dropped (cancellation) the tree is killed as well.
-//! - stdin is closed and secret-looking environment variables are not passed to the child
-//!   (set `OKEANOS_RUN_INHERIT_ENV=1` to disable scrubbing).
+//! - stdin is closed, there is no TTY (Unix: the child starts a new session without a
+//!   controlling terminal) and secret-looking environment variables are not passed to the
+//!   child (set `OKEANOS_RUN_INHERIT_ENV=1` to disable scrubbing).
+//! - Command lines, list-form commands and string `args` are rewritten into an exact argv by
+//!   [`normalize_command`] before approval; shell syntax runs through an explicit shell.
 
 use crate::tool::builtin::{MAX_OUTPUT_BYTES, truncate_output_with_spill};
 use crate::tool::tool_trait::{Tool, ToolError, ToolExecutionResult, ToolOutputSink, ToolSpec};
@@ -55,6 +58,10 @@ impl RunTool {
         self
     }
 
+    pub(crate) fn working_dir(&self) -> Option<&std::path::Path> {
+        self.cwd.as_deref()
+    }
+
     pub fn with_workspace_scope(
         mut self,
         scope: std::sync::Arc<crate::tool::workspace::WorkspaceScope>,
@@ -69,24 +76,28 @@ impl Tool for RunTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec::new(
             "run",
-            "Execute a local command (no shell) with a timeout (default 120s). stdin is closed.",
+            if cfg!(windows) {
+                "Run one executable with separate args (no shell; stdin closed; no TTY; timeout 120s). Windows listing: {\"command\":\"cmd\",\"args\":[\"/C\",\"dir\"]}; pwd/ls and aliases are not executables."
+            } else {
+                "Run one executable with separate args (no shell; stdin closed; no TTY; timeout 120s). Example: {\"command\":\"ls\",\"args\":[\"-la\"]}, not {\"command\":\"ls -la\"}."
+            },
             serde_json::json!({
                 "type": "object",
                 "properties": {
                     "command": {
                         "type": "string",
-                        "description": "Executable name or path only, without arguments or surrounding quotes. Example: \"ls\", not \"ls -la\"."
+                        "description": "Executable name or path only, without arguments or surrounding quotes."
                     },
                     "args": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Separate arguments, e.g. [\"-la\"]. No shell expansion: for operators/pipes/redirection explicitly run sh with [\"-c\", \"script\"] on Unix, or cmd with [\"/C\", \"script\"] on Windows."
+                        "description": "Literal arguments. For shell syntax explicitly run sh with [\"-c\", \"script\"] on Unix, or cmd with [\"/C\", \"script\"] on Windows."
                     },
                     "timeout_secs": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 3600,
-                        "description": "Maximum seconds to wait before killing the process tree (default 120; for background jobs, no limit unless set)."
+                        "description": "Seconds before killing the process tree (default 120; background: unlimited unless set)."
                     },
                     "background": {
                         "type": "boolean",
@@ -217,6 +228,13 @@ impl Tool for RunTool {
             output.push_str(&format!(
                 "\n[timed out after {timeout_secs}s; process tree killed]"
             ));
+        } else if let Some(code) = exit_code.filter(|code| *code != 0) {
+            output.push_str(&format!("\n[exit code {code}]"));
+        } else if output.trim().is_empty() {
+            output = format!(
+                "[no output; exit code {}]",
+                exit_code.map_or_else(|| "unknown".into(), |c| c.to_string())
+            );
         }
         let (output, truncated) = truncate_output_with_spill(&output, MAX_OUTPUT_BYTES);
 
@@ -228,6 +246,10 @@ impl Tool for RunTool {
             truncated,
             images: Vec::new(),
         })
+    }
+
+    fn normalize_args(&self, args: &mut Value) {
+        normalize_command(args, self.cwd.as_deref());
     }
 
     fn as_any(&self) -> &dyn std::any::Any {
@@ -245,6 +267,110 @@ impl Tool for RunTool {
     }
 }
 
+/// Shell builtins: not executables, so a command line starting with one needs a shell.
+const SHELL_BUILTINS: &[&str] = &[
+    "cd", "export", "source", ".", "alias", "unset", "set", "ulimit", "umask", "eval", "type",
+    "exit", "shopt", "pushd", "popd", "history", "declare", "local", "let",
+];
+/// Characters whose meaning needs a shell (expansion, redirection, comments, subshells).
+const NEEDS_SHELL: &[char] = &[
+    '$', '*', '?', '~', '{', '[', '`', '!', '>', '<', '#', '(', ')', '\n',
+];
+
+/// Rewrite the command shapes models send into `command` + `args`, exactly as a shell would
+/// interpret them, before validation and approval (so the approved argv is what runs):
+///
+/// - `command` as a list (`["ls", "-la"]`): first item is the program, the rest are args.
+/// - `args` as one string (`"-la"`): appended to the command line.
+/// - a command line in `command` (`"ls -la"`, `"git commit -m \"msg\""`): split with POSIX
+///   quoting into program and args.
+/// - shell syntax (pipes, `&&`, redirects, globs, variables, builtins like `cd`): run through
+///   an explicit shell, `sh -c` on Unix or `cmd /C` on Windows. Permission rules see inside
+///   `sh -c` scripts.
+///
+/// A command that names an existing file (a path with spaces) is never split, and Windows
+/// paths with backslashes are left alone.
+pub fn normalize_command(args: &mut Value, cwd: Option<&std::path::Path>) {
+    let Some(obj) = args.as_object_mut() else {
+        return;
+    };
+    if let Some(Value::Array(parts)) = obj.get("command") {
+        let words: Vec<Value> = parts.iter().filter(|v| v.is_string()).cloned().collect();
+        if words.is_empty() || words.len() != parts.len() {
+            return;
+        }
+        let mut rest = words[1..].to_vec();
+        match obj.get("args") {
+            Some(Value::Array(extra)) => rest.extend(extra.iter().cloned()),
+            Some(Value::String(extra)) => rest.push(Value::String(extra.clone())),
+            _ => {}
+        }
+        obj.insert("command".into(), words[0].clone());
+        set_args(obj, rest);
+        return;
+    }
+    let Some(command) = obj.get("command").and_then(Value::as_str) else {
+        return;
+    };
+    let mut line = command.trim().to_string();
+    let extra: Vec<Value> = match obj.get("args") {
+        Some(Value::String(s)) => {
+            if !s.trim().is_empty() {
+                line = format!("{line} {}", s.trim());
+            }
+            Vec::new()
+        }
+        Some(Value::Array(a)) => a.clone(),
+        None | Some(Value::Null) => Vec::new(),
+        Some(_) => return,
+    };
+    if line.is_empty() {
+        return;
+    }
+    let plain_word = !line.contains(char::is_whitespace)
+        && !line.contains(NEEDS_SHELL)
+        && !line.contains(['"', '\'', '|', '&', ';']);
+    let names_file = || {
+        let path = std::path::Path::new(&line);
+        path.is_file() || cwd.is_some_and(|dir| dir.join(path).is_file())
+    };
+    if plain_word || names_file() || (cfg!(windows) && line.contains('\\')) {
+        obj.insert("command".into(), Value::String(line));
+        set_args(obj, extra);
+        return;
+    }
+    let simple = crate::harness::rules::split_script(&line)
+        .filter(|segments| segments.len() == 1 && !line.contains(NEEDS_SHELL))
+        .and_then(|mut segments| segments.pop())
+        .filter(|words| !SHELL_BUILTINS.contains(&words[0].as_str()));
+    match simple {
+        Some(words) => {
+            let mut rest: Vec<Value> = words[1..].iter().cloned().map(Value::String).collect();
+            rest.extend(extra);
+            obj.insert("command".into(), Value::String(words[0].clone()));
+            set_args(obj, rest);
+        }
+        None if extra.is_empty() => {
+            let (shell, flag) = if cfg!(windows) {
+                ("cmd", "/C")
+            } else {
+                ("sh", "-c")
+            };
+            obj.insert("command".into(), Value::String(shell.into()));
+            set_args(obj, vec![flag.into(), Value::String(line)]);
+        }
+        // Shell syntax plus separate args: ambiguous, leave it to the spawn-error guidance.
+        None => {}
+    }
+}
+
+fn set_args(obj: &mut serde_json::Map<String, Value>, args: Vec<Value>) {
+    if args.is_empty() {
+        obj.remove("args");
+    } else {
+        obj.insert("args".into(), Value::Array(args));
+    }
+}
 /// Child, tree guard (kills the tree when dropped while armed), chunk receiver and reader tasks.
 pub(super) type Spawned = (
     Child,
@@ -289,8 +415,17 @@ pub(super) fn spawn_piped_in_dir(
 
     #[cfg(unix)]
     {
-        // Own process group so the whole tree can be signalled.
-        cmd.process_group(0);
+        // New session: its own process group (so the whole tree can be signalled) and no
+        // controlling terminal, so interactive programs fail fast instead of opening the
+        // TUI's /dev/tty or stopping on SIGTTIN until the timeout.
+        // SAFETY: setsid is async-signal-safe and touches no parent state.
+        unsafe {
+            cmd.pre_exec(|| {
+                nix::unistd::setsid()
+                    .map(drop)
+                    .map_err(std::io::Error::from)
+            });
+        }
     }
 
     let mut child = cmd.spawn().map_err(|e| {
@@ -298,12 +433,20 @@ pub(super) fn spawn_piped_in_dir(
         if e.kind() == std::io::ErrorKind::NotFound {
             message.push_str(
                 ". run treats 'command' as one executable name, not a command line. \
-                 Put arguments in 'args', e.g. {\"command\":\"ls\",\"args\":[\"-la\"]}. \
-                 Shell operators (&&, |, >) require an explicit shell invocation: ",
+                 Put arguments in 'args'. ",
             );
             if cfg!(windows) {
+                message.push_str(
+                    "This host is Windows: pwd/ls and PowerShell aliases are not standalone \
+                     executables. List files with {\"command\":\"cmd\",\"args\":[\"/C\",\"dir\"]}. \
+                     Shell operators (&&, |, >) require an explicit shell invocation: ",
+                );
                 message.push_str(r#"{"command":"cmd","args":["/C","echo hello && echo world"]}"#);
             } else {
+                message.push_str(
+                    "Example: {\"command\":\"ls\",\"args\":[\"-la\"]}. \
+                     Shell operators (&&, |, >) require an explicit shell invocation: ",
+                );
                 message.push_str(r#"{"command":"sh","args":["-c","echo hello && echo world"]}"#);
             }
             message.push_str(
@@ -765,9 +908,17 @@ mod tests {
                     .to_string();
                 assert!(error.contains(command), "{error}");
                 assert!(
-                    error.contains(r#"{"command":"ls","args":["-la"]}"#),
+                    error.contains(if cfg!(windows) {
+                        r#"{"command":"cmd","args":["/C","dir"]}"#
+                    } else {
+                        r#"{"command":"ls","args":["-la"]}"#
+                    }),
                     "{error}"
                 );
+                if cfg!(windows) {
+                    assert!(!error.contains(r#""command":"ls""#), "{error}");
+                    assert!(error.contains("This host is Windows"), "{error}");
+                }
                 assert!(error.contains(example), "{error}");
             }
         }
@@ -816,6 +967,11 @@ mod tests {
         let result = tool.execute(shell("exit 42")).await.unwrap();
 
         assert_eq!(result.exit_code, Some(42));
+        assert!(
+            result.output.ends_with("[exit code 42]"),
+            "{}",
+            result.output
+        );
         assert!(!result.timed_out);
     }
 
@@ -825,6 +981,102 @@ mod tests {
         let script = if cfg!(windows) { "more" } else { "cat" };
         let result = tool.execute(shell(script)).await.unwrap();
         assert!(!result.timed_out);
+        assert_eq!(result.output, "[no output; exit code 0]");
+    }
+
+    #[test]
+    fn every_common_command_shape_becomes_an_exact_argv() {
+        let (sh, flag) = if cfg!(windows) {
+            ("cmd", "/C")
+        } else {
+            ("sh", "-c")
+        };
+        let cases = [
+            (
+                json!({"command": "ls -la"}),
+                json!({"command": "ls", "args": ["-la"]}),
+            ),
+            (
+                json!({"command": " ls  -la ", "args": ["src"]}),
+                json!({"command": "ls", "args": ["-la", "src"]}),
+            ),
+            (
+                json!({"command": "ls", "args": "-la src"}),
+                json!({"command": "ls", "args": ["-la", "src"]}),
+            ),
+            (
+                json!({"command": ["ls", "-la"]}),
+                json!({"command": "ls", "args": ["-la"]}),
+            ),
+            (
+                json!({"command": ["bash", "-lc", "ls -la | head"]}),
+                json!({"command": "bash", "args": ["-lc", "ls -la | head"]}),
+            ),
+            (
+                json!({"command": "git commit -m \"fix it\""}),
+                json!({"command": "git", "args": ["commit", "-m", "fix it"]}),
+            ),
+            (
+                json!({"command": "sh -c 'ls -la'"}),
+                json!({"command": "sh", "args": ["-c", "ls -la"]}),
+            ),
+            (
+                json!({"command": "ls -la | head"}),
+                json!({"command": sh, "args": [flag, "ls -la | head"]}),
+            ),
+            (
+                json!({"command": "cd src && ls"}),
+                json!({"command": sh, "args": [flag, "cd src && ls"]}),
+            ),
+            (
+                json!({"command": "echo $HOME > out.txt"}),
+                json!({"command": sh, "args": [flag, "echo $HOME > out.txt"]}),
+            ),
+            (
+                json!({"command": "cd src"}),
+                json!({"command": sh, "args": [flag, "cd src"]}),
+            ),
+            (json!({"command": "ls"}), json!({"command": "ls"})),
+            (
+                json!({"command": "ls", "args": []}),
+                json!({"command": "ls"}),
+            ),
+        ];
+        for (mut input, want) in cases {
+            let original = input.clone();
+            normalize_command(&mut input, None);
+            assert_eq!(input, want, "{original}");
+            normalize_command(&mut input, None);
+            assert_eq!(input, want, "not idempotent: {original}");
+        }
+    }
+
+    #[test]
+    fn existing_paths_with_spaces_are_not_split() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("my tool"), "").unwrap();
+        let mut args = json!({"command": "my tool"});
+        normalize_command(&mut args, Some(dir.path()));
+        assert_eq!(args, json!({"command": "my tool"}));
+        if cfg!(windows) {
+            let mut args = json!({"command": r"C:\Program Files\Git\bin\git.exe --version"});
+            normalize_command(&mut args, None);
+            assert_eq!(
+                args["command"],
+                r"C:\Program Files\Git\bin\git.exe --version"
+            );
+        }
+    }
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_run_tool_has_no_controlling_terminal() {
+        let result = RunTool::new()
+            .execute(shell(
+                "if (true < /dev/tty) 2>/dev/null; then echo tty; else echo no-tty; fi",
+            ))
+            .await
+            .unwrap();
+        assert!(result.output.contains("no-tty"), "{}", result.output);
     }
 
     #[cfg(unix)]
