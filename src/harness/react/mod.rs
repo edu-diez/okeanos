@@ -516,9 +516,11 @@ impl<M: Model + 'static> ReactLoop<M> {
     /// Per-iteration preamble shared by `run` and `run_turn`: enforce limits,
     /// warn on context usage and compact if needed.
     async fn prepare_iteration(&mut self) -> Result<(), ReactError> {
-        if self.iteration >= self.config.max_iterations {
+        if let Some(max_iterations) = self.config.max_iterations
+            && self.iteration >= max_iterations
+        {
             return Err(ReactError::MaxIterations {
-                max_iter: self.config.max_iterations,
+                max_iter: max_iterations,
             });
         }
         if let Some(max_elapsed_sec) = self.config.max_elapsed_sec

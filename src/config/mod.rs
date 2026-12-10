@@ -897,7 +897,7 @@ impl Config {
                 && max_iter == 0
             {
                 return Err(ConfigError::Validation {
-                    message: "context.max_iterations must be > 0".to_string(),
+                    message: "context.max_iterations must be > 0 or unset for no limit".to_string(),
                 });
             }
             if let Some(max_elapsed) = ctx.max_elapsed_sec
@@ -2135,7 +2135,7 @@ max_iterations = 0
             let err = config.validate().unwrap_err();
             assert!(
                 err.to_string()
-                    .contains("context.max_iterations must be > 0")
+                    .contains("context.max_iterations must be > 0 or unset for no limit")
             );
         }
 

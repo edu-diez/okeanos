@@ -1089,6 +1089,7 @@ impl TerminalApp {
             }
             (KeyCode::Esc, KeyModifiers::NONE) => {
                 // Esc at idle: clear the prompts the cancelled turn left queued
+                #[allow(clippy::collapsible_match)]
                 if !self.command_palette.is_visible() && !self.approval_modal.is_visible() {
                     let dropped = self.clear_queue();
                     if dropped > 0 {
