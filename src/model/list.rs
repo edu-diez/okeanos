@@ -503,6 +503,8 @@ pub fn cached_entry(base_url: &str, model_id: &str) -> Option<ListedModel> {
             || model_id
                 .strip_suffix(&entry.id)
                 .is_some_and(|prefix| prefix.ends_with('/'))
+            // OpenRouter uses :variant suffixes (e.g., :free, :nitro). Strip them for matching.
+            || model_id.split(':').next().is_some_and(|base| base.eq_ignore_ascii_case(&entry.id))
     })
 }
 

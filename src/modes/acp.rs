@@ -197,11 +197,7 @@ pub(crate) async fn acp_new_session(
 
     let (approval_tx, approval_rx) = mpsc::channel(16);
     let react_config = ReactConfig {
-        max_iterations: config
-            .context
-            .as_ref()
-            .and_then(|c| c.max_iterations)
-            .unwrap_or(50),
+        max_iterations: config.context.as_ref().and_then(|c| c.max_iterations),
         max_elapsed_sec: config.context.as_ref().and_then(|c| c.max_elapsed_sec),
         generation_params,
         fallback: config.react_fallback_config(),

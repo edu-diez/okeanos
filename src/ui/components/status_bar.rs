@@ -158,7 +158,11 @@ impl StatusBar {
         let line = self.build_line(status);
         let mut x = area.x;
         for (index, span) in line.spans.iter().enumerate() {
-            if span.content.starts_with('~') || span.content == "context unavailable" {
+            // Context is formatted as "~X (Y%)" - contains a parenthesis
+            // Cost is formatted as "~$X.XX" - contains a dollar sign
+            if (span.content.starts_with('~') && span.content.contains('('))
+                || span.content == "context unavailable"
+            {
                 self.context_hit = RRect::new(
                     x.min(area.right()),
                     area.y,

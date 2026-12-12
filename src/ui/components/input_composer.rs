@@ -5,6 +5,7 @@
 //! Slash commands inline: a lone `/word` (`/undo`, `/redo`, `/help`, `/provider`, …) runs the
 //! command instead of being sent to the model.
 
+use crate::model::ImagePart;
 use crate::ui::components::command_palette::CommandAction;
 use crate::ui::theme::{SemanticRole, Theme};
 use ratatui::{
@@ -149,6 +150,8 @@ pub struct InputComposer {
     /// Receives messages for the running turn (`Enter` while busy, M45). Without it `Enter`
     /// queues, as before.
     on_steer: Option<mpsc::Sender<String>>,
+    /// Channel for sending images with the prompt.
+    on_submit_images: Option<mpsc::Sender<Vec<ImagePart>>>,
     on_command: Option<mpsc::Sender<CommandAction>>,
     /// Submitted prompts and commands, oldest first (this session).
     history: Vec<String>,
@@ -158,6 +161,11 @@ pub struct InputComposer {
     history_draft: String,
     placeholder: String,
     show_key_hints: bool,
+    /// Images pasted into the composer, to be submitted with the prompt.
+    /// Each image has a marker index that corresponds to `[Image N]` in the text.
+    pending_images: Vec<ImagePart>,
+    /// Next image marker number to assign.
+    next_image_marker: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,12 +201,15 @@ impl InputComposer {
             on_submit: None,
             on_queue: None,
             on_steer: None,
+            on_submit_images: None,
             on_command: None,
             history: Vec::new(),
             history_pos: None,
             history_draft: String::new(),
             placeholder: "Describe what you want to do…".to_string(),
             show_key_hints: true,
+            pending_images: Vec::new(),
+            next_image_marker: 1,
         }
     }
 
@@ -227,6 +238,11 @@ impl InputComposer {
     /// `Enter` during a turn steers and `Alt+Enter` queues; without it `Enter` queues.
     pub fn on_steer(&mut self, tx: mpsc::Sender<String>) {
         self.on_steer = Some(tx);
+    }
+
+    /// Set the channel for sending images with the prompt.
+    pub fn on_submit_images(&mut self, tx: mpsc::Sender<Vec<ImagePart>>) {
+        self.on_submit_images = Some(tx);
     }
 
     /// Set how many prompts are queued, for the hint row and the queue cap.
@@ -378,6 +394,8 @@ impl InputComposer {
         self.cursor_col = 0;
         self.selection_anchor = None;
         self.dragging = false;
+        self.pending_images.clear();
+        self.next_image_marker = 1;
     }
 
     /// Handle keyboard input.
@@ -612,6 +630,36 @@ impl InputComposer {
         self.lines[last_line].push_str(&tail);
         self.cursor_line = last_line;
         self.cursor_col = col;
+    }
+
+    /// Paste an image into the composer. The image will be submitted with the next prompt.
+    /// An inline marker `[Image N]` is inserted at the cursor position so the user can
+    /// see, move, or delete it like regular text.
+    pub fn paste_image(&mut self, image: ImagePart) {
+        let marker = format!("[Image {}]", self.next_image_marker);
+        self.next_image_marker += 1;
+        self.pending_images.push(image);
+        self.insert_text(&marker);
+    }
+
+    /// Take any pending images, clearing the internal buffer.
+    pub fn take_pending_images(&mut self) -> Vec<ImagePart> {
+        std::mem::take(&mut self.pending_images)
+    }
+
+    /// Remove a specific image by its marker number (1-based).
+    /// Returns the removed image if found.
+    pub fn remove_image(&mut self, marker: usize) -> Option<ImagePart> {
+        if marker == 0 || marker > self.pending_images.len() {
+            return None;
+        }
+        let idx = marker - 1;
+        Some(self.pending_images.remove(idx))
+    }
+
+    /// Check if there are any pending images.
+    pub fn has_pending_images(&self) -> bool {
+        !self.pending_images.is_empty()
     }
 
     /// Selection as an ordered `(start, end)` range; `None` if empty.
@@ -860,9 +908,21 @@ impl InputComposer {
             if let Some(tx) = self.on_queue.as_ref().or(self.on_submit.as_ref()) {
                 let _ = tx.try_send(input);
             }
+            let images = self.take_pending_images();
+            if !images.is_empty()
+                && let Some(tx) = &self.on_submit_images
+            {
+                let _ = tx.try_send(images);
+            }
             self.queued += 1;
         } else if let Some(tx) = &self.on_submit {
             let _ = tx.try_send(input);
+            let images = self.take_pending_images();
+            if !images.is_empty()
+                && let Some(tx) = &self.on_submit_images
+            {
+                let _ = tx.try_send(images);
+            }
         }
         self.clear();
     }
@@ -966,10 +1026,19 @@ impl InputComposer {
         if self.busy {
             return self.working_hint();
         }
+        let images_hint = if self.has_pending_images() {
+            format!(" · {} image(s) attached", self.pending_images.len())
+        } else {
+            String::new()
+        };
         match self.queued {
-            0 => " Enter: send · Shift+Enter: newline · Ctrl+P: commands · Ctrl+D: exit ".into(),
+            0 => format!(
+                " Enter: send · Shift+Enter: newline · Ctrl+P: commands · Ctrl+D: exit{images_hint} "
+            ),
             n => {
-                format!(" {n} queued · Enter: send next · ↑: edit · Esc: clear · Ctrl+P: commands ")
+                format!(
+                    " {n} queued · Enter: send next · ↑: edit · Esc: clear · Ctrl+P: commands{images_hint} "
+                )
             }
         }
     }
@@ -982,8 +1051,22 @@ impl InputComposer {
             return;
         }
 
+        let title = if self.has_pending_images() {
+            format!(
+                " Input ({} image{}) ",
+                self.pending_images.len(),
+                if self.pending_images.len() == 1 {
+                    ""
+                } else {
+                    "s"
+                }
+            )
+        } else {
+            " Input ".to_string()
+        };
+
         let block = Block::default()
-            .title(" Input ")
+            .title(title)
             .title_style(self.theme.title_style())
             .borders(Borders::ALL)
             .border_style(if self.busy {
@@ -1741,5 +1824,116 @@ mod tests {
             |x: u16| buf[(x, 1)].bg == composer.theme.color(SemanticRole::CanvasBorder);
         assert!(highlighted(1) && highlighted(3));
         assert!(!highlighted(5));
+    }
+
+    #[test]
+    fn test_paste_image_shows_in_hint() {
+        let mut composer = InputComposer::new(test_theme());
+        let image = crate::model::ImagePart {
+            media_type: "image/png".to_string(),
+            data: "base64data".to_string(),
+        };
+        composer.paste_image(image);
+        assert!(composer.has_pending_images());
+        assert_eq!(composer.pending_images.len(), 1);
+        let hint = composer.hint_text();
+        assert!(hint.contains("1 image(s) attached"));
+    }
+
+    #[test]
+    fn test_paste_multiple_images_shows_in_hint() {
+        let mut composer = InputComposer::new(test_theme());
+        let image1 = crate::model::ImagePart {
+            media_type: "image/png".to_string(),
+            data: "base64data1".to_string(),
+        };
+        let image2 = crate::model::ImagePart {
+            media_type: "image/jpeg".to_string(),
+            data: "base64data2".to_string(),
+        };
+        composer.paste_image(image1);
+        composer.paste_image(image2);
+        assert!(composer.has_pending_images());
+        assert_eq!(composer.pending_images.len(), 2);
+        let hint = composer.hint_text();
+        assert!(hint.contains("2 image(s) attached"));
+    }
+
+    #[test]
+    fn test_take_pending_images_clears_buffer() {
+        let mut composer = InputComposer::new(test_theme());
+        let image = crate::model::ImagePart {
+            media_type: "image/png".to_string(),
+            data: "base64data".to_string(),
+        };
+        composer.paste_image(image);
+        assert!(composer.has_pending_images());
+        let images = composer.take_pending_images();
+        assert_eq!(images.len(), 1);
+        assert!(!composer.has_pending_images());
+    }
+
+    #[test]
+    fn test_paste_image_inserts_marker() {
+        let mut composer = InputComposer::new(test_theme());
+        let image = crate::model::ImagePart {
+            media_type: "image/png".to_string(),
+            data: "base64data".to_string(),
+        };
+        composer.paste_image(image);
+        // Marker should be inserted at cursor
+        assert_eq!(composer.get_input(), "[Image 1]");
+        assert_eq!(composer.cursor_col, 9); // length of "[Image 1]"
+    }
+
+    #[test]
+    fn test_paste_multiple_images_inserts_numbered_markers() {
+        let mut composer = InputComposer::new(test_theme());
+        let image1 = crate::model::ImagePart {
+            media_type: "image/png".to_string(),
+            data: "base64data1".to_string(),
+        };
+        let image2 = crate::model::ImagePart {
+            media_type: "image/jpeg".to_string(),
+            data: "base64data2".to_string(),
+        };
+        composer.paste_image(image1);
+        composer.paste_image(image2);
+        assert_eq!(composer.get_input(), "[Image 1][Image 2]");
+        assert_eq!(composer.pending_images.len(), 2);
+    }
+
+    #[test]
+    fn test_remove_image_by_marker() {
+        let mut composer = InputComposer::new(test_theme());
+        let image1 = crate::model::ImagePart {
+            media_type: "image/png".to_string(),
+            data: "base64data1".to_string(),
+        };
+        let image2 = crate::model::ImagePart {
+            media_type: "image/jpeg".to_string(),
+            data: "base64data2".to_string(),
+        };
+        composer.paste_image(image1);
+        composer.paste_image(image2);
+        // Remove first image
+        let removed = composer.remove_image(1);
+        assert!(removed.is_some());
+        assert_eq!(composer.pending_images.len(), 1);
+        // The remaining image should be the second one
+        assert_eq!(composer.pending_images[0].data, "base64data2");
+    }
+
+    #[test]
+    fn test_clear_resets_image_state() {
+        let mut composer = InputComposer::new(test_theme());
+        let image = crate::model::ImagePart {
+            media_type: "image/png".to_string(),
+            data: "base64data".to_string(),
+        };
+        composer.paste_image(image);
+        composer.clear();
+        assert!(!composer.has_pending_images());
+        assert_eq!(composer.next_image_marker, 1);
     }
 }

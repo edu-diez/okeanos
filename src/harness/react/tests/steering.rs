@@ -160,7 +160,7 @@ async fn undelivered_steering_stays_in_the_inbox_when_the_turn_fails() {
     let mut loop_ = make_loop(model, tools).with_steering(inbox.clone());
     // The turn hits its iteration limit right after the tool call, before the boundary
     // where steering is delivered.
-    loop_.config.max_iterations = 1;
+    loop_.config.max_iterations = Some(1);
 
     let err = run_one(&mut loop_, "go").await.unwrap_err();
 

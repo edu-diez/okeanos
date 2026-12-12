@@ -846,9 +846,11 @@ where
 {
     // Create ReactConfig with sub-agent specific settings
     let mut subagent_config = config.parent_config.clone();
-    subagent_config.max_iterations = profile
-        .max_turns
-        .unwrap_or_else(|| (profile.token_budget / 1000).max(10));
+    subagent_config.max_iterations = Some(
+        profile
+            .max_turns
+            .unwrap_or_else(|| (profile.token_budget / 1000).max(10)),
+    );
 
     // Wrap model in DynModel to satisfy Model trait bound
     let dyn_model = Arc::new(DynModel(model));

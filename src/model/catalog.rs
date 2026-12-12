@@ -268,14 +268,20 @@ fn merge(base: Vec<CatalogEntry>, overlay: Vec<CatalogEntry>) -> Vec<CatalogEntr
 }
 
 /// Longest-prefix lookup in `entries`. The prefix must end at a `-`/`@`
-/// boundary so that `gpt-4` can never match `gpt-4o`.
+/// boundary so that `gpt-4` can never match `gpt-4o`. Also accepts date
+/// suffixes like `-20241022` or `-20250929` so that provider-dated model IDs
+/// match their base catalog entry.
 fn lookup_in<'a>(entries: &'a [CatalogEntry], model: &str) -> Option<&'a CatalogEntry> {
     let name = normalize(model);
     entries
         .iter()
         .filter(|e| {
-            name.strip_prefix(e.id.as_str())
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['-', '@']))
+            name.strip_prefix(e.id.as_str()).is_some_and(|rest| {
+                rest.is_empty()
+                        || rest.starts_with(['-', '@'])
+                        // Accept date suffixes like -20241022, -20250929
+                        || (rest.starts_with('-') && rest[1..].chars().all(|c| c.is_ascii_digit()))
+            })
         })
         .max_by_key(|e| e.id.len())
 }
@@ -326,6 +332,22 @@ mod tests {
         assert_eq!(lookup_in(&es, "openai/gpt-4o:free").unwrap().id, "gpt-4o");
         assert!(lookup_in(&es, "gpt-4").is_none());
         assert!(lookup_in(&es, "gpt-4ox").is_none());
+    }
+
+    #[test]
+    fn dated_model_ids_match_base_catalog_entry() {
+        let es = vec![entry("claude-sonnet-4-5"), entry("gpt-4o")];
+        // Dated versions should match base entry
+        assert_eq!(
+            lookup_in(&es, "claude-sonnet-4-5-20250929").unwrap().id,
+            "claude-sonnet-4-5"
+        );
+        assert_eq!(
+            lookup_in(&es, "claude-sonnet-4-5-20241022").unwrap().id,
+            "claude-sonnet-4-5"
+        );
+        assert_eq!(lookup_in(&es, "gpt-4o-2024-08-06").unwrap().id, "gpt-4o");
+        assert_eq!(lookup_in(&es, "gpt-4o-20241120").unwrap().id, "gpt-4o");
     }
 
     #[test]

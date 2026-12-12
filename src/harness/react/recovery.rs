@@ -363,7 +363,9 @@ impl<M: Model + 'static> ReactLoop<M> {
             .await;
         let base_temp = self.config.generation_params.temperature;
         for n in 1..=cfg.candidates {
-            if self.iteration >= self.config.max_iterations {
+            if let Some(max_iterations) = self.config.max_iterations
+                && self.iteration >= max_iterations
+            {
                 break;
             }
             self.iteration += 1;

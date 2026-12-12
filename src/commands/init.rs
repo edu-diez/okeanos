@@ -109,8 +109,8 @@ base_url = "https://openrouter.ai/api/v1"
 [context]
 # Hard context cap (tokens) - 0 means no cap (uses model max)
 # cap = 0
-# Maximum iterations per session
-max_iterations = 50
+# Maximum iterations per session. Unset means no limit.
+# max_iterations = 50
 # Maximum wall-clock time per turn (seconds). Unset means no limit, so long tasks can finish.
 # max_elapsed_sec = 3600
 

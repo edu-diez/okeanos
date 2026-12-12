@@ -5,6 +5,8 @@ All notable changes to okeanos are documented here. The format follows [Keep a C
 Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](docs/roadmap.md).
 
 ## [Unreleased]
+### Changed
+- `max_iterations` is now optional and unset by default (no iteration limit); set it to cap iterations. `okeanos init` no longer writes `max_iterations = 50` (a config that has it keeps the limit).
 
 ## [0.47.0]
 ### Added
@@ -124,7 +126,7 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 - The composer shows that the agent is working: `⠹ Working… 1m 23s · Esc to cancel` with an animated spinner (a static `…` with reduced motion) for as long as the turn runs.
 ### Changed
 - The prompt box wraps long text at its edge and grows with it (up to 10 rows, then scrolls), instead of running off the box. `↑`/`↓`, `Home`/`End` and clicks follow the wrapped rows.
-- A turn no longer stops after 300 seconds. `[context] max_elapsed_sec` is now optional and unset by default (no time limit); set it to cap a turn. `okeanos init` no longer writes `max_elapsed_sec = 300` (a config that has it keeps the limit). `max_iterations` still defaults to 50.
+- A turn no longer stops after 300 seconds. `[context] max_elapsed_sec` is now optional and unset by default (no time limit); set it to cap a turn. `okeanos init` no longer writes `max_elapsed_sec = 300` (a config that has it keeps the limit).
 - The Tool Calls panel is gone from the right rail: it repeated the conversation. The rail is now todos, FleetView and logs.
 
 ## [0.34.0]
