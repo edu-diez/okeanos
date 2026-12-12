@@ -83,6 +83,9 @@ pub struct TerminalApp {
     pub answer_rx: Option<mpsc::Receiver<crate::events::Answer>>,
     pub composer_tx: mpsc::Sender<String>,
     pub composer_rx: Option<mpsc::Receiver<String>>,
+    /// Channel for sending images with the prompt
+    pub composer_images_tx: mpsc::Sender<Vec<crate::model::ImagePart>>,
+    pub composer_images_rx: Option<mpsc::Receiver<Vec<crate::model::ImagePart>>>,
     /// Prompts submitted while a turn runs arrive here (M44) and wait in `queue`.
     queue_rx: mpsc::Receiver<String>,
     queue: prompt_queue::PromptQueue,
@@ -166,6 +169,7 @@ impl TerminalApp {
         let (approval_tx, approval_rx) = mpsc::channel(16);
         let (answer_tx, answer_rx) = mpsc::channel(16);
         let (composer_tx, composer_rx) = mpsc::channel(16);
+        let (composer_images_tx, composer_images_rx) = mpsc::channel(16);
         let (queue_tx, queue_rx) = mpsc::channel(16);
         let (steer_tx, steer_rx) = mpsc::channel(16);
         let (palette_tx, palette_rx) = mpsc::channel(16);
@@ -209,6 +213,7 @@ impl TerminalApp {
         input_composer.on_submit(composer_tx.clone());
         input_composer.on_queue(queue_tx.clone());
         input_composer.on_steer(steer_tx);
+        input_composer.on_submit_images(composer_images_tx.clone());
         input_composer.on_command(palette_tx.clone());
 
         Ok(Self {
@@ -244,6 +249,8 @@ impl TerminalApp {
             answer_rx: Some(answer_rx),
             composer_tx,
             composer_rx: Some(composer_rx),
+            composer_images_tx,
+            composer_images_rx: Some(composer_images_rx),
             queue_rx,
             queue: prompt_queue::PromptQueue::default(),
             steer_rx,
@@ -293,6 +300,13 @@ impl TerminalApp {
     /// Get the composer receiver for receiving user prompts.
     pub fn take_composer_receiver(&mut self) -> Option<mpsc::Receiver<String>> {
         self.composer_rx.take()
+    }
+
+    /// Get the composer images receiver for receiving images with prompts.
+    pub fn take_composer_images_receiver(
+        &mut self,
+    ) -> Option<mpsc::Receiver<Vec<crate::model::ImagePart>>> {
+        self.composer_images_rx.take()
     }
 
     /// Check if a turn is in progress.
@@ -947,6 +961,8 @@ impl TerminalApp {
             ComposerMouse::Paste => {
                 if let Some(text) = self.clipboard.get_text() {
                     self.input_composer.paste(&text);
+                } else if let Some(image) = self.clipboard.get_image() {
+                    self.input_composer.paste_image(image);
                 }
                 return;
             }
@@ -981,6 +997,8 @@ impl TerminalApp {
         if !self.welcome_screen.is_visible() && clipboard::is_paste_key(key) {
             if let Some(text) = self.clipboard.get_text() {
                 self.handle_paste(&text);
+            } else if let Some(image) = self.clipboard.get_image() {
+                self.input_composer.paste_image(image);
             }
             return Ok(true);
         }

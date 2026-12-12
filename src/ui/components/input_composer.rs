@@ -5,6 +5,7 @@
 //! Slash commands inline: a lone `/word` (`/undo`, `/redo`, `/help`, `/provider`, …) runs the
 //! command instead of being sent to the model.
 
+use crate::model::ImagePart;
 use crate::ui::components::command_palette::CommandAction;
 use crate::ui::theme::{SemanticRole, Theme};
 use ratatui::{
@@ -149,6 +150,8 @@ pub struct InputComposer {
     /// Receives messages for the running turn (`Enter` while busy, M45). Without it `Enter`
     /// queues, as before.
     on_steer: Option<mpsc::Sender<String>>,
+    /// Channel for sending images with the prompt.
+    on_submit_images: Option<mpsc::Sender<Vec<ImagePart>>>,
     on_command: Option<mpsc::Sender<CommandAction>>,
     /// Submitted prompts and commands, oldest first (this session).
     history: Vec<String>,
@@ -158,6 +161,8 @@ pub struct InputComposer {
     history_draft: String,
     placeholder: String,
     show_key_hints: bool,
+    /// Images pasted into the composer, to be submitted with the prompt.
+    pending_images: Vec<ImagePart>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -193,12 +198,14 @@ impl InputComposer {
             on_submit: None,
             on_queue: None,
             on_steer: None,
+            on_submit_images: None,
             on_command: None,
             history: Vec::new(),
             history_pos: None,
             history_draft: String::new(),
             placeholder: "Describe what you want to do…".to_string(),
             show_key_hints: true,
+            pending_images: Vec::new(),
         }
     }
 
@@ -227,6 +234,11 @@ impl InputComposer {
     /// `Enter` during a turn steers and `Alt+Enter` queues; without it `Enter` queues.
     pub fn on_steer(&mut self, tx: mpsc::Sender<String>) {
         self.on_steer = Some(tx);
+    }
+
+    /// Set the channel for sending images with the prompt.
+    pub fn on_submit_images(&mut self, tx: mpsc::Sender<Vec<ImagePart>>) {
+        self.on_submit_images = Some(tx);
     }
 
     /// Set how many prompts are queued, for the hint row and the queue cap.
@@ -614,6 +626,21 @@ impl InputComposer {
         self.cursor_col = col;
     }
 
+    /// Paste an image into the composer. The image will be submitted with the next prompt.
+    pub fn paste_image(&mut self, image: ImagePart) {
+        self.pending_images.push(image);
+    }
+
+    /// Take any pending images, clearing the internal buffer.
+    pub fn take_pending_images(&mut self) -> Vec<ImagePart> {
+        std::mem::take(&mut self.pending_images)
+    }
+
+    /// Check if there are any pending images.
+    pub fn has_pending_images(&self) -> bool {
+        !self.pending_images.is_empty()
+    }
+
     /// Selection as an ordered `(start, end)` range; `None` if empty.
     fn selection_range(&self) -> Option<(Pos, Pos)> {
         let anchor = self.selection_anchor?;
@@ -860,9 +887,21 @@ impl InputComposer {
             if let Some(tx) = self.on_queue.as_ref().or(self.on_submit.as_ref()) {
                 let _ = tx.try_send(input);
             }
+            let images = self.take_pending_images();
+            if !images.is_empty()
+                && let Some(tx) = &self.on_submit_images
+            {
+                let _ = tx.try_send(images);
+            }
             self.queued += 1;
         } else if let Some(tx) = &self.on_submit {
             let _ = tx.try_send(input);
+            let images = self.take_pending_images();
+            if !images.is_empty()
+                && let Some(tx) = &self.on_submit_images
+            {
+                let _ = tx.try_send(images);
+            }
         }
         self.clear();
     }

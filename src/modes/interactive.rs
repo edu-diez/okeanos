@@ -279,6 +279,9 @@ pub(crate) async fn run_interactive_tui(
     let composer_rx = tui_app
         .take_composer_receiver()
         .context("composer receiver not available")?;
+    let composer_images_rx = tui_app
+        .take_composer_images_receiver()
+        .context("composer images receiver not available")?;
 
     // Create the ReAct loop with policy + approval wiring. It emits on the TUI's own event
     // channel, so everything it reports reaches the panels and the session log.
@@ -335,6 +338,7 @@ pub(crate) async fn run_interactive_tui(
         tui_app,
         loop_,
         composer_rx,
+        composer_images_rx,
         session_manager,
         (initial_prompt, startup_warning),
         model_tools,
@@ -552,11 +556,13 @@ mod tests {
 /// between frames), so tokens stream in, approvals can be answered and Esc/Ctrl+C can
 /// cancel. `initial_prompt` is submitted first, like a typed prompt.
 #[cfg(feature = "tui")]
+#[allow(clippy::too_many_arguments)]
 async fn run_tui_and_loop(
     cli: &Cli,
     mut tui_app: okeanos::ui::TerminalApp,
     mut loop_: okeanos::harness::react::ReactLoop<ActiveModel>,
     mut composer_rx: tokio::sync::mpsc::Receiver<String>,
+    mut composer_images_rx: tokio::sync::mpsc::Receiver<Vec<okeanos::model::ImagePart>>,
     session_manager: std::sync::Arc<tokio::sync::Mutex<okeanos::session::log::SessionManager>>,
     (initial_prompt, startup_warning): (Option<String>, Option<String>),
     mut model_tools: InteractiveModelTools,
@@ -749,15 +755,30 @@ async fn run_tui_and_loop(
             .or_else(|| composer_rx.try_recv().ok())
             .or_else(|| tui_app.take_next_queued());
         if let Some(user_prompt) = prompt {
-            run_turn(
-                &mut tui_app,
-                &mut loop_,
-                &session_manager,
-                &mut log_rx,
-                &mut shutdown_rx,
-                user_prompt,
-            )
-            .await?;
+            // Check for images submitted with this prompt
+            let images = composer_images_rx.try_recv().ok().unwrap_or_default();
+            if images.is_empty() {
+                run_turn(
+                    &mut tui_app,
+                    &mut loop_,
+                    &session_manager,
+                    &mut log_rx,
+                    &mut shutdown_rx,
+                    user_prompt,
+                )
+                .await?;
+            } else {
+                run_turn_with_images(
+                    &mut tui_app,
+                    &mut loop_,
+                    &session_manager,
+                    &mut log_rx,
+                    &mut shutdown_rx,
+                    user_prompt,
+                    images,
+                )
+                .await?;
+            }
         }
 
         // Cap frame rate
@@ -916,6 +937,98 @@ async fn run_turn(
 
     let result = {
         let turn = loop_.run_turn(user_prompt, turn_shutdown_rx);
+        tokio::pin!(turn);
+        loop {
+            tokio::select! {
+                result = &mut turn => break Some(result),
+                () = tokio::time::sleep(FRAME) => {
+                    pump_ui(tui_app, log_rx, session_manager).await?;
+                    // Quitting abandons the turn (dropping the future cancels it).
+                    if !tui_app.running || shutdown_rx.try_recv().is_ok() {
+                        tui_app.running = false;
+                        break None;
+                    }
+                }
+            }
+        }
+    };
+    tui_app.turn_shutdown_tx = None;
+
+    match result {
+        Some(Ok(decision)) => tui_app.set_pending_decision(decision),
+        Some(Err(ReactError::Interrupted)) => {
+            let _ = loop_.event_tx().send(Event::interrupted(true));
+            tui_app.set_pending_decision(LoopDecision::Stop("Turn cancelled by user".into()));
+        }
+        Some(Err(e)) => tui_app.set_pending_decision(LoopDecision::Stop(e.to_string())),
+        None => tui_app.set_pending_decision(LoopDecision::Stop("Quit during a turn".into())),
+    }
+    Ok(())
+}
+
+/// Run one user turn with images while keeping the UI responsive.
+#[cfg(feature = "tui")]
+async fn run_turn_with_images(
+    tui_app: &mut okeanos::ui::TerminalApp,
+    loop_: &mut okeanos::harness::react::ReactLoop<ActiveModel>,
+    session_manager: &std::sync::Arc<tokio::sync::Mutex<okeanos::session::log::SessionManager>>,
+    log_rx: &mut tokio::sync::broadcast::Receiver<okeanos::events::Event>,
+    shutdown_rx: &mut tokio::sync::mpsc::Receiver<()>,
+    user_prompt: String,
+    images: Vec<okeanos::model::ImagePart>,
+) -> anyhow::Result<()> {
+    use okeanos::events::{Event, LogLevel, Message, MessageRole};
+    use okeanos::harness::react::{LoopDecision, ReactError};
+
+    // Without a provider the loop would answer from the offline mock model. Send the
+    // user to the setup instead of pretending the task ran.
+    if loop_.model().is_unavailable()
+        || (loop_.model().is_mock() && std::env::var_os("OKEANOS_REPLAY_SESSION").is_none())
+    {
+        tui_app.input_composer.paste(&user_prompt);
+        if tui_app.provider_configured {
+            tui_app
+                .emit_log(
+                    LogLevel::Warn,
+                    "No usable model is selected. Choose one with /model or save a new default with /provider."
+                        .to_string(),
+                )
+                .await;
+            tui_app.open_model_picker().await;
+            return Ok(());
+        }
+        tui_app
+            .emit_log(
+                LogLevel::Warn,
+                "No provider is configured yet. Set one up to continue (type /provider to reopen this)."
+                    .to_string(),
+            )
+            .await;
+        tui_app.open_config_modal();
+        return Ok(());
+    }
+
+    let _ = loop_.event_tx().send(Event::Message(Message {
+        role: MessageRole::User,
+        content: user_prompt.clone(),
+        tool_calls: None,
+        tool_call_id: None,
+        ts: current_timestamp(),
+        thinking: None,
+        extras: okeanos::model::MessageExtras {
+            images: images.clone(),
+            ..Default::default()
+        },
+    }));
+
+    tui_app.set_turn_in_progress(true);
+
+    // Esc / Ctrl+C in the UI fire this to interrupt model generation.
+    let (turn_shutdown_tx, turn_shutdown_rx) = tokio::sync::mpsc::channel(1);
+    tui_app.turn_shutdown_tx = Some(turn_shutdown_tx);
+
+    let result = {
+        let turn = loop_.run_turn_with_images(user_prompt, images, turn_shutdown_rx);
         tokio::pin!(turn);
         loop {
             tokio::select! {

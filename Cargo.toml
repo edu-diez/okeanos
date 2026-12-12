@@ -61,7 +61,8 @@ rustls = { version = "0.23", optional = true, default-features = false, features
 pulldown-cmark = { version = "0.12", optional = true }
 syntect = { version = "5.0", optional = true, default-features = false, features = ["default-fancy"] }
 sha2 = "0.11.2"
-arboard = { version = "3.7.0", default-features = false, optional = true }
+arboard = { version = "3.7.0", default-features = false, features = ["image-data"], optional = true }
+base64 = { version = "0.23", optional = true }
 unicode-width = { version = "0.1", optional = true }
 similar = "3.2.1"
 
@@ -76,7 +77,7 @@ tempfile = "3.15"
 
 [features]
 default = ["tui", "config-file", "markdown"]
-tui = ["ratatui", "crossterm", "arboard", "unicode-width", "toml"] # toml: theme files
+tui = ["ratatui", "crossterm", "arboard", "unicode-width", "toml", "base64"] # toml: theme files
 config-file = ["toml"]
 rpc = ["jsonrpsee", "http", "futures-util"]
 mcp = ["rmcp", "rustls", "reqwest13"]
