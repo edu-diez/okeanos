@@ -456,6 +456,23 @@ impl<M: Model + 'static> ReactLoop<M> {
         };
         // Expand @file mentions (and optional scan) into the user message
         let prompt = self.expand_prompt(&prompt).await;
+
+        // If images were provided but the model doesn't support vision, warn and drop them.
+        let images = if !images.is_empty() && !self.model.capabilities().vision {
+            self.emit_log(
+                LogLevel::Warn,
+                format!(
+                    "Model '{}' does not support image inputs; {} image(s) will be ignored",
+                    self.model.model_id(),
+                    images.len()
+                ),
+            )
+            .await;
+            Vec::new()
+        } else {
+            images
+        };
+
         self.conversation
             .add_user_message_with_images(prompt, images)
             .context("failed to add user prompt")?;
