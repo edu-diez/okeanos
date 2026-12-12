@@ -9,6 +9,8 @@
 //! This module is feature-gated behind `config-file` (enabled by default).
 //! When the feature is disabled, only programmatic config construction is available.
 
+use std::io::Write;
+
 mod agent_profile;
 mod secret;
 pub mod trust;
@@ -877,6 +879,37 @@ impl Config {
         project: Option<&Path>,
     ) -> Result<Self, ConfigError> {
         file_load::load_from_raw(global, project)
+    }
+
+    /// Save the config to the user-level config file (global layer).
+    #[cfg(feature = "config-file")]
+    pub fn save_to_file(&self, _root: Option<&Path>) -> Result<(), String> {
+        let path = crate::context::memory::user_config_dir()
+            .map(|d| d.join("config.toml"))
+            .ok_or("Cannot locate your home directory for the config file.")?;
+
+        let mut out = String::new();
+        out.push_str(
+            "# okeanos configuration\n\
+             # Secrets can also be written as {env:VAR} or {file:path}.\n\n",
+        );
+        out.push_str(&toml::to_string_pretty(self).map_err(|e| e.to_string())?);
+
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("cannot create directory: {e}"))?;
+        }
+
+        // Write beside the target and rename, so a crash never leaves a half-written config.
+        let tmp = path.with_extension("toml.tmp");
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options
+            .open(&tmp)
+            .and_then(|mut f| f.write_all(out.as_bytes()))
+            .map_err(|e| format!("cannot write: {e}"))?;
+        std::fs::rename(&tmp, path).map_err(|e| format!("cannot replace: {e}"))
     }
 
     /// Validate configuration values after deserialization.

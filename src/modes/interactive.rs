@@ -649,6 +649,10 @@ async fn run_tui_and_loop(
             }
         }
 
+        if let Some(tier) = tui_app.take_tier_selection() {
+            let _ = set_model_tier(cli, &mut loop_, &mut tui_app, tier).await;
+        }
+
         // Check for undo/redo actions from command palette
         if let Ok(action) = tui_app.undo_redo_rx.try_recv() {
             match action {
@@ -872,6 +876,7 @@ async fn pump_ui(
             &tui_app.config_modal,
             &tui_app.model_picker,
             &tui_app.reasoning_picker,
+            &tui_app.tier_picker,
             &theme,
         )
     })?;
@@ -1195,4 +1200,89 @@ async fn switch_model(
         Err(e) => (LogLevel::Error, format!("Couldn't switch to {name}: {e}.")),
     };
     tui_app.emit_log(level, message).await;
+}
+
+/// Set the model tier for the current model and persist to config.
+#[cfg(feature = "tui")]
+async fn set_model_tier(
+    cli: &Cli,
+    loop_: &mut okeanos::harness::react::ReactLoop<ActiveModel>,
+    tui_app: &mut okeanos::ui::TerminalApp,
+    tier: okeanos::model::ModelTier,
+) -> Result<(), String> {
+    use okeanos::events::LogLevel;
+
+    let model_name = tui_app.get_current_model();
+    if model_name.is_empty() {
+        tui_app
+            .emit_log(
+                LogLevel::Warn,
+                "No model selected. Use /model first.".to_string(),
+            )
+            .await;
+        return Ok(());
+    }
+
+    let outcome = Config::load_raw(cli.root.as_deref())
+        .map_err(|e| format!("the configuration did not reload: {e}"))
+        .and_then(|mut config| {
+            // Update the model section with the new tier
+            let section = config.model.get_or_insert_with(Default::default);
+            section.tier = Some(tier.to_string().to_lowercase());
+            // Clear learned tier override
+            okeanos::model::profile::reset(&model_name).ok();
+            // Write the updated config
+            config
+                .save_to_file(cli.root.as_deref())
+                .map_err(|e| format!("failed to save config: {e}"))?;
+            Ok(())
+        });
+
+    match outcome {
+        Ok(()) => {
+            // Rebuild capabilities with the new tier
+            let config = Config::load_raw(cli.root.as_deref()).unwrap();
+            let mut caps = config.to_model_capabilities(None);
+            apply_learned_tier(&config, &model_name, &mut caps);
+            let model = build_active_model(&config, &model_name, &caps);
+            if model.is_mock() {
+                let _ = tui_app
+                    .emit_log(
+                        LogLevel::Error,
+                        "no usable provider (is an API key set?)".to_string(),
+                    )
+                    .await;
+                return Err("no usable provider (is an API key set?)".to_string());
+            }
+            let reasoning_reset = loop_.set_model(model);
+            tui_app.set_reasoning_options(
+                &model_name,
+                loop_.reasoning_levels(),
+                loop_.reasoning_level().map(|level| level.to_string()),
+            );
+            tui_app.offer_reasoning_picker();
+            if reasoning_reset {
+                tui_app
+                    .emit_log(
+                        LogLevel::Info,
+                        "Thinking reset to default because the new model does not support the selected level."
+                            .to_string(),
+                    )
+                    .await;
+            }
+            tui_app
+                .emit_log(
+                    LogLevel::Info,
+                    format!("Model tier set to {tier} for {model_name} (saved to config)."),
+                )
+                .await;
+            Ok(())
+        }
+        Err(e) => {
+            tui_app
+                .emit_log(LogLevel::Error, format!("Couldn't set tier: {e}."))
+                .await;
+            Err(e)
+        }
+    }
 }
