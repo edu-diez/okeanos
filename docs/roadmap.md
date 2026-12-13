@@ -76,6 +76,7 @@ Where okeanos is, how work is organized, and what is next. For the full release 
 | 0.44.0 | M53 | Opaque per-model reasoning levels, config/CLI/TUI/RPC selection, provider-aware request shaping and live status reporting |
 | 0.45.0 | M54 | Provider model-list metadata for capabilities and pricing, per-provider listing cache, and fail-closed runtime model switching |
 | 0.46.0 | — | TUI readability, responsive layout, and provider setup improvements; clearer `run` argument guidance |
+| — | M55 | Proactive clarification: model detects ambiguity and uses `ask` tool before acting (system prompt guidance, ambiguity heuristics, calibration to avoid over-asking, integration tests) |
 
 ## Next
 
@@ -118,6 +119,39 @@ Requirement: [FR-84](design/product-spec.md); code map: [architecture.md: listin
 Model listings now retain context/output limits, tool/vision/reasoning support, prices and chat-model type where the provider supplies them. Built-in provider shapes and common OpenAI-compatible aliases are parsed; `listing_fields` maps gateway-specific response paths. Untrusted values are validated, non-chat entries are excluded, and listing metadata layers above the catalog and below explicit configuration. Missing context size or tool support still fails closed with the exact `[models."<id>"]` key needed to declare it.
 
 Listings are cached by normalized provider base URL (never API key), refreshed in the background when stale, and fetched once with a five-second bound only when the selected model needs uncached capabilities. Setup and `/model` refresh the same cache from their existing requests. Listing prices override catalog prices per provider/model and remain below explicit `[models."<id>"]` rates. No dependency, event or UI element was added.
+
+### Proactive clarification (M55)
+
+Requirement: [FR-85](design/product-spec.md); code map: [architecture.md: proactive clarification](architecture.md#proactive-clarification-m55).
+
+The model now detects ambiguity in user requests and uses the built-in `ask` tool to clarify before acting, rather than guessing and iterating. This builds on the M42 `ask` tool infrastructure.
+
+**System prompt guidance**: The system prompt includes explicit instructions for when to ask:
+- When a requirement has multiple valid interpretations (e.g., "should this work for X or Y?")
+- When a user-facing label/name is needed but not specified
+- When a config choice affects behavior and the user hasn't expressed a preference
+- When the model would otherwise need to make an assumption about intent
+
+**Ambiguity heuristics**: Before executing a tool call or making a design decision, the model evaluates:
+- Are there multiple reasonable ways to interpret this request?
+- Would a wrong guess require significant rework?
+- Is the missing information something the user can easily provide?
+
+If yes to all three, the model formulates a focused question using `ask` with 2-4 options plus "Other…" and free text.
+
+**Calibration to avoid over-asking**:
+- Questions are only triggered for *actionable* ambiguities (where the answer changes the outcome)
+- Maximum 1 clarification per turn unless the user's answer introduces new ambiguity
+- The model prefers concrete options over open-ended questions
+- A "don't ask again for this session" option is offered for repeated patterns
+
+**Integration tests**:
+- `proactive_clarification::provider_label_ambiguity` — model asks for label when setting up a custom OpenAI-compatible provider
+- `proactive_clarification::multiple_provider_same_model` — model asks which provider when user says "use gpt-4" with multiple providers configured
+- `proactive_clarification::no_overask_on_clear_request` — model does not ask when intent is unambiguous
+- `proactive_clarification::calibration_session_memory` — model remembers user's preference within a session
+
+Headless/RPC parity: `question`/`answer` events work identically; the model can ask in any mode. The TUI question card (M42) renders the options. No new event types or UI elements.
 
 ### Shipped: input while the agent works (M44 in 0.36.0, M45 in 0.37.0)
 

@@ -478,6 +478,9 @@ pub struct ProviderSection {
     /// Provider-specific field paths in its model-list response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listing_fields: Option<std::collections::BTreeMap<String, String>>,
+    /// Optional user-assigned label for display (used for openai-compatible providers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

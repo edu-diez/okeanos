@@ -90,6 +90,8 @@ pub struct ConfigFormData {
     pub api_key: String,
     /// Optional SOCKS5/SOCKS5h proxy used only for this provider's API traffic.
     pub socks5_proxy: String,
+    /// Optional user-assigned label for openai-compatible providers (shown in model picker).
+    pub provider_label: String,
     pub model: String,
     /// Thinking level chosen on the confirm step; `None` is the model's default.
     pub reasoning: Option<String>,
@@ -102,8 +104,9 @@ pub enum ConfigStep {
     BaseUrl = 2,
     ApiKey = 3,
     Socks5Proxy = 4,
-    Model = 5,
-    Confirm = 6,
+    ProviderLabel = 5,
+    Model = 6,
+    Confirm = 7,
 }
 
 impl ConfigStep {
@@ -113,12 +116,13 @@ impl ConfigStep {
 
     pub fn title(self) -> &'static str {
         match self {
-            ConfigStep::Provider => "Step 1/6 — Provider",
-            ConfigStep::BaseUrl => "Step 2/6 — Base URL",
-            ConfigStep::ApiKey => "Step 3/6 — API Key",
-            ConfigStep::Socks5Proxy => "Step 4/6 — SOCKS5 Proxy",
-            ConfigStep::Model => "Step 5/6 — Model",
-            ConfigStep::Confirm => "Step 6/6 — Confirm & Save",
+            ConfigStep::Provider => "Step 1/7 — Provider",
+            ConfigStep::BaseUrl => "Step 2/7 — Base URL",
+            ConfigStep::ApiKey => "Step 3/7 — API Key",
+            ConfigStep::Socks5Proxy => "Step 4/7 — SOCKS5 Proxy",
+            ConfigStep::ProviderLabel => "Step 5/7 — Provider Label",
+            ConfigStep::Model => "Step 6/7 — Model",
+            ConfigStep::Confirm => "Step 7/7 — Confirm & Save",
         }
     }
 }
@@ -545,6 +549,9 @@ impl ConfigModal {
             ConfigStep::Socks5Proxy => {
                 Self::handle_text_input(key, &mut self.form.socks5_proxy, &mut self.cursor)
             }
+            ConfigStep::ProviderLabel => {
+                Self::handle_text_input(key, &mut self.form.provider_label, &mut self.cursor)
+            }
             ConfigStep::Model => self.handle_model_key(key),
             ConfigStep::Confirm => match key.code {
                 KeyCode::Left => {
@@ -619,6 +626,7 @@ impl ConfigModal {
             ConfigStep::BaseUrl => &mut self.form.base_url,
             ConfigStep::ApiKey => &mut self.form.api_key,
             ConfigStep::Socks5Proxy => &mut self.form.socks5_proxy,
+            ConfigStep::ProviderLabel => &mut self.form.provider_label,
             ConfigStep::Model => &mut self.form.model,
             ConfigStep::Provider | ConfigStep::Confirm => return,
         };
@@ -701,11 +709,26 @@ impl ConfigModal {
                 // Prefill base URL based on provider
                 let kind = self.form.provider_kind.unwrap();
                 self.form.base_url = kind.default_base_url().to_string();
+                // Pre-fill label for predefined providers
+                if matches!(kind, ProviderKind::OpenRouter) {
+                    self.form.provider_label = "OpenRouter".to_string();
+                } else {
+                    self.form.provider_label.clear();
+                }
                 ConfigStep::BaseUrl
             }
             ConfigStep::BaseUrl => ConfigStep::ApiKey,
             ConfigStep::ApiKey => ConfigStep::Socks5Proxy,
-            ConfigStep::Socks5Proxy => ConfigStep::Model,
+            ConfigStep::Socks5Proxy => {
+                // Show ProviderLabel step only for Custom OpenAI-compatible providers
+                let kind = self.form.provider_kind.unwrap_or(ProviderKind::OpenRouter);
+                if matches!(kind, ProviderKind::OpenAICompatible) {
+                    ConfigStep::ProviderLabel
+                } else {
+                    ConfigStep::Model
+                }
+            }
+            ConfigStep::ProviderLabel => ConfigStep::Model,
             ConfigStep::Model => ConfigStep::Confirm,
             ConfigStep::Confirm => ConfigStep::Confirm,
         };
@@ -723,7 +746,15 @@ impl ConfigModal {
             ConfigStep::BaseUrl => ConfigStep::Provider,
             ConfigStep::ApiKey => ConfigStep::BaseUrl,
             ConfigStep::Socks5Proxy => ConfigStep::ApiKey,
-            ConfigStep::Model => ConfigStep::Socks5Proxy,
+            ConfigStep::ProviderLabel => ConfigStep::Socks5Proxy,
+            ConfigStep::Model => {
+                let kind = self.form.provider_kind.unwrap_or(ProviderKind::OpenRouter);
+                if matches!(kind, ProviderKind::OpenAICompatible) {
+                    ConfigStep::ProviderLabel
+                } else {
+                    ConfigStep::Socks5Proxy
+                }
+            }
             ConfigStep::Confirm => ConfigStep::Model,
         };
         self.error = None;
@@ -736,6 +767,7 @@ impl ConfigModal {
             ConfigStep::BaseUrl => self.form.base_url.chars().count(),
             ConfigStep::ApiKey => self.form.api_key.chars().count(),
             ConfigStep::Socks5Proxy => self.form.socks5_proxy.chars().count(),
+            ConfigStep::ProviderLabel => self.form.provider_label.chars().count(),
             ConfigStep::Model => self.form.model.chars().count(),
             _ => 0,
         };
@@ -769,6 +801,9 @@ impl ConfigModal {
                 Some("API key is required for this provider.".into())
             }
             ConfigStep::Socks5Proxy => validate_socks5_proxy(&self.form.socks5_proxy).err(),
+            ConfigStep::ProviderLabel if self.form.provider_label.trim().is_empty() => {
+                Some("Provider label is required for OpenAI-compatible providers.".into())
+            }
             ConfigStep::Model if self.form.model.trim().is_empty() => {
                 Some("Model is required.".into())
             }
@@ -909,6 +944,7 @@ impl ConfigModal {
             ConfigStep::BaseUrl => self.render_base_url_step(&mut lines),
             ConfigStep::ApiKey => self.render_api_key_step(&mut lines),
             ConfigStep::Socks5Proxy => self.render_socks5_proxy_step(&mut lines),
+            ConfigStep::ProviderLabel => self.render_provider_label_step(&mut lines),
             ConfigStep::Model => {
                 // Room for the list: the body minus the fixed lines around it.
                 let rows = inner.height.saturating_sub(9).clamp(1, 10) as usize;
@@ -1064,6 +1100,33 @@ impl ConfigModal {
         if let Some(error) = self
             .current_step_error()
             .filter(|_| self.step == ConfigStep::Socks5Proxy)
+        {
+            lines.push(Line::from(vec![Span::styled(
+                error,
+                self.theme
+                    .style(SemanticRole::Error)
+                    .add_modifier(Modifier::BOLD),
+            )]));
+        }
+    }
+
+    fn render_provider_label_step(&self, lines: &mut Vec<Line>) {
+        lines.push(Line::from(vec![Span::styled(
+            "Provider label:",
+            self.theme
+                .style(SemanticRole::CanvasFg)
+                .add_modifier(Modifier::BOLD),
+        )]));
+        lines.push(Line::from(""));
+        lines.push(self.render_text_field(&self.form.provider_label, false));
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![Span::styled(
+            "Enter a short name for this provider (shown in the model picker).",
+            self.theme.style(SemanticRole::CanvasMuted),
+        )]));
+        if let Some(error) = self
+            .current_step_error()
+            .filter(|_| self.step == ConfigStep::ProviderLabel)
         {
             lines.push(Line::from(vec![Span::styled(
                 error,
@@ -1401,6 +1464,17 @@ fn apply_form(
     provider.insert("kind".into(), kind.config_kind().to_string().into());
     provider.insert("base_url".into(), form.base_url.trim().to_string().into());
     provider.insert("api_key".into(), api_key.to_string().into());
+    // Write provider label for OpenRouter and openai-compatible providers
+    if (matches!(kind, ProviderKind::OpenRouter) || matches!(kind, ProviderKind::OpenAICompatible))
+        && !form.provider_label.trim().is_empty()
+    {
+        provider.insert(
+            "label".into(),
+            form.provider_label.trim().to_string().into(),
+        );
+    } else {
+        provider.remove("label");
+    }
     let proxy = form.socks5_proxy.trim();
     if proxy.is_empty() {
         provider.remove("socks5_proxy");
@@ -1683,6 +1757,10 @@ mod tests {
         modal.next_step();
         assert_eq!(modal.step, ConfigStep::Socks5Proxy);
         modal.next_step();
+        // For OpenAICompatible, there's a ProviderLabel step before Model
+        assert_eq!(modal.step, ConfigStep::ProviderLabel);
+        modal.form.provider_label = "MyProvider".into();
+        modal.next_step();
         assert_eq!(modal.step, ConfigStep::Model);
         assert!(matches!(modal.models, ModelList::Loading));
 
@@ -1728,6 +1806,7 @@ mod tests {
     fn test_optional_socks5_proxy_validates_and_persists() {
         let mut modal = ConfigModal::new(test_theme());
         modal.show();
+        modal.form.provider_kind = Some(ProviderKind::Anthropic);
         modal.step = ConfigStep::Socks5Proxy;
         modal.form.socks5_proxy = "https://proxy.example:1080".into();
         modal.next_step();
@@ -1765,6 +1844,7 @@ mod tests {
             base_url: "https://example.com/v1".into(),
             api_key: key.into(),
             socks5_proxy: String::new(),
+            provider_label: String::new(),
             model: "my-model".into(),
             reasoning: None,
         }

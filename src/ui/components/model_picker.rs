@@ -19,6 +19,18 @@ use tokio::sync::oneshot;
 
 type Listing = Result<Vec<crate::model::list::ListedModel>, String>;
 
+/// Infer a human-readable label for a provider from its kind and base_url.
+/// Falls back to a generic label if no specific provider is recognized.
+fn infer_provider_label(kind: &str, _base_url: &str) -> String {
+    match kind {
+        "anthropic" => "Anthropic".to_string(),
+        "openai" => "OpenAI".to_string(),
+        "google" => "Google Gemini".to_string(),
+        "openai-compatible" => "OpenAI-compatible".to_string(),
+        _ => kind.to_string(),
+    }
+}
+
 pub(super) fn model_list_labels(entries: &[crate::model::list::ListedModel]) -> Vec<String> {
     let mut counts = HashMap::new();
     for entry in entries {
@@ -63,7 +75,17 @@ impl ModelSource {
         if let Some(section) = &config.provider
             && let Some(spec) = ProviderSpec::from_section(section)
         {
-            let label = section.kind.clone().unwrap_or_else(|| "default".into());
+            let kind = section.kind.clone().unwrap_or_else(|| "default".into());
+            let base_url = section
+                .base_url
+                .clone()
+                .unwrap_or_else(|| spec.kind.default_base_url().to_string());
+            // Use user-defined label if available, otherwise infer from base_url
+            let label = section
+                .label
+                .clone()
+                .filter(|l| !l.trim().is_empty())
+                .unwrap_or_else(|| infer_provider_label(&kind, &base_url));
             sources.push(Self::new(
                 label,
                 None,
@@ -76,6 +98,7 @@ impl ModelSource {
         named.sort_by_key(|(name, _)| name.as_str());
         for (name, section) in named {
             if let Some(spec) = ProviderSpec::from_section(section) {
+                // For named providers, the name is the label
                 sources.push(Self::new(
                     name.clone(),
                     Some(name.clone()),
@@ -678,6 +701,6 @@ api_key = "k2"
         .unwrap();
         let sources = ModelSource::from_config(&config);
         let labels: Vec<_> = sources.iter().map(|s| s.label.as_str()).collect();
-        assert_eq!(labels, ["openai", "anthropic"]);
+        assert_eq!(labels, ["OpenAI", "anthropic"]);
     }
 }
