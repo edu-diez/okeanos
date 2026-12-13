@@ -7,6 +7,10 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 ## [Unreleased]
 ### Changed
 - `max_iterations` is now optional and unset by default (no iteration limit); set it to cap iterations. `okeanos init` no longer writes `max_iterations = 50` (a config that has it keeps the limit).
+- **TUI**: `Ctrl+Q` is now the only quit shortcut; `Ctrl+D` no longer exits. Key hints updated accordingly.
+- **TUI**: Removed the unused "Custom command" entry from the command palette.
+### Fixed
+- **TUI**: The working spinner in the input composer now stays visible when a turn is running, even if a status message (e.g., permission mode change) is triggered via the command palette.
 
 ## [0.47.0]
 ### Added
