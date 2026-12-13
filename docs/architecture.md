@@ -155,7 +155,7 @@ Headless/RPC (JSON over stdout/stdio/HTTP)            │
 | Input | Composer (user types; while a turn runs `Enter` steers it through the `SteerInbox` (M45) and `Alt+Enter` queues prompts in `ui/prompt_queue.rs`, sent one at a time after the turn ends normally, M44) | CLI arg / RPC request |
 | Turn control | One `run_turn()` per user prompt | Continuous until done/error/cap |
 | Approval | Modal blocks composer | JSON event on stdout / RPC call |
-| Exit | Ctrl+D / `/quit` | Task complete / error / SIGINT |
+| Exit | Ctrl+Q / `/quit` | Task complete / error / SIGINT |
 
 - In both modes, the harness emits the **same event structs** (tui-design.md §7).
 - The TUI is a **renderer + input driver** in interactive mode; a **passive renderer** in headless mode (not used).

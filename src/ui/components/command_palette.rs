@@ -33,7 +33,6 @@ pub enum CommandAction {
     Model,
     Thinking,
     Tier,
-    Custom(String),
 }
 
 impl CommandAction {
@@ -56,7 +55,6 @@ impl CommandAction {
             CommandAction::Model => "/model",
             CommandAction::Thinking => "/thinking",
             CommandAction::Tier => "/tier",
-            CommandAction::Custom(s) => s,
         }
     }
 
@@ -84,7 +82,6 @@ impl CommandAction {
             CommandAction::Model => "Switch to another model of your providers",
             CommandAction::Thinking => "Set this session's reasoning level",
             CommandAction::Tier => "Set model tier (small/mid/frontier)",
-            CommandAction::Custom(_) => "Custom command",
         }
     }
 
@@ -116,7 +113,6 @@ impl CommandAction {
             CommandAction::Model,
             CommandAction::Thinking,
             CommandAction::Tier,
-            CommandAction::Custom(String::new()),
         ]
     }
 }

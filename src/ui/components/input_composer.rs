@@ -1,7 +1,7 @@
 //! Input composer component — multi-line text area per tui-design.md §5.9.
 //!
 //! Multi-line editing, Enter to submit, Shift+Enter for newline,
-//! Ctrl+C to cancel in-flight turn, Ctrl+D to exit.
+//! Ctrl+C to cancel in-flight turn, Ctrl+Q to exit.
 //! Slash commands inline: a lone `/word` (`/undo`, `/redo`, `/help`, `/provider`, …) runs the
 //! command instead of being sent to the model.
 
@@ -451,10 +451,6 @@ impl InputComposer {
                     self.clear();
                 }
                 true
-            }
-            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                // Ctrl+D: exit (handled by main loop)
-                false // Let main loop handle exit
             }
             KeyCode::Backspace => {
                 self.handle_backspace();
@@ -1020,11 +1016,12 @@ impl InputComposer {
     /// The hint row: a message to the user, the working indicator while a turn runs, or
     /// the key bindings.
     fn hint_text(&self) -> String {
-        if let ComposerStatus::Error(message) = &self.status {
-            return format!(" {message} ");
-        }
+        // Working hint takes priority when a turn is running
         if self.busy {
             return self.working_hint();
+        }
+        if let ComposerStatus::Error(message) = &self.status {
+            return format!(" {message} ");
         }
         let images_hint = if self.has_pending_images() {
             format!(" · {} image(s) attached", self.pending_images.len())
@@ -1033,7 +1030,7 @@ impl InputComposer {
         };
         match self.queued {
             0 => format!(
-                " Enter: send · Shift+Enter: newline · Ctrl+P: commands · Ctrl+D: exit{images_hint} "
+                " Enter: send · Shift+Enter: newline · Ctrl+P: commands · Ctrl+Q: exit{images_hint} "
             ),
             n => {
                 format!(

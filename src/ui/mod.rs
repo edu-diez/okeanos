@@ -1120,13 +1120,6 @@ impl TerminalApp {
                 self.toggle_theme();
                 return Ok(true);
             }
-            (KeyCode::Char('d'), KeyModifiers::CONTROL) => {
-                // Ctrl+D: exit
-                if !self.turn_in_progress && self.input_composer.get_input().is_empty() {
-                    self.running = false;
-                }
-                return Ok(true);
-            }
             (KeyCode::BackTab, _)
                 if !self.approval_modal.is_visible() && !self.command_palette.is_visible() =>
             {
@@ -1347,7 +1340,6 @@ impl TerminalApp {
             CommandAction::Thinking => self.open_reasoning_picker().await,
             CommandAction::Tier => self.open_tier_picker().await,
             CommandAction::Mcp => self.status_bar.show_mcp(),
-            CommandAction::Custom(_) => {}
         }
     }
 
