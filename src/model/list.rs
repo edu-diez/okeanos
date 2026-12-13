@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 /// Give up on a listing after this long; the user can still type a model name.
-const LIST_TIMEOUT: Duration = Duration::from_secs(15);
+pub const LIST_TIMEOUT: Duration = Duration::from_secs(15);
 pub const STARTUP_LIST_TIMEOUT: Duration = Duration::from_secs(5);
 pub const LISTING_CACHE_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 static CACHE_TEMP_ID: AtomicU64 = AtomicU64::new(0);
@@ -91,7 +91,8 @@ pub async fn list_model_entries_with_proxy(
     Ok(entries)
 }
 
-async fn fetch_listing_body(
+/// Fetch the raw listing body from a provider.
+pub async fn fetch_listing_body(
     kind: ProviderKind,
     base_url: &str,
     api_key: &str,
@@ -498,14 +499,26 @@ pub fn cached_listing(base_url: &str) -> Option<Vec<ListedModel>> {
 }
 
 pub fn cached_entry(base_url: &str, model_id: &str) -> Option<ListedModel> {
-    cached_listing(base_url)?.into_iter().find(|entry| {
-        entry.id.eq_ignore_ascii_case(model_id)
-            || model_id
-                .strip_suffix(&entry.id)
-                .is_some_and(|prefix| prefix.ends_with('/'))
-            // OpenRouter uses :variant suffixes (e.g., :free, :nitro). Strip them for matching.
-            || model_id.split(':').next().is_some_and(|base| base.eq_ignore_ascii_case(&entry.id))
-    })
+    let entries = cached_listing(base_url)?;
+    // First try exact match (including :variant suffixes)
+    if let Some(entry) = entries.iter().find(|e| e.id.eq_ignore_ascii_case(model_id)) {
+        return Some(entry.clone());
+    }
+    // Then try prefix match (for provider-prefixed IDs like "anthropic/claude-sonnet-4")
+    if let Some(entry) = entries.iter().find(|e| {
+        model_id
+            .strip_suffix(&e.id)
+            .is_some_and(|prefix| prefix.ends_with('/'))
+    }) {
+        return Some(entry.clone());
+    }
+    // Finally try stripping :variant suffixes (OpenRouter :free, :nitro, etc.)
+    // but only if no exact match was found above
+    let base = model_id.split(':').next()?;
+    entries
+        .iter()
+        .find(|e| e.id.eq_ignore_ascii_case(base))
+        .cloned()
 }
 
 pub fn listing_cache_is_stale(base_url: &str) -> bool {
