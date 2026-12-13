@@ -475,7 +475,8 @@ impl<M: Model + 'static> ReactLoop<M> {
 
         // Emit Todo events so the UI todo panel stays in sync with the todo tool's state.
         // This covers add, complete and list actions — the panel only updates on Event::Todo.
-        if is_todo && todo_ok
+        if is_todo
+            && todo_ok
             && let Some(todo_list) = self.get_todo_list()
         {
             for item in todo_list.list() {
