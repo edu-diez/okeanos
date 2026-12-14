@@ -60,6 +60,7 @@ impl<M: Model + 'static> ReactLoop<M> {
             answer_router_started: false,
             context_snapshot: None,
             question_seq: 0,
+            clarification_memory: std::collections::HashMap::new(),
             stall: StallDetector::default(),
             verify: None,
             checks: Vec::new(),

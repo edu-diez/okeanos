@@ -1,5 +1,7 @@
 use super::*;
 use crate::tool::ask::{ASK_TOOL, AskArgs};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 
 impl<M: Model + 'static> ReactLoop<M> {
     /// `ask`: show the user a question, pause until the answer arrives and return it.
@@ -20,6 +22,19 @@ impl<M: Model + 'static> ReactLoop<M> {
             .into_question(id.clone())
             .map_err(|e| ReactError::Tool(format!("invalid {ASK_TOOL} arguments: {e}")))?;
 
+        // Check clarification memory to avoid over-asking
+        let pattern_hash = Self::question_pattern_hash(&question);
+        if let Some(cached_answer) = self.clarification_memory.get(&pattern_hash) {
+            // Return the cached answer without asking the user
+            let answer = Answer::text(id.clone(), cached_answer.clone());
+            self.emit_event(Event::Answer(answer.clone()));
+            let outcome =
+                crate::tool::ask::outcome(&question, &answer).map_err(ReactError::Tool)?;
+            let mut result = self.ok_tool_result(&tool_call, outcome.output).await;
+            result.cancelled = outcome.cancelled;
+            return Ok(result);
+        }
+
         self.emit_tool_call(ToolCall {
             status: ToolCallStatus::Pending,
             ..tool_call.clone()
@@ -29,10 +44,28 @@ impl<M: Model + 'static> ReactLoop<M> {
         let answer = self.wait_for_answer(&id, shutdown_rx).await?;
         self.emit_event(Event::Answer(answer.clone()));
 
+        // Store the answer in clarification memory if it's a concrete choice
+        if let Some(answer_text) = &answer.answer
+            && !answer_text.is_empty()
+        {
+            self.clarification_memory
+                .insert(pattern_hash, answer_text.clone());
+        }
+
         let outcome = crate::tool::ask::outcome(&question, &answer).map_err(ReactError::Tool)?;
         let mut result = self.ok_tool_result(&tool_call, outcome.output).await;
         result.cancelled = outcome.cancelled;
         Ok(result)
+    }
+
+    /// Compute a hash of the question pattern (question text + option labels) for memory lookup.
+    fn question_pattern_hash(question: &crate::events::Question) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        question.question.hash(&mut hasher);
+        for opt in &question.options {
+            opt.label.hash(&mut hasher);
+        }
+        hasher.finish()
     }
 
     /// Wait for the `Answer` to question `id`. Resolves as `unavailable` when no answer

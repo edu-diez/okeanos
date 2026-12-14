@@ -141,6 +141,9 @@ pub struct ReactLoop<M: Model> {
     context_snapshot: Option<Arc<RwLock<crate::context::ContextBreakdown>>>,
     /// Questions asked so far; makes question ids unique within the loop.
     question_seq: u64,
+    /// Session memory for proactive clarification: tracks question patterns to avoid over-asking.
+    /// Maps a question pattern hash to the user's answer, so we don't ask the same thing twice.
+    clarification_memory: std::collections::HashMap<u64, String>,
     /// Signature of the previous tool call and its consecutive repeat count.
     stall: StallDetector,
     verify: Option<verify::VerifyConfig>,

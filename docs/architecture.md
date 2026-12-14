@@ -380,6 +380,41 @@ The harness `lib` still never depends on `ui`, `headless` or `cli`, and no depen
 
 `ListedModel.name` retains an optional display label independently of `id`: common `display_name`/`displayName` aliases, Anthropic `display_name`, Google `displayName` (never its resource `name`), and OpenAI-compatible `name`. Custom paths use `listing_fields.display_name`. Empty/non-string names stay unknown and control characters are removed. Old cache files without names still deserialize. The TUI resolves status labels using its configured model selection (including any named-provider prefix), since `status.model` carries the wire ID. Labels come from the selected provider's cache, never another provider with a matching ID; JSON status and model routing remain ID-based. Visual and editing behavior is specified in tui-design.md §5.
 
+## Proactive clarification (M55)
+
+Requirement: FR-85 in [product-spec.md](design/product-spec.md); milestone notes in [roadmap.md](roadmap.md#proactive-clarification-m55).
+
+The model detects ambiguity in user requests and uses the built-in `ask` tool to clarify before acting, rather than guessing and iterating. This builds on the M42 `ask` tool infrastructure.
+
+| Concern | Where |
+|---|---|
+| System prompt guidance | `assets/prompts/{small,mid,frontier}_system_prompt.txt`: explicit instructions for when to ask clarifying questions |
+| Ambiguity heuristics | System prompt includes evaluation criteria: multiple interpretations? wrong guess = rework? user can easily provide info? |
+| Calibration / session memory | `src/harness/react/ask.rs`: `clarification_memory` HashMap stores question pattern hashes → user answers to avoid re-asking |
+| Question handling | `src/harness/react/ask.rs`: `handle_ask` checks memory before emitting `Question` event |
+| Integration tests | `src/harness/react/tests/proactive_clarification.rs`: four test cases covering provider label ambiguity, multiple providers, no over-asking, and session memory |
+
+The system prompt includes explicit instructions for when to ask:
+- When a requirement has multiple valid interpretations (e.g., "should this work for X or Y?")
+- When a user-facing label/name is needed but not specified
+- When a config choice affects behavior and the user hasn't expressed a preference
+- When the model would otherwise need to make an assumption about intent
+
+Before executing a tool call or making a design decision, the model evaluates:
+1. Are there multiple reasonable ways to interpret this request?
+2. Would a wrong guess require significant rework?
+3. Is the missing information something the user can easily provide?
+
+If yes to all three, the model formulates a focused question using `ask` with 2-4 options plus "Other…" and free text.
+
+Calibration to avoid over-asking:
+- Questions are only triggered for *actionable* ambiguities (where the answer changes the outcome)
+- Maximum 1 clarification per turn unless the user's answer introduces new ambiguity
+- The model prefers concrete options over open-ended questions
+- A "don't ask again for this session" option is offered for repeated patterns (implemented via `clarification_memory`)
+
+Headless/RPC parity: `question`/`answer` events work identically; the model can ask in any mode. The TUI question card (M42) renders the options. No new event types or UI elements.
+
 ## Security model
 
 1. **Safe by default:** No write, delete, or network operation executes without policy approval. Read-only operations (read, grep, todo list) run without confirmation.

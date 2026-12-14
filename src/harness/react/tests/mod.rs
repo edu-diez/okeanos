@@ -4,6 +4,7 @@ mod common;
 mod model_calls;
 mod output_limit;
 mod parallel;
+mod proactive_clarification;
 mod prompt;
 mod recording;
 mod steering;
