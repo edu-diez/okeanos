@@ -39,7 +39,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v4
 
@@ -75,11 +75,52 @@ jobs:
             exit 1
           fi
 
+  # Runs in parallel with test/build-matrix but is not a dependency of builds, so a
+  # GitHub macOS runner queue/timeout does not block Linux/Windows binaries.
+  test-macos:
+    name: Test (macos-latest)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: cargo-${{ hashFiles('**/Cargo.lock') }}-test-macos-latest
+
+      - name: Run tests
+        run: cargo test --all-features
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Test npm package
+        run: node --test npm/test.js
+
+      - name: Check npm package
+        run: npm pack --dry-run --ignore-scripts
+
+      - name: Check release tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          if [ "$GITHUB_REF_NAME" != "v$VERSION" ]; then
+            echo "::error::Release tag $GITHUB_REF_NAME does not match package version $VERSION"
+            exit 1
+          fi
+
   build-matrix:
     name: Build ${{ matrix.os }} (${{ matrix.target }})
     needs: [check, test]
     runs-on: ${{ matrix.os }}
     strategy:
+      fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
