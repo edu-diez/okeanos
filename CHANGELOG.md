@@ -8,14 +8,23 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 
 ## [0.48.0]
 ### Added
-- M55: Proactive clarification — the model detects ambiguity in user requests and uses the built-in `ask` tool to clarify before acting. System prompts include explicit guidance for when to ask (multiple interpretations, missing labels/names, config choices, assumptions about intent). Ambiguity heuristics evaluate whether there are multiple reasonable interpretations, whether a wrong guess requires significant rework, and whether the user can easily provide the missing information. Calibration avoids over-asking: only actionable ambiguities trigger questions, maximum one clarification per turn, concrete options preferred over open-ended questions, and session memory (`clarification_memory`) remembers user preferences to avoid re-asking the same question. Integration tests cover provider label ambiguity, multiple providers for the same model, no over-asking on clear requests, and session memory calibration.
+- **M55: Proactive clarification** — the model detects ambiguity in user requests and uses the built-in `ask` tool to clarify before acting. Mid and frontier system prompts include guidance for when to ask (multiple interpretations, missing labels/names, config choices, assumptions about intent) and calibration to avoid over-asking (actionable ambiguities only, max one clarification per turn, concrete options preferred). Session memory (`clarification_memory`) remembers resolved user preferences to avoid re-asking identical non-generic questions within a session.
+- **TUI**: Paste images from the clipboard into the input composer (`Ctrl+V`, `Shift+Insert`, or right-click). Pasted images are encoded as PNG (capped at 5 MiB), shown as inline `[Image N]` markers that stay synchronized when edited or deleted, and remain bound to their prompt when queued or recalled. Sending images to a non-vision model warns and strips them instead of failing at the provider.
+- **TUI**: `/tier` command opens an interactive model tier picker (`auto`, `small`, `mid`, `frontier`). Choosing a tier saves or clears `[models."<id>"].tier` in the user's global `config.toml` (preserving `{env:VAR}`/`{file:path}` secrets), clears any learned tier override, and reloads the running session's prompt, tools, and generation settings live.
+- **TUI**: Cross-message grouping collapses consecutive empty-content assistant turns of completed local read-only calls (`read`/`grep`/`glob`) into a single expandable `Explored` row, including across streamed thinking iterations.
+- **Provider labels**: `[provider]` and `[providers.<name>]` support an optional `label` field for display in `/model`. Provider setup (`/provider`) prefills `OpenRouter` and `Ollama` and prompts for a label on custom OpenAI-compatible providers.
+- **CLI**: `okeanos models listing <name> [--refresh]` inspects or refreshes a provider's cached model listing entry.
 
 ### Changed
 - `max_iterations` is now optional and unset by default (no iteration limit); set it to cap iterations. `okeanos init` no longer writes `max_iterations = 50` (a config that has it keeps the limit).
 - **TUI**: `Ctrl+Q` is now the only quit shortcut; `Ctrl+D` no longer exits. Key hints updated accordingly.
 - **TUI**: Removed the unused "Custom command" entry from the command palette.
+
 ### Fixed
-- **TUI**: The working spinner in the input composer now stays visible when a turn is running, even if a status message (e.g., permission mode change) is triggered via the command palette.
+- **TUI**: The todo sidebar now updates live when todo items are added or completed (including completions from delegated sub-agents).
+- **TUI**: Clicking the context summary (`~X (Y%)`) in the status bar no longer collides with the cost estimate (`~$X.XX`).
+- **TUI**: The working spinner in the input composer stays visible when permission mode changes during a running turn, while in-turn errors remain visible.
+- **Model metadata**: Provider listing cache lookup now prioritizes exact model ID matches (including `:variant` suffixes such as OpenRouter `:free`) before case-insensitive provider-prefix and base-model fallbacks, fixing context-window percentage and vision detection.
 
 ## [0.47.0]
 ### Added
