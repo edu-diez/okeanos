@@ -604,6 +604,16 @@ impl TerminalApp {
             .show(&self.get_current_model(), current_tier);
     }
 
+    /// Offer the tier picker for the current model with a guessed tier (no benchmark rank).
+    /// Returns false during a turn, so the caller can offer it again later.
+    pub fn offer_tier_picker(&mut self, suggested: crate::model::ModelTier) -> bool {
+        if self.turn_in_progress {
+            return false;
+        }
+        self.tier_picker.offer(&self.get_current_model(), suggested);
+        true
+    }
+
     fn get_current_tier(&self) -> Option<crate::model::ModelTier> {
         self.status_bar.current_tier_override()
     }

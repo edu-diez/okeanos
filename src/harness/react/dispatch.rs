@@ -295,7 +295,8 @@ impl<M: Model + 'static> ReactLoop<M> {
         if let Some(result) = self.check_doom_loop(&tool_call).await? {
             return Ok(result);
         }
-        if self.call_is_valid(&tool_call) {
+        let valid = self.call_is_valid(&tool_call);
+        if valid {
             self.recovery.note_call(true);
         } else {
             self.recovery.call_fallback_pending = true;
@@ -331,6 +332,11 @@ impl<M: Model + 'static> ReactLoop<M> {
         };
         if result.ok {
             self.note_successful_file_change(&result.name, &result.args);
+        }
+        // Invalid calls are already counted; only well-formed calls can fail semantically.
+        if valid {
+            self.recovery
+                .note_outcome(&result.name, &result.args, result.ok, &result.output);
         }
         match self
             .stall

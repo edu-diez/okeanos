@@ -16,7 +16,8 @@ pub struct TierConfig {
     pub generation_params: GenerationParams,
     /// Selective context configuration.
     pub selective_context: SelectiveContextConfig,
-    /// Whether to include thinking channel in context (replayed for frontier, not for small).
+    /// Whether to include the thinking channel in context. Set by [`TierConfig::from_capabilities`]
+    /// from the thinking capability and window size; the tier defaults only apply without it.
     pub replay_thinking: bool,
     /// Maximum bytes of a tool result shown to the model (head/tail truncated).
     pub tool_output_cap: usize,
@@ -96,15 +97,18 @@ impl TierConfig {
     }
 
     /// Create a tier config from model capabilities (allows override from config).
-    /// Sampling and thinking replay follow the tier; budgets (output tokens, tool-result
-    /// cap, selective context) follow [`ModelCapabilities::resource_tier`], so a weak model
-    /// with a roomy window is not starved.
+    /// Sampling follows the tier; budgets (output tokens, tool-result cap, selective
+    /// context) follow [`ModelCapabilities::resource_tier`], so a weak model with a roomy
+    /// window is not starved. Thinking is replayed only when the model thinks and has a
+    /// 128k+ window: the tier says how capable a model is, not whether its reasoning helps
+    /// on later turns.
     pub fn from_capabilities(capabilities: &ModelCapabilities) -> Self {
         let mut config = Self::for_tier(capabilities.tier);
         let resources = Self::for_tier(capabilities.resource_tier());
         config.generation_params.max_tokens = resources.generation_params.max_tokens;
         config.selective_context = resources.selective_context;
         config.tool_output_cap = resources.tool_output_cap;
+        config.replay_thinking = capabilities.thinking && capabilities.max_context >= 128_000;
         if capabilities.max_output > 0 {
             config.generation_params.max_tokens = Some(capabilities.max_output.min(8192));
         }
@@ -142,6 +146,33 @@ mod tests {
         assert_eq!(config.generation_params.temperature, Some(0.7));
         assert_eq!(config.generation_params.max_tokens, Some(8192));
         assert!(config.replay_thinking);
+    }
+
+    #[test]
+    fn thinking_replay_needs_thinking_and_a_large_window() {
+        let base = ModelCapabilities {
+            tier: ModelTier::Frontier,
+            thinking: true,
+            max_context: 200_000,
+            ..Default::default()
+        };
+        assert!(TierConfig::from_capabilities(&base).replay_thinking);
+        let no_thinking = ModelCapabilities {
+            thinking: false,
+            ..base.clone()
+        };
+        assert!(!TierConfig::from_capabilities(&no_thinking).replay_thinking);
+        let small_window = ModelCapabilities {
+            max_context: 64_000,
+            ..base.clone()
+        };
+        assert!(!TierConfig::from_capabilities(&small_window).replay_thinking);
+        // A tier that thinks with a large window replays even when it is not Frontier.
+        let mid = ModelCapabilities {
+            tier: ModelTier::Mid,
+            ..base
+        };
+        assert!(TierConfig::from_capabilities(&mid).replay_thinking);
     }
 
     #[test]

@@ -120,6 +120,12 @@ Model listings now retain context/output limits, tool/vision/reasoning support, 
 
 Listings are cached by normalized provider base URL (never API key), refreshed in the background when stale, and fetched once with a five-second bound only when the selected model needs uncached capabilities. Setup and `/model` refresh the same cache from their existing requests. Listing prices override catalog prices per provider/model and remain below explicit `[models."<id>"]` rates. No dependency, event or UI element was added.
 
+### Shipped: data-driven model tiers (M56, next minor release)
+
+Requirements: [FR-23](design/product-spec.md), [FR-30](design/product-spec.md), [FR-66](design/product-spec.md); code map: [architecture.md: model tiers](architecture.md).
+
+Tiers come from each model's coding percentile across models.dev's per-model benchmarks, not from names or fixed price cutoffs, so they follow the field as it moves. A model without a rank is offered the tier picker once, and `/model` now reloads the new model's tier and prompt. Thinking replay follows the thinking capability and window size, and failed edits count toward the learned downgrade. The listing price bug where a `$0` rate hid the catalog price is fixed in the same change.
+
 ### Shipped: proactive clarification (M55 in 0.48.0)
 
 Requirement: [FR-85](design/product-spec.md); code map: [architecture.md: proactive clarification](architecture.md#proactive-clarification-m55).
