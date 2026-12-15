@@ -23,7 +23,8 @@ pub struct TierPicker {
     current: Option<ModelTier>,
     selected: usize,
     first_visible: usize,
-    result: Option<ModelTier>,
+    /// `None` = no selection / cancelled; `Some(None)` = auto; `Some(Some(tier))` = explicit tier.
+    result: Option<Option<ModelTier>>,
     panel: Cell<RRect>,
     rows: Cell<(u16, usize, usize)>,
 }
@@ -76,7 +77,7 @@ impl TierPicker {
         self.visible = false;
     }
 
-    pub fn take_selection(&mut self) -> Option<ModelTier> {
+    pub fn take_selection(&mut self) -> Option<Option<ModelTier>> {
         self.result.take()
     }
 
@@ -98,7 +99,7 @@ impl TierPicker {
 
     fn accept(&mut self) {
         if let Some(tier) = self.tiers.get(self.selected) {
-            self.result = *tier;
+            self.result = Some(*tier);
             self.hide();
         }
     }
@@ -110,12 +111,29 @@ impl TierPicker {
                 self.hide();
                 true
             }
+            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.hide();
+                true
+            }
             KeyCode::Up => {
                 self.move_selection(-1);
                 true
             }
             KeyCode::Down => {
                 self.move_selection(1);
+                true
+            }
+            KeyCode::Home => {
+                if !self.tiers.is_empty() {
+                    self.selected = 0;
+                    self.first_visible = 0;
+                }
+                true
+            }
+            KeyCode::End => {
+                if !self.tiers.is_empty() {
+                    self.move_selection(self.tiers.len() as isize);
+                }
                 true
             }
             KeyCode::Enter => {
@@ -138,6 +156,9 @@ impl TierPicker {
         use crossterm::event::MouseEventKind;
         let panel = self.panel.get();
         if !rect_contains(panel, mouse.column, mouse.row) {
+            if matches!(mouse.kind, MouseEventKind::Down(_)) {
+                self.hide();
+            }
             return;
         }
         let inner = panel.inner(ratatui::layout::Margin::new(1, 1));
@@ -165,7 +186,7 @@ impl TierPicker {
         if !self.visible {
             return;
         }
-        let width = area.width.min(40);
+        let width = area.width.min(54);
         let height = (self.tiers.len().clamp(1, 10) as u16 + 4).min(area.height.saturating_sub(1));
         let panel = RRect::new(
             area.x + (area.width.saturating_sub(width)) / 2,
@@ -264,6 +285,22 @@ mod tests {
         picker.move_selection(-2);
         assert_eq!(picker.selected, 1);
         picker.accept();
-        assert_eq!(picker.take_selection(), Some(ModelTier::Small));
+        assert_eq!(picker.take_selection(), Some(Some(ModelTier::Small)));
+    }
+
+    #[test]
+    fn test_tier_picker_auto_selection_distinct_from_cancel() {
+        let mut picker = TierPicker::new(test_theme());
+        picker.show("test-model", Some(ModelTier::Mid));
+        // Move to index 0 ("auto")
+        picker.move_selection(-10);
+        assert_eq!(picker.selected, 0);
+        picker.accept();
+        assert_eq!(picker.take_selection(), Some(None));
+
+        // Esc should produce None (cancelled), not Some(None)
+        picker.show("test-model", Some(ModelTier::Mid));
+        picker.hide();
+        assert_eq!(picker.take_selection(), None);
     }
 }

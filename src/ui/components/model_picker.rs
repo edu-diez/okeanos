@@ -98,9 +98,13 @@ impl ModelSource {
         named.sort_by_key(|(name, _)| name.as_str());
         for (name, section) in named {
             if let Some(spec) = ProviderSpec::from_section(section) {
-                // For named providers, the name is the label
+                let label = section
+                    .label
+                    .clone()
+                    .filter(|l| !l.trim().is_empty())
+                    .unwrap_or_else(|| name.clone());
                 sources.push(Self::new(
-                    name.clone(),
+                    label,
                     Some(name.clone()),
                     spec,
                     section.listing_fields.clone(),

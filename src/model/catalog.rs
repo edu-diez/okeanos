@@ -276,12 +276,8 @@ fn lookup_in<'a>(entries: &'a [CatalogEntry], model: &str) -> Option<&'a Catalog
     entries
         .iter()
         .filter(|e| {
-            name.strip_prefix(e.id.as_str()).is_some_and(|rest| {
-                rest.is_empty()
-                        || rest.starts_with(['-', '@'])
-                        // Accept date suffixes like -20241022, -20250929
-                        || (rest.starts_with('-') && rest[1..].chars().all(|c| c.is_ascii_digit()))
-            })
+            name.strip_prefix(e.id.as_str())
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with(['-', '@']))
         })
         .max_by_key(|e| e.id.len())
 }

@@ -204,8 +204,12 @@ enum HeaderKind {
     Thinking,
     /// Consecutive read-only calls within one message: reveal or hide the individual rows.
     Group,
-    /// Cross-message group of single read-only calls: reveal or hide the individual calls.
+    /// Cross-message group of read-only calls: reveal or hide the individual calls.
     CrossGroup,
+    /// Tool call header inside a cross-message group: carries `msg_idx`; `item` is `tc_idx`.
+    CrossCall(usize),
+    /// "… N more" row inside a cross-message group: carries `msg_idx`; `item` is `tc_idx`.
+    CrossMoreRows(usize),
     /// Tool call header: expand or collapse it.
     Call,
     /// Tool result header: expand or collapse it.
@@ -307,14 +311,12 @@ struct CrossGroup {
     start: usize,
     /// Index of the last message in the group (inclusive).
     end: usize,
-    /// The tool call id of the first message's call (used as the group id for open/close).
+    /// The tool call id of the first message's first call (used as the group id for open/close).
     group_id: String,
-    /// Counts of each read-only tool in the group.
-    kind_counts: std::collections::HashMap<String, usize>,
+    /// Counts of `[read, grep, glob]` calls in the group (canonical display order).
+    counts: [usize; 3],
     /// Number of failed calls in the group.
     failed: usize,
-    /// Number of pending calls in the group.
-    pending: usize,
 }
 
 impl ConversationPane {
@@ -570,7 +572,6 @@ impl ConversationPane {
     /// Add a new message to the conversation. An assistant message replaces the block
     /// streamed from `thinking` events for the same model call, keeping its open state.
     fn add_message(&mut self, message: Message) {
-        self.hide_completed_inspection_thinking(&message);
         let mut rendered = RenderedMessage {
             message,
             tool_calls: Vec::new(),
@@ -583,6 +584,8 @@ impl ConversationPane {
             notice: None,
         };
 
+        // Remove any streaming/thinking placeholder for this model call BEFORE checking
+        // the previous completed message for inspection-thinking cleanup.
         if rendered.message.role == MessageRole::Assistant
             && let Some(idx) = self.last_message_index()
             && (self.messages[idx].thinking_pending || self.messages[idx].is_streaming)
@@ -591,39 +594,34 @@ impl ConversationPane {
             rendered.thinking_open = pending.thinking_open;
         }
 
+        self.hide_completed_inspection_thinking(&rendered.message);
         self.push_item(rendered);
     }
 
-    /// Hide the reasoning from a completed inspection iteration as the next one begins. This is
-    /// deliberately limited to presentation; both assistant entries and all tool events remain
-    /// independently addressable in the transcript and session log.
+    /// Hide the reasoning from a completed inspection iteration once the next assistant
+    /// message arrives. This is deliberately limited to presentation; both assistant entries
+    /// and all tool events remain independently addressable in the transcript and session log.
     fn hide_completed_inspection_thinking(&mut self, message: &Message) {
-        if message.role != MessageRole::Assistant
-            || !message.content.trim().is_empty()
-            || message
-                .tool_calls
-                .as_ref()
-                .is_none_or(|calls| calls.len() != 1)
-            || !message
-                .tool_calls
-                .as_ref()
-                .is_some_and(|calls| is_read_only_call(&calls[0]))
-        {
+        if message.role != MessageRole::Assistant {
             return;
         }
 
-        let Some(previous) = self.messages.back_mut() else {
+        let Some(prev_idx) = self.last_message_index() else {
             return;
         };
+        let previous = &mut self.messages[prev_idx];
         if previous.notice.is_some()
             || previous.message.role != MessageRole::Assistant
             || !previous.message.content.trim().is_empty()
             || previous.is_streaming
             || previous.thinking_pending
-            || previous.tool_calls.len() != 1
-            || !is_read_only_call(&previous.tool_calls[0].call)
-            || !previous.tool_results.iter().any(|result| {
-                result.result.id == previous.tool_calls[0].call.id && result.result.ok
+            || previous.tool_calls.is_empty()
+            || !previous.tool_calls.iter().all(|tc| {
+                is_read_only_call(&tc.call)
+                    && previous
+                        .tool_results
+                        .iter()
+                        .any(|result| result.result.id == tc.call.id && result.result.ok)
             })
         {
             return;
@@ -876,9 +874,20 @@ impl ConversationPane {
         }
     }
 
-    /// Scroll up by one message: select the previous one and bring it into view.
+    /// Scroll up by one unit/message: select the previous one and bring it into view.
     pub fn scroll_up(&mut self) {
         self.auto_scroll = false;
+        if !self.unit_kinds.is_empty() {
+            let i = self
+                .selected
+                .unwrap_or(self.unit_kinds.len().saturating_sub(1))
+                .min(self.unit_kinds.len().saturating_sub(1));
+            if i > 0 {
+                self.selected = Some(i - 1);
+            }
+            self.reveal_selected = true;
+            return;
+        }
         let i = self
             .selected
             .unwrap_or(self.messages.len().saturating_sub(1));
@@ -893,8 +902,18 @@ impl ConversationPane {
         self.reveal_selected = true;
     }
 
-    /// Scroll down by one message: select the next one and bring it into view.
+    /// Scroll down by one unit/message: select the next one and bring it into view.
     pub fn scroll_down(&mut self) {
+        if !self.unit_kinds.is_empty() {
+            let i = self.selected.unwrap_or(0);
+            if i + 1 < self.unit_kinds.len() {
+                self.selected = Some(i + 1);
+                self.reveal_selected = true;
+            } else {
+                self.scroll_to_bottom();
+            }
+            return;
+        }
         let i = self.selected.unwrap_or(0);
         if let Some((next, _)) = self
             .messages
@@ -910,11 +929,13 @@ impl ConversationPane {
         }
     }
 
-    /// Scroll to bottom (latest message) and follow the stream again.
+    /// Scroll to bottom (latest unit/message) and follow the stream again.
     pub fn scroll_to_bottom(&mut self) {
         self.auto_scroll = true;
         self.reveal_selected = false;
-        if !self.messages.is_empty() {
+        if !self.unit_kinds.is_empty() {
+            self.selected = Some(self.unit_kinds.len() - 1);
+        } else if !self.messages.is_empty() {
             self.selected = Some(self.messages.len() - 1);
         }
     }
@@ -983,18 +1004,45 @@ impl ConversationPane {
 
         // If unit_kinds is populated (after render), use unit indices
         if !self.unit_kinds.is_empty() && selected_idx < self.unit_kinds.len() {
-            // Handle cross-group first
+            // Handle cross-group first (same 4-step Enter cycle as intra-message groups)
             if let Some(UnitKind::CrossGroup(cg_idx)) = self.unit_kinds.get(selected_idx) {
                 if let Some(group) = self.cross_groups.get(*cg_idx) {
                     let id = group.group_id.clone();
+                    let start = group.start;
+                    let end = group.end.min(self.messages.len().saturating_sub(1));
                     if !self.open_groups.contains(&id) {
-                        // Closed -> open
+                        // 1. Closed -> open group
                         self.open_groups.insert(id);
-                    } else {
-                        // Open -> expand first call
-                        if group.start < self.messages.len() {
-                            self.toggle_expand(group.start, true, 0);
+                    } else if (start..=end)
+                        .any(|m| self.messages[m].tool_calls.iter().any(|tc| !tc.expanded))
+                    {
+                        // 2. Open -> expand all calls
+                        for msg in self.messages.iter_mut().take(end + 1).skip(start) {
+                            for tc in &mut msg.tool_calls {
+                                tc.expanded = true;
+                            }
                         }
+                    } else if (start..=end).any(|m| {
+                        self.messages[m]
+                            .tool_calls
+                            .iter()
+                            .any(|tc| tc.has_hidden_rows())
+                    }) {
+                        // 3. Expanded -> show all hidden diff rows
+                        for msg in self.messages.iter_mut().take(end + 1).skip(start) {
+                            for tc in &mut msg.tool_calls {
+                                tc.show_all = true;
+                            }
+                        }
+                    } else {
+                        // 4. Everything open -> collapse all calls and close group
+                        for msg in self.messages.iter_mut().take(end + 1).skip(start) {
+                            for tc in &mut msg.tool_calls {
+                                tc.expanded = false;
+                                tc.show_all = false;
+                            }
+                        }
+                        self.open_groups.remove(&id);
                     }
                 }
                 return;
@@ -1198,18 +1246,17 @@ impl ConversationPane {
                                     }
                                 }
                             }
+                            HeaderKind::CrossCall(msg_idx) => {
+                                self.toggle_expand(msg_idx, true, item);
+                            }
+                            HeaderKind::CrossMoreRows(msg_idx) => {
+                                self.show_all_rows(msg_idx, item);
+                            }
                             HeaderKind::Call => {
-                                // item is either call index (intra-message) or message index (cross-group)
-                                match self.unit_kinds.get(idx) {
-                                    Some(UnitKind::CrossGroup(_cg_idx)) => {
-                                        // Cross-group: item is the message index
-                                        self.toggle_expand(item, true, 0);
-                                    }
-                                    Some(UnitKind::Single(msg_idx)) if *msg_idx != usize::MAX => {
-                                        // Intra-message: item is the call index
-                                        self.toggle_expand(*msg_idx, true, item);
-                                    }
-                                    _ => {}
+                                if let Some(UnitKind::Single(msg_idx)) = self.unit_kinds.get(idx)
+                                    && *msg_idx != usize::MAX
+                                {
+                                    self.toggle_expand(*msg_idx, true, item);
                                 }
                             }
                             HeaderKind::Result => {
@@ -1221,15 +1268,10 @@ impl ConversationPane {
                                 }
                             }
                             HeaderKind::MoreRows => {
-                                if let Some(UnitKind::Single(msg_idx)) = self.unit_kinds.get(idx) {
-                                    if *msg_idx != usize::MAX {
-                                        self.show_all_rows(*msg_idx, item);
-                                    }
-                                } else if let Some(UnitKind::CrossGroup(_)) =
-                                    self.unit_kinds.get(idx)
+                                if let Some(UnitKind::Single(msg_idx)) = self.unit_kinds.get(idx)
+                                    && *msg_idx != usize::MAX
                                 {
-                                    // Cross-group: item is the message index
-                                    self.show_all_rows(item, 0);
+                                    self.show_all_rows(*msg_idx, item);
                                 }
                             }
                         }
@@ -1246,96 +1288,81 @@ impl ConversationPane {
         // Borders (2) + horizontal padding (2) + the selection marker's column (2).
         let wrap_width = (area.width as usize).saturating_sub(6).max(1);
 
-        // Find cross-message groups of single read-only calls
+        // Find cross-message groups of completed read-only calls (sorted by `start`).
         self.cross_groups = self.find_cross_groups();
-        let cross_group_indices: std::collections::HashSet<usize> = self
-            .cross_groups
-            .iter()
-            .flat_map(|g| g.start..=g.end)
-            .collect();
 
-        // Build render units: either single messages or cross-groups
-        // Store (Option<message_index>, UnitKind) for the first pass
-        let mut units: Vec<(Option<usize>, UnitKind)> = Vec::new();
-        let mut assistant_started = false;
-        let mut idx = 0;
+        // Build render units in O(N) using a cursor over the sorted cross-groups.
+        let mut units: Vec<UnitKind> = Vec::new();
+        let mut next_group = 0usize;
+        let mut idx = 0usize;
         while idx < self.messages.len() {
-            let msg = &self.messages[idx];
-            if !msg.is_visible(self.show_thinking) {
+            while next_group < self.cross_groups.len() && self.cross_groups[next_group].start < idx
+            {
+                next_group += 1;
+            }
+            if next_group < self.cross_groups.len() && self.cross_groups[next_group].start == idx {
+                units.push(UnitKind::CrossGroup(next_group));
+                idx = self.cross_groups[next_group].end + 1;
+                next_group += 1;
+                continue;
+            }
+            if !self.messages[idx].is_visible(self.show_thinking) {
                 idx += 1;
                 continue;
             }
-
-            // Check if this message starts a cross-group
-            if let Some(cg_idx) = self.cross_groups.iter().position(|g| g.start == idx) {
-                units.push((None, UnitKind::CrossGroup(cg_idx)));
-                idx = self.cross_groups[cg_idx].end + 1;
-                continue;
-            }
-
-            // Skip messages that are part of a cross-group (but not the start)
-            if cross_group_indices.contains(&idx) {
-                idx += 1;
-                continue;
-            }
-
-            // Regular single message
-            units.push((Some(idx), UnitKind::Single(idx)));
+            units.push(UnitKind::Single(idx));
             idx += 1;
         }
 
-        // Add steering and queued rows
-        for (_label, texts) in [("steering", &self.steering), ("queued", &self.queued)] {
-            for _text in texts {
-                units.push((None, UnitKind::Single(usize::MAX)));
-            }
+        // Record unit kinds (including steering/queued rows) before borrowing `self` for rendering.
+        let waiting_count = self.steering.len() + self.queued.len();
+        let message_unit_count = units.len();
+        units.extend(std::iter::repeat_n(
+            UnitKind::Single(usize::MAX),
+            waiting_count,
+        ));
+        self.unit_kinds = units;
+        if self.auto_scroll && !self.unit_kinds.is_empty() {
+            self.selected = Some(self.unit_kinds.len() - 1);
         }
 
-        // Collect unit kinds first (no rendering yet, so no borrows)
-        let unit_kinds: Vec<UnitKind> = units.iter().map(|u| u.1).collect();
-        self.unit_kinds = unit_kinds;
-
-        // Second pass: render each unit
-        let mut items = Vec::new();
-        let mut headers = Vec::new();
-        for (opt_idx, kind) in units {
+        // Render each message/cross-group unit, then append steering/queued rows once.
+        let mut items = Vec::with_capacity(self.unit_kinds.len());
+        let mut headers = Vec::with_capacity(self.unit_kinds.len());
+        let mut assistant_started = false;
+        for &kind in &self.unit_kinds[..message_unit_count] {
             match kind {
                 UnitKind::CrossGroup(cg_idx) => {
                     let group = &self.cross_groups[cg_idx];
                     let open = self.open_groups.contains(&group.group_id);
-                    let (lines, hdrs) = self.render_cross_group(group, open, wrap_width);
+                    let show_header = !assistant_started;
+                    assistant_started = true;
+                    let (lines, hdrs) =
+                        self.render_cross_group(group, open, wrap_width, show_header);
                     items.push(lines);
                     headers.push(hdrs);
                 }
                 UnitKind::Single(msg_idx) => {
-                    if msg_idx == usize::MAX {
-                        // Steering/queued row - need to know which one
-                        // For simplicity, we'll handle these differently
-                        items.push(Vec::new());
-                        headers.push(Vec::new());
-                    } else if let Some(idx) = opt_idx {
-                        let msg = &self.messages[idx];
-                        let show_header = match msg.message.role {
-                            MessageRole::User => {
-                                assistant_started = false;
-                                true
-                            }
-                            MessageRole::Assistant if !assistant_started => {
-                                assistant_started = true;
-                                true
-                            }
-                            MessageRole::Assistant => false,
-                            _ => true,
-                        };
-                        let (lines, hdrs) = self.render_message(idx, msg, wrap_width, show_header);
-                        items.push(lines);
-                        headers.push(hdrs);
-                    }
+                    let msg = &self.messages[msg_idx];
+                    let show_header = match msg.message.role {
+                        MessageRole::User => {
+                            assistant_started = false;
+                            true
+                        }
+                        MessageRole::Assistant if !assistant_started => {
+                            assistant_started = true;
+                            true
+                        }
+                        MessageRole::Assistant => false,
+                        _ => true,
+                    };
+                    let (lines, hdrs) = self.render_message(msg_idx, msg, wrap_width, show_header);
+                    items.push(lines);
+                    headers.push(hdrs);
                 }
             }
         }
 
-        // Add steering and queued rows (render them now)
         for (label, texts) in [("steering", &self.steering), ("queued", &self.queued)] {
             for text in texts {
                 items.push(self.waiting_rows(label, text, wrap_width));
@@ -1691,26 +1718,22 @@ impl ConversationPane {
 
     /// Row for a cross-message group of read-only calls.
     fn cross_group_row(&self, group: &CrossGroup, open: bool) -> Line<'static> {
-        let mut kinds: Vec<_> = group
-            .kind_counts
-            .iter()
+        let kinds: Vec<String> = ["read", "grep", "glob"]
+            .into_iter()
+            .zip(group.counts)
+            .filter(|&(_, count)| count > 0)
             .map(|(name, count)| format!("{count} {name}"))
             .collect();
-        kinds.sort(); // Consistent order
         let (glyph, role) = if group.failed > 0 {
             ("✗", SemanticRole::Error)
-        } else if group.pending > 0 {
-            (self.spinner_glyph(), SemanticRole::Pending)
         } else {
             ("✓", SemanticRole::Ok)
         };
-        let mut status = String::new();
-        if group.pending > 0 {
-            status.push_str(&format!(" · {} running", group.pending));
-        }
-        if group.failed > 0 {
-            status.push_str(&format!(" · {} failed", group.failed));
-        }
+        let status = if group.failed > 0 {
+            format!(" · {} failed", group.failed)
+        } else {
+            String::new()
+        };
         Line::from(vec![
             Span::raw("  │ "),
             Span::styled(
@@ -1732,9 +1755,22 @@ impl ConversationPane {
         group: &CrossGroup,
         open: bool,
         width: usize,
+        show_header: bool,
     ) -> (Vec<Line<'_>>, Vec<HeaderLine>) {
         let mut lines = Vec::new();
         let mut headers = Vec::new();
+
+        if show_header {
+            lines.extend(super::wrap_line(
+                Line::from(Span::styled(
+                    "[assistant]",
+                    self.chip_style(SemanticRole::Assistant),
+                )),
+                width,
+                0,
+                0,
+            ));
+        }
 
         // Group header row
         headers.push((lines.len(), HeaderKind::CrossGroup, 0));
@@ -1748,32 +1784,28 @@ impl ConversationPane {
             return (lines, headers);
         }
 
-        // Render each member message's call row
-        for offset in 0..=group.end - group.start {
-            let msg_idx = group.start + offset;
+        // Render each member message's tool call rows
+        for msg_idx in group.start..=group.end {
             let msg = &self.messages[msg_idx];
-            let tc = &msg.tool_calls[0];
-            let result = msg.tool_results.iter().find(|r| r.result.id == tc.call.id);
+            for (tc_idx, tc) in msg.tool_calls.iter().enumerate() {
+                let result = msg.tool_results.iter().find(|r| r.result.id == tc.call.id);
 
-            // Use the message index as the item for the call header, so clicks work
-            headers.push((lines.len(), HeaderKind::Call, msg_idx));
-            lines.extend(wrap_block(self.render_tool_call(tc, result), width, false));
+                headers.push((lines.len(), HeaderKind::CrossCall(msg_idx), tc_idx));
+                lines.extend(wrap_block(self.render_tool_call(tc, result), width, false));
 
-            if let (true, Some(diff)) = (tc.expanded, &tc.diff) {
-                let limit = (!tc.show_all).then_some(DIFF_ROWS);
-                let rows = diff_view::render_rows(&self.theme, diff, width, DIFF_INDENT, limit);
-                lines.extend(rows.lines);
-                if rows.hidden > 0 {
-                    headers.push((lines.len(), HeaderKind::MoreRows, msg_idx));
-                    lines.extend(wrap_block(
-                        vec![diff_view::more_row(&self.theme, rows.hidden, DIFF_INDENT)],
-                        width,
-                        false,
-                    ));
+                if let (true, Some(diff)) = (tc.expanded, &tc.diff) {
+                    let limit = (!tc.show_all).then_some(DIFF_ROWS);
+                    let rows = diff_view::render_rows(&self.theme, diff, width, DIFF_INDENT, limit);
+                    lines.extend(rows.lines);
+                    if rows.hidden > 0 {
+                        headers.push((lines.len(), HeaderKind::CrossMoreRows(msg_idx), tc_idx));
+                        lines.extend(wrap_block(
+                            vec![diff_view::more_row(&self.theme, rows.hidden, DIFF_INDENT)],
+                            width,
+                            false,
+                        ));
+                    }
                 }
-            }
-            if result.is_none() && tc.status == ToolCallStatus::Pending {
-                lines.extend(wrap_block(self.live_rows(&tc.call.id), width, false));
             }
         }
 
@@ -2115,45 +2147,47 @@ impl ConversationPane {
         groups
     }
 
-    /// Find cross-message groups of consecutive assistant messages, each with exactly one
-    /// completed read-only tool call (read/grep/glob).
+    /// Find cross-message groups of consecutive empty-content assistant messages whose
+    /// completed tool calls are all local read-only calls (`read`/`grep`/`glob`).
     fn find_cross_groups(&self) -> Vec<CrossGroup> {
         let mut groups = Vec::new();
         let mut start = 0;
         while start < self.messages.len() {
-            // Find the start of a potential group
             if !self.is_cross_group_candidate(start) {
                 start += 1;
                 continue;
             }
             let mut end = start;
-            let mut kind_counts = std::collections::HashMap::new();
+            let mut counts = [0usize; 3];
             let mut failed = 0;
-            let mut pending = 0;
-            let group_id = self.messages[start].tool_calls[0].call.id.clone();
 
             while end < self.messages.len() && self.is_cross_group_candidate(end) {
                 let msg = &self.messages[end];
-                let tc = &msg.tool_calls[0];
-                *kind_counts.entry(tc.call.name.clone()).or_insert(0) += 1;
-                let result = msg.tool_results.iter().find(|r| r.result.id == tc.call.id);
-                match result {
-                    Some(r) if !r.result.ok => failed += 1,
-                    None if tc.status == ToolCallStatus::Error => failed += 1,
-                    None if tc.status == ToolCallStatus::Pending => pending += 1,
-                    _ => {}
+                for tc in &msg.tool_calls {
+                    match tc.call.name.as_str() {
+                        "read" => counts[0] += 1,
+                        "grep" => counts[1] += 1,
+                        "glob" => counts[2] += 1,
+                        _ => {}
+                    }
+                    let result = msg.tool_results.iter().find(|r| r.result.id == tc.call.id);
+                    match result {
+                        Some(r) if !r.result.ok => failed += 1,
+                        None if tc.status == ToolCallStatus::Error => failed += 1,
+                        _ => {}
+                    }
                 }
                 end += 1;
             }
 
             if end - start >= 2 {
+                let group_id = self.messages[start].tool_calls[0].call.id.clone();
                 groups.push(CrossGroup {
                     start,
                     end: end - 1,
                     group_id,
-                    kind_counts,
+                    counts,
                     failed,
-                    pending,
                 });
             }
             start = end;
@@ -2162,8 +2196,8 @@ impl ConversationPane {
     }
 
     /// Check if a message at the given index is a candidate for cross-message grouping:
-    /// assistant message with exactly one read-only tool call, a result (completed),
-    /// no body content, not streaming/thinking-pending, no notice.
+    /// empty-content assistant message with one or more completed read-only tool calls,
+    /// not streaming/thinking-pending, no notice, and no visible thinking block.
     fn is_cross_group_candidate(&self, idx: usize) -> bool {
         if idx >= self.messages.len() {
             return false;
@@ -2181,25 +2215,21 @@ impl ConversationPane {
         if !msg.message.content.trim().is_empty() {
             return false;
         }
-        if msg.tool_calls.len() != 1 {
+        if msg.tool_calls.is_empty() {
             return false;
         }
-        let tc = &msg.tool_calls[0];
-        if !is_read_only_call(&tc.call) {
-            return false;
+        for tc in &msg.tool_calls {
+            if !is_read_only_call(&tc.call) {
+                return false;
+            }
+            let has_result = msg.tool_results.iter().any(|r| r.result.id == tc.call.id);
+            let is_completed =
+                has_result || tc.status == ToolCallStatus::Ok || tc.status == ToolCallStatus::Error;
+            if !is_completed {
+                return false;
+            }
         }
-        // Must have a result (completed) — check tool_results or call status
-        let has_result = msg.tool_results.iter().any(|r| r.result.id == tc.call.id);
-        let is_completed =
-            has_result || tc.status == ToolCallStatus::Ok || tc.status == ToolCallStatus::Error;
-        if !is_completed {
-            return false;
-        }
-        // Also must not have a thinking block that would be visible
-        if thinking_text(msg).is_some() && self.show_thinking != ShowThinking::Hidden {
-            return false;
-        }
-        true
+        !(thinking_text(msg).is_some() && self.show_thinking != ShowThinking::Hidden)
     }
 
     /// Get the number of messages.
@@ -2214,7 +2244,13 @@ impl ConversationPane {
 
     /// Get selected message index.
     pub fn selected(&self) -> Option<usize> {
-        self.selected
+        let sel = self.selected?;
+        match self.unit_kinds.get(sel) {
+            Some(UnitKind::Single(msg_idx)) if *msg_idx != usize::MAX => Some(*msg_idx),
+            Some(UnitKind::CrossGroup(cg_idx)) => self.cross_groups.get(*cg_idx).map(|g| g.start),
+            Some(UnitKind::Single(_)) => None,
+            None => Some(sel),
+        }
     }
 
     /// Scroll to the first message (top).
@@ -4423,7 +4459,7 @@ mod tests {
             // Should show one "Explored" group row with 3 calls (including first message's read)
             // Wait - first message has content "On it", so it's not a candidate.
             // Only messages 2 and 3 form a cross-group (2 calls).
-            assert!(text.contains("▶ ✓ Explored · 1 glob, 1 grep"), "{text}");
+            assert!(text.contains("▶ ✓ Explored · 1 grep, 1 glob"), "{text}");
             // First message's read should be separate
             assert!(text.contains("▶ ✓ read a.rs · 10ms"), "{text}");
             // Individual call details should be hidden when collapsed
@@ -4470,7 +4506,7 @@ mod tests {
             pane.scroll_to_bottom();
 
             let text = screen_text(&mut pane, 100, 20);
-            assert!(text.contains("▶ ✓ Explored · 1 glob, 1 grep"), "{text}");
+            assert!(text.contains("▶ ✓ Explored · 1 grep, 1 glob"), "{text}");
 
             // Find the group row and click it - render first to populate hits, then find the cross-group header position
             let text = screen_text(&mut pane, 100, 20);
@@ -4611,14 +4647,97 @@ mod tests {
             );
             pane.scroll_to_bottom();
 
-            // Initially collapsed
+            // Initially collapsed (canonical read, grep, glob order)
             let text = screen_text(&mut pane, 100, 20);
-            assert!(text.contains("▶ ✓ Explored · 1 glob, 1 grep"), "{text}");
+            assert!(text.contains("▶ ✓ Explored · 1 grep, 1 glob"), "{text}");
 
-            // Toggle selected (Enter) - should open the group
+            // 1. Toggle selected (Enter) - opens the group
             pane.toggle_selected();
             let text = screen_text(&mut pane, 100, 20);
             assert!(text.contains("▼ ✓ Explored"), "{text}");
+
+            // 2. Second Enter expands all calls in the group
+            pane.toggle_selected();
+            // 3. Third Enter collapses all calls and closes the group again
+            pane.toggle_selected();
+            let text = screen_text(&mut pane, 100, 20);
+            assert!(text.contains("▶ ✓ Explored · 1 grep, 1 glob"), "{text}");
+        }
+
+        #[test]
+        fn streaming_thinking_inspection_turns_collapse_into_cross_group() {
+            let mut pane = ConversationPane::new(Theme::default_dark());
+            pane.set_show_thinking(ShowThinking::Collapsed);
+            pane.handle_event(&Event::Message(Message {
+                role: MessageRole::User,
+                content: "inspect src".to_string(),
+                tool_calls: None,
+                tool_call_id: None,
+                ts: 0,
+                thinking: None,
+                extras: Default::default(),
+            }));
+
+            // Turn 1: streamed thinking -> read
+            pane.handle_event(&Event::Thinking(crate::events::Thinking {
+                content: "let me read a.rs".to_string(),
+                ts: 1,
+            }));
+            pane.handle_event(&Event::Message(Message {
+                role: MessageRole::Assistant,
+                content: String::new(),
+                tool_calls: None,
+                tool_call_id: None,
+                ts: 1,
+                thinking: Some("let me read a.rs".to_string()),
+                extras: Default::default(),
+            }));
+            running_call(&mut pane, "c1", "read", serde_json::json!({"path": "a.rs"}));
+            pane.handle_event(&finished("c1", "read", true, "content a", 10));
+
+            // Turn 2: streamed thinking -> grep
+            pane.handle_event(&Event::Thinking(crate::events::Thinking {
+                content: "now grep for TODO".to_string(),
+                ts: 2,
+            }));
+            pane.handle_event(&Event::Message(Message {
+                role: MessageRole::Assistant,
+                content: String::new(),
+                tool_calls: None,
+                tool_call_id: None,
+                ts: 2,
+                thinking: Some("now grep for TODO".to_string()),
+                extras: Default::default(),
+            }));
+            running_call(
+                &mut pane,
+                "c2",
+                "grep",
+                serde_json::json!({"pattern": "TODO"}),
+            );
+            pane.handle_event(&finished("c2", "grep", true, "match found", 5));
+
+            // Turn 3: final assistant answer
+            pane.handle_event(&Event::Message(Message {
+                role: MessageRole::Assistant,
+                content: "Found one TODO.".to_string(),
+                tool_calls: None,
+                tool_call_id: None,
+                ts: 3,
+                thinking: None,
+                extras: Default::default(),
+            }));
+
+            let text = screen_text(&mut pane, 100, 20);
+            assert!(
+                text.contains("[assistant]"),
+                "missing assistant header: {text}"
+            );
+            assert!(
+                text.contains("▶ ✓ Explored · 1 read, 1 grep"),
+                "streamed thinking turns should collapse into cross-group: {text}"
+            );
+            assert!(text.contains("Found one TODO."), "{text}");
         }
 
         #[test]
@@ -4652,7 +4771,7 @@ mod tests {
             // Should have both: intra-group for first message (2 reads), cross-group for last two messages
             assert!(text.matches("Explored").count() == 2, "two groups: {text}");
             assert!(text.contains("2 read"), "{text}"); // intra-group
-            assert!(text.contains("1 glob, 1 grep"), "{text}"); // cross-group
+            assert!(text.contains("1 grep, 1 glob"), "{text}"); // cross-group
         }
     }
 }

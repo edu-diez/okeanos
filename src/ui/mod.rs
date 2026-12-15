@@ -82,13 +82,10 @@ pub struct TerminalApp {
     pub approval_rx: Option<mpsc::Receiver<crate::events::Approval>>,
     pub answer_tx: mpsc::Sender<crate::events::Answer>,
     pub answer_rx: Option<mpsc::Receiver<crate::events::Answer>>,
-    pub composer_tx: mpsc::Sender<String>,
-    pub composer_rx: Option<mpsc::Receiver<String>>,
-    /// Channel for sending images with the prompt
-    pub composer_images_tx: mpsc::Sender<Vec<crate::model::ImagePart>>,
-    pub composer_images_rx: Option<mpsc::Receiver<Vec<crate::model::ImagePart>>>,
+    pub composer_tx: mpsc::Sender<components::ComposerSubmission>,
+    pub composer_rx: Option<mpsc::Receiver<components::ComposerSubmission>>,
     /// Prompts submitted while a turn runs arrive here (M44) and wait in `queue`.
-    queue_rx: mpsc::Receiver<String>,
+    queue_rx: mpsc::Receiver<components::ComposerSubmission>,
     queue: prompt_queue::PromptQueue,
     /// Messages for the running turn (M45) arrive here from the composer and go to `steer`.
     steer_rx: mpsc::Receiver<String>,
@@ -170,7 +167,6 @@ impl TerminalApp {
         let (approval_tx, approval_rx) = mpsc::channel(16);
         let (answer_tx, answer_rx) = mpsc::channel(16);
         let (composer_tx, composer_rx) = mpsc::channel(16);
-        let (composer_images_tx, composer_images_rx) = mpsc::channel(16);
         let (queue_tx, queue_rx) = mpsc::channel(16);
         let (steer_tx, steer_rx) = mpsc::channel(16);
         let (palette_tx, palette_rx) = mpsc::channel(16);
@@ -214,7 +210,6 @@ impl TerminalApp {
         input_composer.on_submit(composer_tx.clone());
         input_composer.on_queue(queue_tx.clone());
         input_composer.on_steer(steer_tx);
-        input_composer.on_submit_images(composer_images_tx.clone());
         input_composer.on_command(palette_tx.clone());
 
         Ok(Self {
@@ -251,8 +246,6 @@ impl TerminalApp {
             answer_rx: Some(answer_rx),
             composer_tx,
             composer_rx: Some(composer_rx),
-            composer_images_tx,
-            composer_images_rx: Some(composer_images_rx),
             queue_rx,
             queue: prompt_queue::PromptQueue::default(),
             steer_rx,
@@ -299,16 +292,11 @@ impl TerminalApp {
         self.answer_rx.take()
     }
 
-    /// Get the composer receiver for receiving user prompts.
-    pub fn take_composer_receiver(&mut self) -> Option<mpsc::Receiver<String>> {
-        self.composer_rx.take()
-    }
-
-    /// Get the composer images receiver for receiving images with prompts.
-    pub fn take_composer_images_receiver(
+    /// Get the composer receiver for receiving user prompts and attached images.
+    pub fn take_composer_receiver(
         &mut self,
-    ) -> Option<mpsc::Receiver<Vec<crate::model::ImagePart>>> {
-        self.composer_images_rx.take()
+    ) -> Option<mpsc::Receiver<components::ComposerSubmission>> {
+        self.composer_rx.take()
     }
 
     /// Check if a turn is in progress.
@@ -379,7 +367,7 @@ impl TerminalApp {
     fn sync_queue(&mut self) {
         self.input_composer.set_queued(self.queue.len());
         self.conversation
-            .set_queued(self.queue.iter().cloned().collect());
+            .set_queued(self.queue.iter().map(|s| s.text.clone()).collect());
     }
 
     /// Number of prompts waiting for the turn to end (or for the user, when held).
@@ -394,7 +382,7 @@ impl TerminalApp {
 
     /// The oldest queued prompt, once the turn has ended normally (or the user released the
     /// queue). The caller runs it as a normal turn.
-    pub fn take_next_queued(&mut self) -> Option<String> {
+    pub fn take_next_queued(&mut self) -> Option<components::ComposerSubmission> {
         self.drain_queue_input();
         let prompt = self.queue.next(self.turn_in_progress);
         if prompt.is_some() {
@@ -418,7 +406,8 @@ impl TerminalApp {
             return false;
         };
         self.sync_queue();
-        self.input_composer.set_input(&prompt);
+        self.input_composer
+            .set_input_with_images(&prompt.text, prompt.images);
         true
     }
     /// Say that `command` waits for the turn to end.
@@ -452,8 +441,10 @@ impl TerminalApp {
     fn apply_permission_mode(&mut self, mode: crate::harness::PermissionMode) {
         if let Some(handle) = &self.permission_mode {
             handle.set(mode);
-            self.input_composer
-                .set_error(format!("Permission mode: {mode}"));
+            if !self.turn_in_progress {
+                self.input_composer
+                    .set_error(format!("Permission mode: {mode}"));
+            }
         }
     }
 
@@ -564,7 +555,7 @@ impl TerminalApp {
         self.reasoning_picker.take_selection()
     }
 
-    pub fn take_tier_selection(&mut self) -> Option<crate::model::ModelTier> {
+    pub fn take_tier_selection(&mut self) -> Option<Option<crate::model::ModelTier>> {
         self.tier_picker.take_selection()
     }
 
@@ -614,9 +605,7 @@ impl TerminalApp {
     }
 
     fn get_current_tier(&self) -> Option<crate::model::ModelTier> {
-        // Try to get from the status bar's context
-        // For now, return None (auto)
-        None
+        self.status_bar.current_tier_override()
     }
 
     async fn open_reasoning_picker(&mut self) {
@@ -804,9 +793,9 @@ impl TerminalApp {
 
             // Check for composer input (user submitted a prompt)
             if let Some(ref mut rx) = self.composer_rx
-                && let Ok(prompt) = rx.try_recv()
+                && let Ok(submission) = rx.try_recv()
             {
-                self.handle_user_prompt(prompt).await;
+                self.handle_user_prompt(submission.text).await;
             }
 
             // Check for command palette actions
@@ -898,6 +887,22 @@ impl TerminalApp {
             && !self.status_bar.is_popup_open()
         {
             self.input_composer.paste(text);
+        }
+    }
+
+    /// Paste an image into the composer only when no modal or overlay is active.
+    pub fn handle_image_paste(&mut self, image: crate::model::ImagePart) {
+        if !self.welcome_screen.is_visible()
+            && !self.config_modal.is_visible()
+            && !self.model_picker.is_visible()
+            && !self.reasoning_picker.is_visible()
+            && !self.tier_picker.is_visible()
+            && !self.question_card.is_visible()
+            && !self.approval_modal.is_visible()
+            && !self.command_palette.is_visible()
+            && !self.status_bar.is_popup_open()
+        {
+            self.input_composer.paste_image(image);
         }
     }
 
@@ -1032,7 +1037,7 @@ impl TerminalApp {
             if let Some(text) = self.clipboard.get_text() {
                 self.handle_paste(&text);
             } else if let Some(image) = self.clipboard.get_image() {
-                self.input_composer.paste_image(image);
+                self.handle_image_paste(image);
             }
             return Ok(true);
         }

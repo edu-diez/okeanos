@@ -76,7 +76,7 @@ Where okeanos is, how work is organized, and what is next. For the full release 
 | 0.44.0 | M53 | Opaque per-model reasoning levels, config/CLI/TUI/RPC selection, provider-aware request shaping and live status reporting |
 | 0.45.0 | M54 | Provider model-list metadata for capabilities and pricing, per-provider listing cache, and fail-closed runtime model switching |
 | 0.46.0 | — | TUI readability, responsive layout, and provider setup improvements; clearer `run` argument guidance |
-| — | M55 | Proactive clarification: model detects ambiguity and uses `ask` tool before acting (system prompt guidance, ambiguity heuristics, calibration to avoid over-asking, integration tests) |
+| 0.48.0 | M55 | Proactive clarification: model detects ambiguity and uses `ask` tool before acting (system prompt guidance, ambiguity heuristics, calibration to avoid over-asking, integration tests) |
 
 ## Next
 
@@ -120,7 +120,7 @@ Model listings now retain context/output limits, tool/vision/reasoning support, 
 
 Listings are cached by normalized provider base URL (never API key), refreshed in the background when stale, and fetched once with a five-second bound only when the selected model needs uncached capabilities. Setup and `/model` refresh the same cache from their existing requests. Listing prices override catalog prices per provider/model and remain below explicit `[models."<id>"]` rates. No dependency, event or UI element was added.
 
-### Proactive clarification (M55)
+### Shipped: proactive clarification (M55 in 0.48.0)
 
 Requirement: [FR-85](design/product-spec.md); code map: [architecture.md: proactive clarification](architecture.md#proactive-clarification-m55).
 

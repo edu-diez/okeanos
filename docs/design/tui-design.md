@@ -114,7 +114,7 @@ Grid unit: 1 terminal character cell. The sidebar is collapsed by default and op
 
 Responsive behavior: on resize, regions reflow immediately; modal overlays re-center; conversation scroll position is preserved. Hidden panels keep receiving events but have no mouse hit regions. The status bar drops retry text before clipping context, cost, the MCP chip or non-default permission warnings; an oversized reasoning suffix is also omitted when necessary. The full values remain in the status event.
 
-**Read-only activity and pointer feedback.** Consecutive runs of two or more local `read`/`grep`/`glob` calls within an assistant message collapse into one `▶ ✓ Explored · 3 read, 2 grep` row. Consecutive assistant messages that each make exactly one completed read-only call also collapse into a single `Explored` row spanning those messages. In a sequence of otherwise empty inspection iterations, a completed successful local read-only call hides the preceding thinking block once the next inspection iteration starts; the current thinking block remains visible. This prevents the alternating `thinking → one search` transcript while preserving every tool-call row and its expansion. Thinking opens first on Enter; subsequent presses reveal groups, expand calls, show full diffs and finally collapse everything. Writes, processes, unknown/MCP tools and isolated calls remain separate. Grouping changes only presentation, never events or session logs. The selected message has only a gutter marker, with no whole-message background or bold styling. The pointer highlights only its current conversation row, preserving the row's foreground colors and weight; moving outside removes that highlight.
+**Read-only activity and pointer feedback.** Consecutive runs of two or more local `read`/`grep`/`glob` calls within an assistant message collapse into one `▶ ✓ Explored · 3 read, 2 grep` row. Consecutive empty-content assistant messages whose completed tool calls are all local read-only (`read`/`grep`/`glob`) also collapse into a single `Explored` row spanning those messages. In a sequence of otherwise empty inspection iterations, a completed successful local read-only call hides its preceding thinking block once the next assistant message arrives; the current thinking block remains visible while the model is working. This prevents the alternating `thinking → one search` transcript while preserving every tool-call row and its expansion. The row reports running and failed counts; failures are never presented as success. Click the group or press Enter on its message to reveal individual call rows, then expand each for arguments/results as described below. Thinking opens first on Enter; subsequent presses reveal groups, expand calls, show full diffs and finally collapse everything. Writes, processes, unknown/MCP tools and isolated calls remain separate. Grouping changes only presentation, never events or session logs. The selected message has only a gutter marker, with no whole-message background or bold styling. The pointer highlights only its current conversation row, preserving the row's foreground colors and weight; moving outside removes that highlight.
 
 ## 5. Component hierarchy & wireframes (descriptions only)
 
@@ -205,3 +205,48 @@ The TUI consumes the same event stream that headless/RPC mode emits to stdout. E
 The `tool_output`, `diff` and `thinking` events are ephemeral: `thinking` carries deltas of the model's reasoning while it streams and is not written to the session log; the final `message.thinking` is authoritative, and the TUI replaces the block it streamed with it. The `thinking` event is unchanged by M41. `diff` is broadcast when an `edit`/`write`/`delete` call has been allowed (and for calls that need no approval), before its `tool_call` pending event, and is not written to the session log (the `approval_request` and `tool_result` are). The TUI keeps it by tool call id and shows it on that call's row; it must not recompute the diff itself. `tool_output` events are ephemeral: emitted between `tool_call` and `tool_result` (`seq` starts at 0, in arrival order, stdout/stderr merged), capped per call, and not written to the session log. The final `tool_result.output` stays authoritative (head/tail truncated). The TUI appends chunks to the pending tool call's live output; it must not keep a parallel copy once `tool_result` arrives.
 
 Headless mode prints identical JSON to stdout/RPC; screen readers and automation consume the canonical JSON UI.
+
+The `question` and `answer` events (M42) are both emitted by the loop and written to the session log, unlike the ephemeral events above. A `question` pauses the loop until its `answer` arrives. Whoever answers sends only an `answer` (the TUI card, an RPC `answer` call, a JSON line on stdin in headless `prompt` mode); `unavailable` stands for "nobody can answer" (`--approval-policy auto|deny`, no answer channel) and `cancelled` for a dismissed question or a turn interrupted while it was open. Questions from sub-agents carry ids prefixed `<subagent_id>/`. The TUI keeps the question by id, shows the card, and turns the pair into the `asked:` row (§5.1); it must not synthesize answers of its own. The TUI is a renderer of this stream, not a parallel state machine.
+
+M49 check failures are fed into the next model request as harness-generated user context; they do not add a new event type or TUI state. Passing checks add no context. The same stop-loop behavior applies in interactive, headless and RPC modes.
+
+A steering message (M45) is a `message` event with role `user` and `extras.steered: true`, emitted and session-logged by the loop when it takes the message between iterations, never earlier: what the user typed but the loop has not taken yet is TUI state (the muted `steering` rows) and has no event, like the M44 queue. RPC clients send it with the `steer` method and see the same `message` event come back. The TUI must not render a steered message itself on `Enter`.
+
+The `/context` command writes the shared `ContextBreakdown` as a `log` event and follows the usual session-log handling for log events. RPC and WebSocket RPC expose the same live snapshot through `context`. Counts are estimates from `TokenCounter`; instruction, memory and skills rows are components of the system prompt and are not added to its total again. M47 adds cumulative provider-reported cache-read tokens to `status`; the TUI shows that subset beside prompt and output totals, while headless/RPC receive the same field.
+
+## 8. Design tokens
+
+Named constants encoded in one theme file per canvas (`assets/themes/`). Changing one file re-themes the app; no visual rework.
+
+**Colors** — `canvas.bg`, `canvas.fg`, `canvas.muted`, `canvas.border`; `semantic.ok`, `semantic.warn`, `semantic.error`, `semantic.pending`, `semantic.tool`, `semantic.system`, `semantic.user`, `semantic.assistant`, `semantic.diff_add`, `semantic.diff_remove` (the last two default to the dark values when a theme file omits them).
+
+**Spacing** (in cells) — `unit = 1`, `gap.small = 1`, `gap.medium = 2`, `pad = 1`, `modal.pad = 2`.
+
+**Frames** — `frame.single` (unicode box-drawing), `frame.double`, `frame.rounded`, `frame.ascii` (legacy-terminal fallback).
+
+**Animation durations** — `dur.modal = 180 ms`, `dur.typing = 600 ms cycle`, `dur.spinner = 100 ms per frame`, `dur.badge = 150 ms`, `dur.progress = linear`.
+
+**Layers** (z-order) — `background < pane < right-rail < status-bar < modal < question-card < command-palette`.
+
+**Breakpoints** (cells) — `width.min = 80`, `width.comfortable = 120`, `height.min = 24`, `height.comfortable = 40`.
+
+## 9. Implementation contract
+
+**Tech stack:**
+- TUI rendering: ratatui (Layout, Block, Paragraph, List, Table, BarChart, buffer drawing).
+- Terminal I/O/input: crossterm (raw mode, alternate screen, mouse capture (click and wheel), terminal-size queries).
+- Headless/RPC: same event structs serialized to JSONL/stdout; no TUI dependency in the headless binary path.
+- No custom pixel painting unless ratatui cannot meet a required effect.
+
+**Folder structure:**
+- `src/ui/` — theme/tokens, layout, components, frames.
+- `assets/themes/` — theme files (TOML) consumed by the UI theme module; `dark.toml` and `light.toml` ship by default.
+- `src/modes/headless.rs` — JSON event emitter shared with the TUI renderer.
+
+**Testing:**
+- Snapshot tests: capture the rendered terminal buffer at fixed sizes (80×24, 120×40) and compare to golden files on every change.
+- Resize tests: 80×24 → 120×40 → 40×20; regions reflow, modals re-center, scroll position preserved.
+- Contrast audit: automated check that every semantic color meets its ratio target on both canvases.
+- Reduced-motion test: with animations disabled, no time-dependent frame changes occur.
+- Event-parity test: every TUI state transition produces the matching JSON event in headless mode.
+- **Interactive flow test**: simulated keystrokes in composer → `run_turn()` invoked → events rendered → composer re-enabled → next input; verifies single-turn execution and no autonomous loop. The turn runs concurrently with the UI (the loop polls the turn between frames), so tokens stream in, approvals can be answered and Esc/Ctrl+C cancel mid-turn.

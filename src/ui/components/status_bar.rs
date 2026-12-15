@@ -125,6 +125,16 @@ impl StatusBar {
         self.context_snapshot = Some(snapshot);
     }
 
+    /// Return the active tier override if the running tier came from configuration (`None` = auto).
+    pub fn current_tier_override(&self) -> Option<crate::model::ModelTier> {
+        let status = self.status.as_ref()?;
+        if status.tier_source == Some(crate::events::ModelTierSource::Config) {
+            status.tier
+        } else {
+            None
+        }
+    }
+
     fn refresh_model_display(&mut self) {
         self.model_refresh = Instant::now();
         self.model_display = self.status.as_ref().and_then(|status| {

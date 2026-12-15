@@ -1,5 +1,6 @@
 //! Prompts typed while a turn runs (M44), waiting to be sent one at a time.
 
+use crate::ui::components::ComposerSubmission;
 use std::collections::VecDeque;
 
 /// Queue of prompts behind the running turn, oldest first.
@@ -9,12 +10,12 @@ use std::collections::VecDeque;
 /// (Enter on an empty composer), edits a prompt (`↑`) or clears it (`Esc`).
 #[derive(Debug, Default)]
 pub struct PromptQueue {
-    items: VecDeque<String>,
+    items: VecDeque<ComposerSubmission>,
     held: bool,
 }
 
 impl PromptQueue {
-    pub fn push(&mut self, prompt: String) {
+    pub fn push(&mut self, prompt: ComposerSubmission) {
         self.items.push_back(prompt);
     }
 
@@ -22,7 +23,7 @@ impl PromptQueue {
     /// their original order, so none is lost and they go first.
     pub fn push_front_all(&mut self, prompts: Vec<String>) {
         for prompt in prompts.into_iter().rev() {
-            self.items.push_front(prompt);
+            self.items.push_front(ComposerSubmission::text(prompt));
         }
     }
 
@@ -38,7 +39,7 @@ impl PromptQueue {
         self.held
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = &String> {
+    pub fn iter(&self) -> impl Iterator<Item = &ComposerSubmission> {
         self.items.iter()
     }
 
@@ -54,7 +55,7 @@ impl PromptQueue {
     }
 
     /// The prompt to send next: the oldest one, unless a turn is running or the queue is held.
-    pub fn next(&mut self, turn_running: bool) -> Option<String> {
+    pub fn next(&mut self, turn_running: bool) -> Option<ComposerSubmission> {
         if turn_running || self.held {
             return None;
         }
@@ -63,7 +64,7 @@ impl PromptQueue {
 
     /// Take the newest prompt back to edit it. It leaves the queue; the rest stays held if
     /// it was.
-    pub fn recall(&mut self) -> Option<String> {
+    pub fn recall(&mut self) -> Option<ComposerSubmission> {
         let prompt = self.items.pop_back();
         if self.items.is_empty() {
             self.held = false;
@@ -86,7 +87,9 @@ mod tests {
 
     fn queue(prompts: &[&str]) -> PromptQueue {
         let mut q = PromptQueue::default();
-        prompts.iter().for_each(|p| q.push(p.to_string()));
+        prompts
+            .iter()
+            .for_each(|p| q.push(ComposerSubmission::text(*p)));
         q
     }
 
@@ -95,9 +98,9 @@ mod tests {
         let mut q = queue(&["first", "second"]);
         assert_eq!(q.next(true), None, "not while a turn runs");
         q.turn_ended(true);
-        assert_eq!(q.next(false).as_deref(), Some("first"));
+        assert_eq!(q.next(false).map(|s| s.text).as_deref(), Some("first"));
         assert_eq!(q.next(true), None, "the next waits for that turn");
-        assert_eq!(q.next(false).as_deref(), Some("second"));
+        assert_eq!(q.next(false).map(|s| s.text).as_deref(), Some("second"));
         assert_eq!(q.next(false), None);
     }
 
@@ -110,7 +113,7 @@ mod tests {
         assert_eq!(q.len(), 2, "still visible");
 
         q.release();
-        assert_eq!(q.next(false).as_deref(), Some("first"));
+        assert_eq!(q.next(false).map(|s| s.text).as_deref(), Some("first"));
     }
 
     #[test]
@@ -124,10 +127,10 @@ mod tests {
     fn recalling_takes_the_newest_and_clearing_drops_all() {
         let mut q = queue(&["a", "b", "c"]);
         q.turn_ended(false);
-        assert_eq!(q.recall().as_deref(), Some("c"));
+        assert_eq!(q.recall().map(|s| s.text).as_deref(), Some("c"));
         assert!(q.is_held(), "the rest stays held");
-        assert_eq!(q.recall().as_deref(), Some("b"));
-        assert_eq!(q.recall().as_deref(), Some("a"));
+        assert_eq!(q.recall().map(|s| s.text).as_deref(), Some("b"));
+        assert_eq!(q.recall().map(|s| s.text).as_deref(), Some("a"));
         assert!(!q.is_held(), "nothing left to hold");
         assert_eq!(q.recall(), None);
 
@@ -142,9 +145,9 @@ mod tests {
         let mut q = queue(&["later"]);
         q.push_front_all(vec!["s1".into(), "s2".into()]);
         q.turn_ended(true);
-        assert_eq!(q.next(false).as_deref(), Some("s1"));
-        assert_eq!(q.next(false).as_deref(), Some("s2"));
-        assert_eq!(q.next(false).as_deref(), Some("later"));
+        assert_eq!(q.next(false).map(|s| s.text).as_deref(), Some("s1"));
+        assert_eq!(q.next(false).map(|s| s.text).as_deref(), Some("s2"));
+        assert_eq!(q.next(false).map(|s| s.text).as_deref(), Some("later"));
     }
 
     #[test]
@@ -153,5 +156,26 @@ mod tests {
         q.turn_ended(false);
         q.turn_ended(true);
         assert!(!q.is_held());
+    }
+
+    #[test]
+    fn queued_images_stay_bound_to_their_own_prompt() {
+        let mut q = PromptQueue::default();
+        q.push(ComposerSubmission::text("run tests"));
+        let img = crate::model::ImagePart {
+            media_type: "image/png".into(),
+            data: "abc".into(),
+        };
+        q.push(ComposerSubmission {
+            text: "fix [Image 1]".into(),
+            images: vec![img.clone()],
+        });
+        q.turn_ended(true);
+        let first = q.next(false).unwrap();
+        assert_eq!(first.text, "run tests");
+        assert!(first.images.is_empty());
+        let second = q.next(false).unwrap();
+        assert_eq!(second.text, "fix [Image 1]");
+        assert_eq!(second.images, vec![img]);
     }
 }

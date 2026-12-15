@@ -50,12 +50,12 @@ pub(crate) async fn cmd_models(
                 anyhow::bail!("no provider configured for model '{}'", name);
             };
 
-            // Get the provider section for listing_fields
-            let provider_section = if let Some((prefix, _)) = name.split_once('/') {
-                config.providers.get(prefix)
-            } else {
-                config.provider.as_ref()
-            };
+            // Get the provider section for listing_fields (falling back to default `[provider]`
+            // when the slash prefix is part of the model ID, e.g. OpenRouter `anthropic/...`).
+            let provider_section = name
+                .split_once('/')
+                .and_then(|(prefix, _)| config.providers.get(prefix))
+                .or(config.provider.as_ref());
 
             if *refresh {
                 // Force refresh the listing
@@ -65,7 +65,7 @@ pub(crate) async fn cmd_models(
                     &spec.base_url,
                     &spec.api_key,
                     spec.socks5_proxy.as_deref(),
-                    list::STARTUP_LIST_TIMEOUT,
+                    list::LIST_TIMEOUT,
                 )
                 .await
                 .map_err(|e| anyhow::anyhow!("failed to fetch provider listing: {}", e))?;
