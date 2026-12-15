@@ -59,6 +59,8 @@ pub struct ModelSource {
     pub kind: ProviderKind,
     pub base_url: String,
     pub api_key: String,
+    /// Optional SOCKS5 proxy; model listing must use it just like chat traffic does.
+    pub socks5_proxy: Option<String>,
     pub listing_fields: Option<std::collections::BTreeMap<String, String>>,
     /// Prefixes that name another provider: a default-provider id starting with one of
     /// these would be routed to that provider, so it can't be selected by bare id.
@@ -128,6 +130,7 @@ impl ModelSource {
             kind: spec.kind,
             base_url: spec.base_url,
             api_key: spec.api_key,
+            socks5_proxy: spec.socks5_proxy,
             listing_fields,
             reserved,
         }
@@ -243,18 +246,20 @@ impl ModelPicker {
                 let fetch = match &runtime {
                     Some(rt) => {
                         let (tx, rx) = oneshot::channel();
-                        let (kind, url, key, fields) = (
+                        let (kind, url, key, proxy, fields) = (
                             source.kind,
                             source.base_url.clone(),
                             source.api_key.clone(),
+                            source.socks5_proxy.clone(),
                             source.listing_fields.clone(),
                         );
                         rt.spawn(async move {
                             let _ = tx.send(
-                                crate::model::list::list_model_entries(
+                                crate::model::list::list_model_entries_with_proxy(
                                     kind,
                                     &url,
                                     &key,
+                                    proxy.as_deref(),
                                     fields.as_ref(),
                                 )
                                 .await,
@@ -521,6 +526,43 @@ mod tests {
     use super::*;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+    #[test]
+    fn model_sources_carry_each_provider_proxy() {
+        let config: Config = toml::from_str(
+            r#"
+[provider]
+api_key = "default"
+socks5_proxy = "socks5://default.proxy:1080"
+
+[providers.work]
+api_key = "work"
+socks5_proxy = "socks5h://work.proxy:1080"
+
+[providers.direct]
+api_key = "direct"
+"#,
+        )
+        .unwrap();
+        let sources = ModelSource::from_config(&config);
+        let proxy_of = |prefix: Option<&str>| {
+            sources
+                .iter()
+                .find(|s| s.prefix.as_deref() == prefix)
+                .unwrap_or_else(|| panic!("no source for {prefix:?}"))
+                .socks5_proxy
+                .clone()
+        };
+        assert_eq!(
+            proxy_of(None).as_deref(),
+            Some("socks5://default.proxy:1080")
+        );
+        assert_eq!(
+            proxy_of(Some("work")).as_deref(),
+            Some("socks5h://work.proxy:1080")
+        );
+        assert_eq!(proxy_of(Some("direct")), None);
+    }
+
     fn picker_with(
         sources: Vec<(&str, Option<&str>, Vec<&str>)>,
         reserved: &[&str],
@@ -536,6 +578,7 @@ mod tests {
                     kind: ProviderKind::OpenAICompatible,
                     base_url: String::new(),
                     api_key: String::new(),
+                    socks5_proxy: None,
                     listing_fields: None,
                     reserved: reserved.iter().map(|r| r.to_string()).collect(),
                 },

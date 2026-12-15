@@ -64,17 +64,8 @@ pub async fn list_models(
     Ok(ids)
 }
 
-/// Fetch metadata-bearing model entries and refresh the per-provider cache.
-pub async fn list_model_entries(
-    kind: ProviderKind,
-    base_url: &str,
-    api_key: &str,
-    fields: Option<&BTreeMap<String, String>>,
-) -> Result<Vec<ListedModel>, String> {
-    list_model_entries_with_proxy(kind, base_url, api_key, None, fields).await
-}
-
-/// Fetch model entries through a provider-specific SOCKS5 proxy when configured.
+/// Fetch model entries through a provider-specific SOCKS5 proxy when configured,
+/// and refresh the per-provider cache. Every caller must pass the provider's proxy.
 pub async fn list_model_entries_with_proxy(
     kind: ProviderKind,
     base_url: &str,

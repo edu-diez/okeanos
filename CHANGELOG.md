@@ -22,6 +22,7 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 
 ### Fixed
 - **TUI**: The todo sidebar now updates live when todo items are added or completed (including completions from delegated sub-agents).
+- **TUI**: `/model` lists models through the provider's `socks5_proxy`, as chat and provider setup already did. Previously the picker connected directly and failed with "could not connect" for proxied providers.
 - **TUI**: Clicking the context summary (`~X (Y%)`) in the status bar no longer collides with the cost estimate (`~$X.XX`).
 - **TUI**: The working spinner in the input composer stays visible when permission mode changes during a running turn, while in-turn errors remain visible.
 - **Model metadata**: Provider listing cache lookup now prioritizes exact model ID matches (including `:variant` suffixes such as OpenRouter `:free`) before case-insensitive provider-prefix and base-model fallbacks, fixing context-window percentage and vision detection.
