@@ -28,17 +28,25 @@ pub(crate) async fn cmd_models(
                 c.tier, c.confidence, c.reason
             );
             match catalog::lookup(name) {
-                Some(e) => println!(
-                    "catalog: {} context={} max_output={} tools={} vision={} reasoning={} price=${}/{} per M",
-                    e.id,
-                    e.context,
-                    e.max_output,
-                    e.tool_calling,
-                    e.vision,
-                    e.reasoning,
-                    e.input_per_million,
-                    e.output_per_million
-                ),
+                Some(e) => {
+                    println!(
+                        "catalog: {} context={} max_output={} tools={} vision={} reasoning={} price=${}/{} per M",
+                        e.id,
+                        e.context,
+                        e.max_output,
+                        e.tool_calling,
+                        e.vision,
+                        e.reasoning,
+                        e.input_per_million,
+                        e.output_per_million
+                    );
+                    match e.coding_percentile {
+                        Some(rank) => println!(
+                            "coding rank: {rank:.2} (share of benchmarked models at or below it)"
+                        ),
+                        None => println!("coding rank: none (no benchmark results)"),
+                    }
+                }
                 None => println!("catalog: not found (using name heuristics)"),
             }
             print_effective(cli, name, &c);

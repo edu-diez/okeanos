@@ -173,10 +173,11 @@ impl okeanos::context::tokens::PricingProvider for ConfiguredPricingProvider {
             .as_ref()
             .and_then(|spec| okeanos::model::list::cached_entry(&spec.base_url, &local_id));
         if let Some(listing) = listing {
-            if let Some(rate) = listing.input_per_million {
+            // A zero listing rate is treated as unknown so it cannot hide a catalog price.
+            if let Some(rate) = listing.input_per_million.filter(|rate| *rate > 0.0) {
                 pricing.input_per_million = rate;
             }
-            if let Some(rate) = listing.output_per_million {
+            if let Some(rate) = listing.output_per_million.filter(|rate| *rate > 0.0) {
                 pricing.output_per_million = rate;
             }
             if let Some(rate) = listing.cache_read_per_million {

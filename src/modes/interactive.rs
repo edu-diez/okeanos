@@ -584,6 +584,7 @@ async fn run_tui_and_loop(
     // The session log gets its own subscriber, so the UI draining its events doesn't
     // starve it.
     let mut log_rx = tui_app.event_sender().subscribe();
+    let had_startup_warning = startup_warning.is_some();
     if let Some(warning) = startup_warning {
         tui_app.welcome_screen.hide();
         tui_app
@@ -596,6 +597,13 @@ async fn run_tui_and_loop(
         }
     }
     loop_.emit_status().await;
+    // Tier prompts wait for the startup overlays (model picker, config) to close.
+    let mut tier_prompt_due = if !had_startup_warning && tui_app.provider_configured {
+        tier_prompt_for(cli, &loop_, &tui_app.get_current_model())
+    } else {
+        None
+    };
+    let mut tier_prompt_open: Option<String> = None;
     let mut pending_prompt = initial_prompt;
 
     loop {
@@ -619,7 +627,8 @@ async fn run_tui_and_loop(
 
         // A model was picked with `/model`: switch to it.
         if let Some(name) = tui_app.take_model_switch() {
-            switch_model(cli, &mut loop_, &mut tui_app, &name).await;
+            tier_prompt_due =
+                switch_model(cli, &mut loop_, &mut tui_app, &mut model_tools, &name).await;
         }
 
         if let Some(level) = tui_app.take_reasoning_selection() {
@@ -646,6 +655,25 @@ async fn run_tui_and_loop(
 
         if let Some(tier) = tui_app.take_tier_selection() {
             let _ = set_model_tier(cli, &mut loop_, &mut tui_app, &mut model_tools, tier).await;
+        }
+
+        // Answering or dismissing the offered picker counts as seen for that model, so the
+        // prompt never returns for it (a saved tier also stops it).
+        if !tui_app.tier_picker.is_visible()
+            && let Some(name) = tier_prompt_open.take()
+        {
+            let _ = okeanos::model::profile::mark_prompted(&name);
+        }
+        // Offer the tier picker once no other overlay is open.
+        if !tui_app.tier_picker.is_visible()
+            && !tui_app.reasoning_picker.is_visible()
+            && let Some((name, suggested)) = tier_prompt_due.take()
+        {
+            if tui_app.offer_tier_picker(suggested) {
+                tier_prompt_open = Some(name);
+            } else {
+                tier_prompt_due = Some((name, suggested));
+            }
         }
 
         // Check for undo/redo actions from command palette
@@ -1031,8 +1059,9 @@ async fn switch_model(
     cli: &Cli,
     loop_: &mut okeanos::harness::react::ReactLoop<ActiveModel>,
     tui_app: &mut okeanos::ui::TerminalApp,
+    model_tools: &mut InteractiveModelTools,
     name: &str,
-) {
+) -> Option<(String, okeanos::model::ModelTier)> {
     use okeanos::events::LogLevel;
 
     let outcome = Config::load_raw(cli.root.as_deref())
@@ -1063,23 +1092,41 @@ async fn switch_model(
             }
             let mut caps = config.to_model_capabilities(None);
             apply_learned_tier(&config, name, &mut caps);
+            let mut params = caps.default_generation_params();
+            if let Some((_, o)) = config.model_override(name)
+                && let Some(t) = o.temperature
+                && caps.temperature_supported
+            {
+                params.temperature = Some(t);
+            }
             let model = build_active_model(&config, name, &caps);
             if model.is_mock() {
                 return Err("no usable provider (is an API key set?)".to_string());
             }
-            Ok(model)
+            let cwd = std::env::current_dir().map_err(|e| format!("failed to get CWD: {e}"))?;
+            let root = loop_
+                .project_root()
+                .map_or(cwd.as_path(), |path| path.as_path());
+            let settings =
+                interactive_model_settings(&config, caps, params, root, &cwd, &model_tools.todos)
+                    .map_err(|e| format!("failed to rebuild model settings: {e:#}"))?;
+            Ok((config, model, settings))
         });
-    let (level, message) = match outcome {
-        Ok(model) => {
-            let reasoning_reset = loop_.set_model(model);
-            tui_app.set_current_model(name);
-            tui_app.set_reasoning_options(
-                name,
-                loop_.reasoning_levels(),
-                loop_.reasoning_level().map(|level| level.to_string()),
-            );
-            tui_app.offer_reasoning_picker();
-            if reasoning_reset {
+    // Reloading rebuilds the tier, prompt, cap and tools for the new model while keeping the
+    // history, so the previous model's tier never carries over.
+    let previous_reasoning = loop_.reasoning_level().map(|level| level.to_string());
+    let (level, message, offer) = match outcome {
+        Ok((config, model, settings)) => {
+            loop_.reload_provider_model(model, settings, &config, name, &mut model_tools.names);
+            let mut reset = false;
+            if let Some(previous) = previous_reasoning {
+                if loop_.reasoning_levels().contains(&previous) {
+                    let _ = loop_.set_reasoning(&previous).await;
+                } else {
+                    reset = true;
+                }
+            }
+            if reset {
                 tui_app
                     .emit_log(
                         LogLevel::Info,
@@ -1088,14 +1135,55 @@ async fn switch_model(
                     )
                     .await;
             }
+            tui_app.set_current_model(name);
+            tui_app.set_reasoning_options(
+                name,
+                loop_.reasoning_levels(),
+                loop_.reasoning_level().map(|level| level.to_string()),
+            );
+            tui_app.offer_reasoning_picker();
+            let offer = tier_prompt_for(cli, loop_, name);
             (
                 LogLevel::Info,
                 format!("Now using {name} (this session only)."),
+                offer,
             )
         }
-        Err(e) => (LogLevel::Error, format!("Couldn't switch to {name}: {e}.")),
+        Err(e) => (
+            LogLevel::Error,
+            format!("Couldn't switch to {name}: {e}."),
+            None,
+        ),
     };
     tui_app.emit_log(level, message).await;
+    offer
+}
+
+/// The `(model, tier)` to offer in the `/tier` picker, when the model needs one: its
+/// classification is low-confidence (no benchmark rank), no tier is saved or learned, and
+/// the user has not already dismissed the prompt for this model. Headless and RPC never ask.
+#[cfg(feature = "tui")]
+fn tier_prompt_for(
+    cli: &Cli,
+    loop_: &okeanos::harness::react::ReactLoop<ActiveModel>,
+    name: &str,
+) -> Option<(String, okeanos::model::ModelTier)> {
+    if name.is_empty() || loop_.model().is_mock() || loop_.model().is_unavailable() {
+        return None;
+    }
+    if !okeanos::model::classify_model(name).is_low_confidence() {
+        return None;
+    }
+    if okeanos::model::profile::prompted_before(name)
+        || okeanos::model::profile::load(name).is_some()
+    {
+        return None;
+    }
+    let config = Config::load_raw(cli.root.as_deref()).ok()?;
+    if config.has_explicit_tier(name) {
+        return None;
+    }
+    Some((name.to_string(), loop_.conversation().tier()))
 }
 
 /// Set the model tier for the current model (`None` = auto) and persist to global config.

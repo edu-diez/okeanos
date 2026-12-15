@@ -21,6 +21,8 @@ pub struct TierPicker {
     model: String,
     tiers: Vec<Option<ModelTier>>,
     current: Option<ModelTier>,
+    /// Set by [`TierPicker::offer`]: the tier the harness guessed for a model it cannot rank.
+    suggested: Option<ModelTier>,
     selected: usize,
     first_visible: usize,
     /// `None` = no selection / cancelled; `Some(None)` = auto; `Some(Some(tier))` = explicit tier.
@@ -37,6 +39,7 @@ impl TierPicker {
             model: String::new(),
             tiers: Vec::new(),
             current: None,
+            suggested: None,
             selected: 0,
             first_visible: 0,
             result: None,
@@ -63,6 +66,7 @@ impl TierPicker {
             Some(ModelTier::Frontier),
         ];
         self.current = current;
+        self.suggested = None;
         self.selected = self
             .tiers
             .iter()
@@ -71,6 +75,19 @@ impl TierPicker {
         self.first_visible = 0;
         self.result = None;
         self.visible = true;
+    }
+
+    /// Open the picker for a model whose tier the harness can only guess. Nothing is saved
+    /// yet, so no tier is current; `suggested` is highlighted and the user confirms or
+    /// changes it. Esc keeps the guess.
+    pub fn offer(&mut self, model: &str, suggested: ModelTier) {
+        self.show(model, None);
+        self.suggested = Some(suggested);
+        self.selected = self
+            .tiers
+            .iter()
+            .position(|tier| *tier == Some(suggested))
+            .unwrap_or(0);
     }
 
     pub fn hide(&mut self) {
@@ -196,8 +213,16 @@ impl TierPicker {
         );
         self.panel.set(panel);
         Clear.render(panel, buf);
+        let title = if self.suggested.is_some() {
+            format!(
+                " Model tier: {} (no benchmark data, please confirm) ",
+                self.model
+            )
+        } else {
+            format!(" Model tier: {} ", self.model)
+        };
         let block = Block::default()
-            .title(format!(" Model tier: {} ", self.model))
+            .title(title)
             .title_style(self.theme.title_style())
             .borders(Borders::ALL)
             .border_style(self.theme.style(SemanticRole::Tool))
@@ -233,7 +258,14 @@ impl TierPicker {
                 if is_current && !is_selected {
                     style = style.add_modifier(Modifier::BOLD);
                 }
-                let prefix = if is_current { "● " } else { "○ " };
+                let is_suggested = self.suggested.is_some() && *tier == self.suggested;
+                let prefix = if is_suggested {
+                    "◆ "
+                } else if is_current {
+                    "● "
+                } else {
+                    "○ "
+                };
                 Line::from(vec![Span::styled(format!("{prefix}{label}"), style)])
             })
             .collect();
@@ -302,5 +334,19 @@ mod tests {
         picker.show("test-model", Some(ModelTier::Mid));
         picker.hide();
         assert_eq!(picker.take_selection(), None);
+    }
+
+    #[test]
+    fn offer_highlights_the_guess_and_has_no_current_tier() {
+        let mut picker = TierPicker::new(test_theme());
+        picker.offer("test-model", ModelTier::Frontier);
+        assert!(picker.is_visible());
+        assert_eq!(picker.current, None, "nothing is saved yet");
+        assert_eq!(picker.selected, 3, "Frontier row is highlighted");
+        picker.accept();
+        assert_eq!(picker.take_selection(), Some(Some(ModelTier::Frontier)));
+        // Opening the normal picker afterwards clears the guess.
+        picker.show("test-model", None);
+        assert_eq!(picker.suggested, None);
     }
 }
