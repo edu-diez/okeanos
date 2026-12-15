@@ -500,25 +500,35 @@ pub fn cached_listing(base_url: &str) -> Option<Vec<ListedModel>> {
 
 pub fn cached_entry(base_url: &str, model_id: &str) -> Option<ListedModel> {
     let entries = cached_listing(base_url)?;
-    // First try exact match (including :variant suffixes)
+    match_cached_entry(&entries, model_id)
+}
+
+fn match_cached_entry(entries: &[ListedModel], model_id: &str) -> Option<ListedModel> {
+    let matches_suffix = |haystack: &str, needle: &str| {
+        haystack.len() > needle.len()
+            && haystack.as_bytes()[haystack.len() - needle.len() - 1] == b'/'
+            && haystack[haystack.len() - needle.len()..].eq_ignore_ascii_case(needle)
+    };
+
+    // 1. Exact match (including :variant suffixes)
     if let Some(entry) = entries.iter().find(|e| e.id.eq_ignore_ascii_case(model_id)) {
         return Some(entry.clone());
     }
-    // Then try prefix match (for provider-prefixed IDs like "anthropic/claude-sonnet-4")
-    if let Some(entry) = entries.iter().find(|e| {
-        model_id
-            .strip_suffix(&e.id)
-            .is_some_and(|prefix| prefix.ends_with('/'))
-    }) {
+    // 2. Provider-prefixed match (e.g. "anthropic/claude-sonnet-4" matching "claude-sonnet-4")
+    if let Some(entry) = entries.iter().find(|e| matches_suffix(model_id, &e.id)) {
         return Some(entry.clone());
     }
-    // Finally try stripping :variant suffixes (OpenRouter :free, :nitro, etc.)
-    // but only if no exact match was found above
+    // 3. Base model fallback stripping :variant suffixes (OpenRouter :free, :nitro, etc.)
     let base = model_id.split(':').next()?;
-    entries
-        .iter()
-        .find(|e| e.id.eq_ignore_ascii_case(base))
-        .cloned()
+    if base != model_id {
+        if let Some(entry) = entries.iter().find(|e| e.id.eq_ignore_ascii_case(base)) {
+            return Some(entry.clone());
+        }
+        if let Some(entry) = entries.iter().find(|e| matches_suffix(base, &e.id)) {
+            return Some(entry.clone());
+        }
+    }
+    None
 }
 
 pub fn listing_cache_is_stale(base_url: &str) -> bool {
@@ -1240,5 +1250,41 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.contains("could not connect"), "{err}");
+    }
+
+    #[test]
+    fn match_cached_entry_prioritizes_exact_and_handles_prefix_plus_variant() {
+        let entry = |id: &str, context: usize| ListedModel {
+            id: id.to_string(),
+            context: Some(context),
+            ..Default::default()
+        };
+        let entries = vec![
+            entry("nvidia/nemotron", 256_000),
+            entry("nvidia/nemotron:free", 1_000_000),
+            entry("claude-sonnet-4", 200_000),
+        ];
+
+        // 1. Exact match beats base fallback
+        assert_eq!(
+            match_cached_entry(&entries, "nvidia/nemotron:free")
+                .unwrap()
+                .context,
+            Some(1_000_000)
+        );
+        // 2. Case-insensitive provider-prefixed match
+        assert_eq!(
+            match_cached_entry(&entries, "Anthropic/Claude-Sonnet-4")
+                .unwrap()
+                .id,
+            "claude-sonnet-4"
+        );
+        // 3. Provider-prefixed + :variant fallback
+        assert_eq!(
+            match_cached_entry(&entries, "anthropic/claude-sonnet-4:free")
+                .unwrap()
+                .id,
+            "claude-sonnet-4"
+        );
     }
 }

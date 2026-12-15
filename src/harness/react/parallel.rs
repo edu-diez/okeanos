@@ -433,16 +433,14 @@ impl<M: Model + 'static> ReactLoop<M> {
                 });
                 if result.result.ok
                     && let Some(todos) = self.get_todo_list()
+                    && let Ok(item) = todos.complete(&handle.todo_id)
                 {
-                    let _ = todos.complete(&handle.todo_id);
-                    // Emit updated todo state so the UI panel reflects the completion.
-                    for item in todos.list() {
-                        self.emit_event(Event::Todo(crate::events::Todo {
-                            id: item.id,
-                            title: item.title,
-                            done: item.done,
-                        }));
-                    }
+                    // Emit the completed todo item so the UI panel reflects the completion.
+                    self.emit_event(Event::Todo(crate::events::Todo {
+                        id: item.id,
+                        title: item.title,
+                        done: item.done,
+                    }));
                 }
                 (
                     if result.result.ok { "ok" } else { "stopped" },

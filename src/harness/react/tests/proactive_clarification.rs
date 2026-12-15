@@ -199,37 +199,36 @@ async fn no_overask_on_clear_request() {
 
 #[tokio::test]
 async fn calibration_session_memory() {
-    // Model should remember user's preference within a session and not ask again
+    // Model should remember user's preference within a session and not re-prompt the user
+    // when the exact same clarification question is asked a second time.
+    let db_question = json!({
+        "question": "Which database should I use?",
+        "options": [
+            {"label": "SQLite", "description": "Embedded database"},
+            {"label": "PostgreSQL", "description": "Client-server database"}
+        ],
+        "allow_free_text": false
+    });
     let model = MockModel::frontier("m");
     model.push_responses(vec![
         // First turn: model asks for preference
-        MockModel::tool_call_response(
-            "",
-            vec![ask_call(
-                "a1",
-                json!({
-                    "question": "Which database should I use?",
-                    "options": [
-                        {"label": "SQLite", "description": "Embedded database"},
-                        {"label": "PostgreSQL", "description": "Client-server database"}
-                    ],
-                    "allow_free_text": false
-                }),
-            )],
-        ),
-        // Second turn: model continues after answer
+        MockModel::tool_call_response("", vec![ask_call("a1", db_question.clone())]),
         MockModel::text_response("Using SQLite as requested"),
-        // Third turn: same ambiguity - should use cached answer, not ask again
+        // Second turn: model calls `ask` again with the same question -> hits clarification_memory
+        MockModel::tool_call_response("", vec![ask_call("a2", db_question)]),
         MockModel::text_response("Still using SQLite for the new table"),
     ]);
 
     let mut loop_ = make_loop_with_ask(model);
 
-    // First turn - ask the question
+    // First turn - answer via option index only (`answer: None`) to verify option resolution caching
     let (answer_tx, answer_rx) = mpsc::channel(4);
     loop_.answer_rx = Some(answer_rx);
-    let seen = answer_with(&loop_, answer_tx, |q| {
-        Answer::text(q.id.clone(), "SQLite".to_string())
+    let seen = answer_with(&loop_, answer_tx, |q| Answer {
+        id: q.id.clone(),
+        status: crate::events::AnswerStatus::Answered,
+        option: Some(0),
+        answer: None,
     });
 
     let decision = run_one(&mut loop_, "set up a database for the project")
@@ -241,32 +240,82 @@ async fn calibration_session_memory() {
     );
     let _ = seen.await.unwrap();
 
-    // Second turn - same kind of request, should NOT ask again (uses cached answer)
+    // Second turn - drop answer channel so any live prompt would become `unavailable`.
+    // The cache hit must replay "SQLite" without emitting Event::Question or an orphan Event::Answer.
+    loop_.answer_rx = None;
     let mut events2 = loop_.event_tx().subscribe();
-    let _ = run_one(&mut loop_, "create another table in the database")
+    let decision2 = run_one(&mut loop_, "create another table in the database")
         .await
         .unwrap();
+    assert_eq!(
+        decision2,
+        LoopDecision::Complete("Still using SQLite for the new table".into())
+    );
 
     let mut question_emitted = false;
+    let mut orphan_answer_emitted = false;
     while let Ok(event) = events2.try_recv() {
-        if matches!(event, Event::Question(_)) {
-            question_emitted = true;
+        match event {
+            Event::Question(_) => question_emitted = true,
+            Event::Answer(_) => orphan_answer_emitted = true,
+            _ => {}
         }
     }
 
     assert!(
         !question_emitted,
-        "Model should not ask again - should use session memory"
+        "Model should not emit Question on clarification_memory cache hit"
+    );
+    assert!(
+        !orphan_answer_emitted,
+        "Cache hit must not emit an orphan Answer without a matching Question"
     );
 
     let msgs = tool_messages(&loop_);
-    // Should have the cached answer in the tool results
-    assert!(
-        msgs.iter()
-            .any(|m| m.contains("SQLite") || m.contains("sqlite")),
-        "Expected SQLite in tool messages: {:?}",
+    let sqlite_count = msgs.iter().filter(|m| m.contains("SQLite")).count();
+    assert_eq!(
+        sqlite_count, 2,
+        "Expected cached SQLite answer in both turns' tool results: {:?}",
         msgs
     );
+}
+
+#[tokio::test]
+async fn generic_yes_no_confirmation_is_not_auto_cached() {
+    let confirm = json!({
+        "question": "Continue?",
+        "options": [
+            {"label": "Yes", "description": "Proceed"},
+            {"label": "No", "description": "Cancel"}
+        ],
+        "allow_free_text": false
+    });
+    let model = MockModel::frontier("m");
+    model.push_responses(vec![
+        MockModel::tool_call_response("", vec![ask_call("a1", confirm.clone())]),
+        MockModel::text_response("First step done"),
+        MockModel::tool_call_response("", vec![ask_call("a2", confirm)]),
+        MockModel::text_response("Second step done"),
+    ]);
+
+    let mut loop_ = make_loop_with_ask(model);
+    let (answer_tx, answer_rx) = mpsc::channel(4);
+    loop_.answer_rx = Some(answer_rx);
+    let seen1 = answer_with(&loop_, answer_tx.clone(), |q| {
+        Answer::text(q.id.clone(), "Yes".to_string())
+    });
+    run_one(&mut loop_, "step 1").await.unwrap();
+    let _ = seen1.await.unwrap();
+
+    // Second confirmation must still prompt the user (not silently reuse "Yes").
+    let seen2 = answer_with(&loop_, answer_tx, |q| {
+        Answer::text(q.id.clone(), "No".to_string())
+    });
+    run_one(&mut loop_, "step 2").await.unwrap();
+    let _ = seen2.await.unwrap();
+
+    let msgs = tool_messages(&loop_);
+    assert!(msgs.last().is_some_and(|m| m.contains("\"No\"")));
 }
 
 #[tokio::test]

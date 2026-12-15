@@ -125,8 +125,8 @@ pub fn outcome(question: &Question, answer: &Answer) -> Result<AskOutcome, Strin
     })
 }
 
-/// The answer's text and whether it was typed rather than chosen.
-fn resolve(question: &Question, answer: &Answer) -> Result<(String, bool), String> {
+/// The resolved answer and whether it was typed rather than chosen.
+pub(crate) fn resolve(question: &Question, answer: &Answer) -> Result<(String, bool), String> {
     let text = answer.answer.as_deref().map(str::trim).unwrap_or_default();
     if let Some(option) = answer.option.and_then(|i| question.options.get(i)) {
         return Ok((option.label.clone(), false));

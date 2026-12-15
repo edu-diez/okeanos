@@ -5,6 +5,8 @@ All notable changes to okeanos are documented here. The format follows [Keep a C
 Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](docs/roadmap.md).
 
 ## [Unreleased]
+
+## [0.48.0]
 ### Added
 - M55: Proactive clarification — the model detects ambiguity in user requests and uses the built-in `ask` tool to clarify before acting. System prompts include explicit guidance for when to ask (multiple interpretations, missing labels/names, config choices, assumptions about intent). Ambiguity heuristics evaluate whether there are multiple reasonable interpretations, whether a wrong guess requires significant rework, and whether the user can easily provide the missing information. Calibration avoids over-asking: only actionable ambiguities trigger questions, maximum one clarification per turn, concrete options preferred over open-ended questions, and session memory (`clarification_memory`) remembers user preferences to avoid re-asking the same question. Integration tests cover provider label ambiguity, multiple providers for the same model, no over-asking on clear requests, and session memory calibration.
 

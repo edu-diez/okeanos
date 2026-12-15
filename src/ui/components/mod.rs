@@ -24,7 +24,7 @@ pub use command_palette::{CommandAction, CommandPalette};
 pub use config_modal::{ConfigModal, ConfigModalResult};
 pub use conversation::ConversationPane;
 pub use fleet_view::FleetView;
-pub use input_composer::{ComposerMouse, ComposerStatus, InputComposer};
+pub use input_composer::{ComposerMouse, ComposerStatus, ComposerSubmission, InputComposer};
 pub use log_tail::{LogFilter, LogTailPanel};
 #[cfg(feature = "markdown")]
 pub use markdown::{RenderMode, render_markdown};

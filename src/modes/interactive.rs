@@ -275,13 +275,10 @@ pub(crate) async fn run_interactive_tui(
         .take_answer_receiver()
         .context("answer receiver not available")?;
 
-    // Get the composer receiver for user prompts
+    // Get the composer receiver for user prompts (text + attached images)
     let composer_rx = tui_app
         .take_composer_receiver()
         .context("composer receiver not available")?;
-    let composer_images_rx = tui_app
-        .take_composer_images_receiver()
-        .context("composer images receiver not available")?;
 
     // Create the ReAct loop with policy + approval wiring. It emits on the TUI's own event
     // channel, so everything it reports reaches the panels and the session log.
@@ -338,7 +335,6 @@ pub(crate) async fn run_interactive_tui(
         tui_app,
         loop_,
         composer_rx,
-        composer_images_rx,
         session_manager,
         (initial_prompt, startup_warning),
         model_tools,
@@ -561,8 +557,7 @@ async fn run_tui_and_loop(
     cli: &Cli,
     mut tui_app: okeanos::ui::TerminalApp,
     mut loop_: okeanos::harness::react::ReactLoop<ActiveModel>,
-    mut composer_rx: tokio::sync::mpsc::Receiver<String>,
-    mut composer_images_rx: tokio::sync::mpsc::Receiver<Vec<okeanos::model::ImagePart>>,
+    mut composer_rx: tokio::sync::mpsc::Receiver<okeanos::ui::components::ComposerSubmission>,
     session_manager: std::sync::Arc<tokio::sync::Mutex<okeanos::session::log::SessionManager>>,
     (initial_prompt, startup_warning): (Option<String>, Option<String>),
     mut model_tools: InteractiveModelTools,
@@ -604,7 +599,7 @@ async fn run_tui_and_loop(
     let mut pending_prompt = initial_prompt;
 
     loop {
-        // Allow quitting via Ctrl+C / Ctrl+D handled in TerminalApp::handle_key,
+        // Allow quitting via Ctrl+Q handled in TerminalApp::handle_key,
         // which sets running = false.
         if !tui_app.running {
             break;
@@ -650,7 +645,7 @@ async fn run_tui_and_loop(
         }
 
         if let Some(tier) = tui_app.take_tier_selection() {
-            let _ = set_model_tier(cli, &mut loop_, &mut tui_app, tier).await;
+            let _ = set_model_tier(cli, &mut loop_, &mut tui_app, &mut model_tools, tier).await;
         }
 
         // Check for undo/redo actions from command palette
@@ -754,35 +749,22 @@ async fn run_tui_and_loop(
         // A prompt from the command line goes first, then whatever the composer submits,
         // then the oldest prompt queued during the last turn (held back after a cancelled
         // or failed turn).
-        let prompt = pending_prompt
+        let submission = pending_prompt
             .take()
+            .map(okeanos::ui::components::ComposerSubmission::text)
             .or_else(|| composer_rx.try_recv().ok())
             .or_else(|| tui_app.take_next_queued());
-        if let Some(user_prompt) = prompt {
-            // Check for images submitted with this prompt
-            let images = composer_images_rx.try_recv().ok().unwrap_or_default();
-            if images.is_empty() {
-                run_turn(
-                    &mut tui_app,
-                    &mut loop_,
-                    &session_manager,
-                    &mut log_rx,
-                    &mut shutdown_rx,
-                    user_prompt,
-                )
-                .await?;
-            } else {
-                run_turn_with_images(
-                    &mut tui_app,
-                    &mut loop_,
-                    &session_manager,
-                    &mut log_rx,
-                    &mut shutdown_rx,
-                    user_prompt,
-                    images,
-                )
-                .await?;
-            }
+        if let Some(submission) = submission {
+            run_turn(
+                &mut tui_app,
+                &mut loop_,
+                &session_manager,
+                &mut log_rx,
+                &mut shutdown_rx,
+                submission.text,
+                submission.images,
+            )
+            .await?;
         }
 
         // Cap frame rate
@@ -892,94 +874,6 @@ async fn run_turn(
     log_rx: &mut tokio::sync::broadcast::Receiver<okeanos::events::Event>,
     shutdown_rx: &mut tokio::sync::mpsc::Receiver<()>,
     user_prompt: String,
-) -> anyhow::Result<()> {
-    use okeanos::events::{Event, LogLevel, Message, MessageRole};
-    use okeanos::harness::react::{LoopDecision, ReactError};
-
-    // Without a provider the loop would answer from the offline mock model. Send the
-    // user to the setup instead of pretending the task ran.
-    if loop_.model().is_unavailable()
-        || (loop_.model().is_mock() && std::env::var_os("OKEANOS_REPLAY_SESSION").is_none())
-    {
-        tui_app.input_composer.paste(&user_prompt);
-        if tui_app.provider_configured {
-            tui_app
-                .emit_log(
-                    LogLevel::Warn,
-                    "No usable model is selected. Choose one with /model or save a new default with /provider."
-                        .to_string(),
-                )
-                .await;
-            tui_app.open_model_picker().await;
-            return Ok(());
-        }
-        tui_app
-            .emit_log(
-                LogLevel::Warn,
-                "No provider is configured yet. Set one up to continue (type /provider to reopen this)."
-                    .to_string(),
-            )
-            .await;
-        tui_app.open_config_modal();
-        return Ok(());
-    }
-
-    let _ = loop_.event_tx().send(Event::Message(Message {
-        role: MessageRole::User,
-        content: user_prompt.clone(),
-        tool_calls: None,
-        tool_call_id: None,
-        ts: current_timestamp(),
-        thinking: None,
-        extras: Default::default(),
-    }));
-
-    tui_app.set_turn_in_progress(true);
-
-    // Esc / Ctrl+C in the UI fire this to interrupt model generation.
-    let (turn_shutdown_tx, turn_shutdown_rx) = tokio::sync::mpsc::channel(1);
-    tui_app.turn_shutdown_tx = Some(turn_shutdown_tx);
-
-    let result = {
-        let turn = loop_.run_turn(user_prompt, turn_shutdown_rx);
-        tokio::pin!(turn);
-        loop {
-            tokio::select! {
-                result = &mut turn => break Some(result),
-                () = tokio::time::sleep(FRAME) => {
-                    pump_ui(tui_app, log_rx, session_manager).await?;
-                    // Quitting abandons the turn (dropping the future cancels it).
-                    if !tui_app.running || shutdown_rx.try_recv().is_ok() {
-                        tui_app.running = false;
-                        break None;
-                    }
-                }
-            }
-        }
-    };
-    tui_app.turn_shutdown_tx = None;
-
-    match result {
-        Some(Ok(decision)) => tui_app.set_pending_decision(decision),
-        Some(Err(ReactError::Interrupted)) => {
-            let _ = loop_.event_tx().send(Event::interrupted(true));
-            tui_app.set_pending_decision(LoopDecision::Stop("Turn cancelled by user".into()));
-        }
-        Some(Err(e)) => tui_app.set_pending_decision(LoopDecision::Stop(e.to_string())),
-        None => tui_app.set_pending_decision(LoopDecision::Stop("Quit during a turn".into())),
-    }
-    Ok(())
-}
-
-/// Run one user turn with images while keeping the UI responsive.
-#[cfg(feature = "tui")]
-async fn run_turn_with_images(
-    tui_app: &mut okeanos::ui::TerminalApp,
-    loop_: &mut okeanos::harness::react::ReactLoop<ActiveModel>,
-    session_manager: &std::sync::Arc<tokio::sync::Mutex<okeanos::session::log::SessionManager>>,
-    log_rx: &mut tokio::sync::broadcast::Receiver<okeanos::events::Event>,
-    shutdown_rx: &mut tokio::sync::mpsc::Receiver<()>,
-    user_prompt: String,
     images: Vec<okeanos::model::ImagePart>,
 ) -> anyhow::Result<()> {
     use okeanos::events::{Event, LogLevel, Message, MessageRole};
@@ -990,7 +884,9 @@ async fn run_turn_with_images(
     if loop_.model().is_unavailable()
         || (loop_.model().is_mock() && std::env::var_os("OKEANOS_REPLAY_SESSION").is_none())
     {
-        tui_app.input_composer.paste(&user_prompt);
+        tui_app
+            .input_composer
+            .set_input_with_images(&user_prompt, images);
         if tui_app.provider_configured {
             tui_app
                 .emit_log(
@@ -1202,13 +1098,14 @@ async fn switch_model(
     tui_app.emit_log(level, message).await;
 }
 
-/// Set the model tier for the current model and persist to config.
+/// Set the model tier for the current model (`None` = auto) and persist to global config.
 #[cfg(feature = "tui")]
 async fn set_model_tier(
     cli: &Cli,
     loop_: &mut okeanos::harness::react::ReactLoop<ActiveModel>,
     tui_app: &mut okeanos::ui::TerminalApp,
-    tier: okeanos::model::ModelTier,
+    model_tools: &mut InteractiveModelTools,
+    tier: Option<okeanos::model::ModelTier>,
 ) -> Result<(), String> {
     use okeanos::events::LogLevel;
 
@@ -1223,66 +1120,81 @@ async fn set_model_tier(
         return Ok(());
     }
 
-    let outcome = Config::load_raw(cli.root.as_deref())
+    if let Err(e) = Config::save_model_tier(&model_name, tier) {
+        let msg = format!("Failed to save model tier: {e}");
+        tui_app.emit_log(LogLevel::Error, msg.clone()).await;
+        return Err(msg);
+    }
+    // Clear learned tier override so the user's explicit choice (or fresh auto detection) wins.
+    okeanos::model::profile::reset(&model_name).ok();
+
+    let reload = Config::load_raw(cli.root.as_deref())
         .map_err(|e| format!("the configuration did not reload: {e}"))
         .and_then(|mut config| {
-            // Update the model section with the new tier
-            let section = config.model.get_or_insert_with(Default::default);
-            section.tier = Some(tier.to_string().to_lowercase());
-            // Clear learned tier override
-            okeanos::model::profile::reset(&model_name).ok();
-            // Write the updated config
-            config
-                .save_to_file(cli.root.as_deref())
-                .map_err(|e| format!("failed to save config: {e}"))?;
+            // If the user switched models via `/model`, compute capabilities for the active model
+            // rather than the default configured model.
+            let configured = config
+                .model
+                .as_ref()
+                .and_then(|m| m.name.as_deref())
+                .map(str::to_string);
+            if configured.as_deref() != Some(model_name.as_str()) {
+                let section = config.model.get_or_insert_with(Default::default);
+                section.name = Some(model_name.clone());
+                section.tier = None;
+                section.max_context = None;
+                section.max_output = None;
+                section.temperature = None;
+                section.capabilities = None;
+            }
+            let mut caps = config.to_model_capabilities(None);
+            apply_learned_tier(&config, &model_name, &mut caps);
+            let mut params = caps.default_generation_params();
+            if let Some((_, o)) = config.model_override(&model_name)
+                && let Some(t) = o.temperature
+                && caps.temperature_supported
+            {
+                params.temperature = Some(t);
+            }
+            let model = build_active_model(&config, &model_name, &caps);
+            if model.is_mock() {
+                return Err("no usable provider (is an API key set?)".to_string());
+            }
+            let cwd = std::env::current_dir().map_err(|e| format!("failed to get CWD: {e}"))?;
+            let root = loop_
+                .project_root()
+                .map_or(cwd.as_path(), |path| path.as_path());
+            let settings =
+                interactive_model_settings(&config, caps, params, root, &cwd, &model_tools.todos)
+                    .map_err(|e| format!("failed to rebuild model settings: {e:#}"))?;
+            loop_.reload_provider_model(
+                model,
+                settings,
+                &config,
+                &model_name,
+                &mut model_tools.names,
+            );
             Ok(())
         });
 
-    match outcome {
+    match reload {
         Ok(()) => {
-            // Rebuild capabilities with the new tier
-            let config = Config::load_raw(cli.root.as_deref()).unwrap();
-            let mut caps = config.to_model_capabilities(None);
-            apply_learned_tier(&config, &model_name, &mut caps);
-            let model = build_active_model(&config, &model_name, &caps);
-            if model.is_mock() {
-                let _ = tui_app
-                    .emit_log(
-                        LogLevel::Error,
-                        "no usable provider (is an API key set?)".to_string(),
-                    )
-                    .await;
-                return Err("no usable provider (is an API key set?)".to_string());
-            }
-            let reasoning_reset = loop_.set_model(model);
             tui_app.set_reasoning_options(
                 &model_name,
                 loop_.reasoning_levels(),
                 loop_.reasoning_level().map(|level| level.to_string()),
             );
-            tui_app.offer_reasoning_picker();
-            if reasoning_reset {
-                tui_app
-                    .emit_log(
-                        LogLevel::Info,
-                        "Thinking reset to default because the new model does not support the selected level."
-                            .to_string(),
-                    )
-                    .await;
-            }
-            tui_app
-                .emit_log(
-                    LogLevel::Info,
-                    format!("Model tier set to {tier} for {model_name} (saved to config)."),
-                )
-                .await;
+            let msg = match tier {
+                Some(t) => format!("Model tier set to {t} for {model_name} (saved to config)."),
+                None => format!("Model tier reset to auto for {model_name} (saved to config)."),
+            };
+            tui_app.emit_log(LogLevel::Info, msg).await;
             Ok(())
         }
         Err(e) => {
-            tui_app
-                .emit_log(LogLevel::Error, format!("Couldn't set tier: {e}."))
-                .await;
-            Err(e)
+            let msg = format!("Saved tier, but could not reload session: {e}");
+            tui_app.emit_log(LogLevel::Error, msg.clone()).await;
+            Err(msg)
         }
     }
 }

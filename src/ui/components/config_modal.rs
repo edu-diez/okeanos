@@ -709,11 +709,17 @@ impl ConfigModal {
                 // Prefill base URL based on provider
                 let kind = self.form.provider_kind.unwrap();
                 self.form.base_url = kind.default_base_url().to_string();
-                // Pre-fill label for predefined providers
-                if matches!(kind, ProviderKind::OpenRouter) {
-                    self.form.provider_label = "OpenRouter".to_string();
-                } else {
-                    self.form.provider_label.clear();
+                // Pre-fill label for predefined OpenAI-compatible providers
+                match kind {
+                    ProviderKind::OpenRouter => {
+                        self.form.provider_label = "OpenRouter".to_string();
+                    }
+                    ProviderKind::Ollama => {
+                        self.form.provider_label = "Ollama".to_string();
+                    }
+                    _ => {
+                        self.form.provider_label.clear();
+                    }
                 }
                 ConfigStep::BaseUrl
             }
@@ -892,6 +898,27 @@ impl ConfigModal {
     }
 
     /// Render the modal.
+    fn step_title(&self) -> String {
+        let has_label_step = matches!(
+            self.form.provider_kind,
+            Some(ProviderKind::OpenAICompatible)
+        );
+        if has_label_step {
+            self.step.title().to_string()
+        } else {
+            let (n, name) = match self.step {
+                ConfigStep::Provider => (1, "Provider"),
+                ConfigStep::BaseUrl => (2, "Base URL"),
+                ConfigStep::ApiKey => (3, "API Key"),
+                ConfigStep::Socks5Proxy => (4, "SOCKS5 Proxy"),
+                ConfigStep::ProviderLabel => (5, "Provider Label"),
+                ConfigStep::Model => (5, "Model"),
+                ConfigStep::Confirm => (6, "Confirm & Save"),
+            };
+            format!("Step {n}/6 — {name}")
+        }
+    }
+
     pub fn render(&self, area: RRect, buf: &mut Buffer) {
         if !self.visible {
             return;
@@ -905,7 +932,7 @@ impl ConfigModal {
         let panel_area = centered_rect(panel_width, panel_height, area);
 
         let block = Block::default()
-            .title(format!(" {} ", self.step.title()))
+            .title(format!(" {} ", self.step_title()))
             .borders(Borders::ALL)
             .border_style(
                 self.theme
@@ -1241,8 +1268,11 @@ impl ConfigModal {
         )]));
         lines.push(Line::from(""));
 
-        let fields = vec![
-            ("Provider", kind.label().to_string()),
+        let mut fields = vec![("Provider", kind.label().to_string())];
+        if !self.form.provider_label.trim().is_empty() {
+            fields.push(("Label", self.form.provider_label.trim().to_string()));
+        }
+        fields.extend([
             ("Base URL", self.form.base_url.clone()),
             (
                 "API Key",
@@ -1267,7 +1297,7 @@ impl ConfigModal {
                     |entry| entry.display_name().to_string(),
                 ),
             ),
-        ];
+        ]);
 
         for (label, value) in fields {
             lines.push(Line::from(vec![
@@ -1464,9 +1494,11 @@ fn apply_form(
     provider.insert("kind".into(), kind.config_kind().to_string().into());
     provider.insert("base_url".into(), form.base_url.trim().to_string().into());
     provider.insert("api_key".into(), api_key.to_string().into());
-    // Write provider label for OpenRouter and openai-compatible providers
-    if (matches!(kind, ProviderKind::OpenRouter) || matches!(kind, ProviderKind::OpenAICompatible))
-        && !form.provider_label.trim().is_empty()
+    // Write provider label for OpenAI-compatible providers (OpenRouter, Ollama, Custom)
+    if matches!(
+        kind,
+        ProviderKind::OpenRouter | ProviderKind::Ollama | ProviderKind::OpenAICompatible
+    ) && !form.provider_label.trim().is_empty()
     {
         provider.insert(
             "label".into(),
