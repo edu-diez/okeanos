@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 /// Give up on a listing after this long; the user can still type a model name.
-const LIST_TIMEOUT: Duration = Duration::from_secs(15);
+pub const LIST_TIMEOUT: Duration = Duration::from_secs(15);
 pub const STARTUP_LIST_TIMEOUT: Duration = Duration::from_secs(5);
 pub const LISTING_CACHE_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 static CACHE_TEMP_ID: AtomicU64 = AtomicU64::new(0);
@@ -64,17 +64,8 @@ pub async fn list_models(
     Ok(ids)
 }
 
-/// Fetch metadata-bearing model entries and refresh the per-provider cache.
-pub async fn list_model_entries(
-    kind: ProviderKind,
-    base_url: &str,
-    api_key: &str,
-    fields: Option<&BTreeMap<String, String>>,
-) -> Result<Vec<ListedModel>, String> {
-    list_model_entries_with_proxy(kind, base_url, api_key, None, fields).await
-}
-
-/// Fetch model entries through a provider-specific SOCKS5 proxy when configured.
+/// Fetch model entries through a provider-specific SOCKS5 proxy when configured,
+/// and refresh the per-provider cache. Every caller must pass the provider's proxy.
 pub async fn list_model_entries_with_proxy(
     kind: ProviderKind,
     base_url: &str,
@@ -91,7 +82,8 @@ pub async fn list_model_entries_with_proxy(
     Ok(entries)
 }
 
-async fn fetch_listing_body(
+/// Fetch the raw listing body from a provider.
+pub async fn fetch_listing_body(
     kind: ProviderKind,
     base_url: &str,
     api_key: &str,
@@ -498,12 +490,36 @@ pub fn cached_listing(base_url: &str) -> Option<Vec<ListedModel>> {
 }
 
 pub fn cached_entry(base_url: &str, model_id: &str) -> Option<ListedModel> {
-    cached_listing(base_url)?.into_iter().find(|entry| {
-        entry.id.eq_ignore_ascii_case(model_id)
-            || model_id
-                .strip_suffix(&entry.id)
-                .is_some_and(|prefix| prefix.ends_with('/'))
-    })
+    let entries = cached_listing(base_url)?;
+    match_cached_entry(&entries, model_id)
+}
+
+fn match_cached_entry(entries: &[ListedModel], model_id: &str) -> Option<ListedModel> {
+    let matches_suffix = |haystack: &str, needle: &str| {
+        haystack.len() > needle.len()
+            && haystack.as_bytes()[haystack.len() - needle.len() - 1] == b'/'
+            && haystack[haystack.len() - needle.len()..].eq_ignore_ascii_case(needle)
+    };
+
+    // 1. Exact match (including :variant suffixes)
+    if let Some(entry) = entries.iter().find(|e| e.id.eq_ignore_ascii_case(model_id)) {
+        return Some(entry.clone());
+    }
+    // 2. Provider-prefixed match (e.g. "anthropic/claude-sonnet-4" matching "claude-sonnet-4")
+    if let Some(entry) = entries.iter().find(|e| matches_suffix(model_id, &e.id)) {
+        return Some(entry.clone());
+    }
+    // 3. Base model fallback stripping :variant suffixes (OpenRouter :free, :nitro, etc.)
+    let base = model_id.split(':').next()?;
+    if base != model_id {
+        if let Some(entry) = entries.iter().find(|e| e.id.eq_ignore_ascii_case(base)) {
+            return Some(entry.clone());
+        }
+        if let Some(entry) = entries.iter().find(|e| matches_suffix(base, &e.id)) {
+            return Some(entry.clone());
+        }
+    }
+    None
 }
 
 pub fn listing_cache_is_stale(base_url: &str) -> bool {
@@ -1225,5 +1241,41 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.contains("could not connect"), "{err}");
+    }
+
+    #[test]
+    fn match_cached_entry_prioritizes_exact_and_handles_prefix_plus_variant() {
+        let entry = |id: &str, context: usize| ListedModel {
+            id: id.to_string(),
+            context: Some(context),
+            ..Default::default()
+        };
+        let entries = vec![
+            entry("nvidia/nemotron", 256_000),
+            entry("nvidia/nemotron:free", 1_000_000),
+            entry("claude-sonnet-4", 200_000),
+        ];
+
+        // 1. Exact match beats base fallback
+        assert_eq!(
+            match_cached_entry(&entries, "nvidia/nemotron:free")
+                .unwrap()
+                .context,
+            Some(1_000_000)
+        );
+        // 2. Case-insensitive provider-prefixed match
+        assert_eq!(
+            match_cached_entry(&entries, "Anthropic/Claude-Sonnet-4")
+                .unwrap()
+                .id,
+            "claude-sonnet-4"
+        );
+        // 3. Provider-prefixed + :variant fallback
+        assert_eq!(
+            match_cached_entry(&entries, "anthropic/claude-sonnet-4:free")
+                .unwrap()
+                .id,
+            "claude-sonnet-4"
+        );
     }
 }

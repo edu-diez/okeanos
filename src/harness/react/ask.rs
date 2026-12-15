@@ -1,5 +1,35 @@
 use super::*;
+use crate::events::AnswerStatus;
 use crate::tool::ask::{ASK_TOOL, AskArgs};
+
+/// Normalized structural key for session clarification memory (avoids hash collisions and
+/// `allow_free_text` mismatches).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct ClarificationKey {
+    question: String,
+    options: Vec<String>,
+    allow_free_text: bool,
+}
+
+impl ClarificationKey {
+    fn from_question(question: &crate::events::Question) -> Self {
+        let normalize = |s: &str| {
+            s.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .to_ascii_lowercase()
+        };
+        Self {
+            question: normalize(&question.question),
+            options: question
+                .options
+                .iter()
+                .map(|o| normalize(&o.label))
+                .collect(),
+            allow_free_text: question.allow_free_text,
+        }
+    }
+}
 
 impl<M: Model + 'static> ReactLoop<M> {
     /// `ask`: show the user a question, pause until the answer arrives and return it.
@@ -20,6 +50,24 @@ impl<M: Model + 'static> ReactLoop<M> {
             .into_question(id.clone())
             .map_err(|e| ReactError::Tool(format!("invalid {ASK_TOOL} arguments: {e}")))?;
 
+        // Check clarification memory to avoid over-asking identical non-generic questions.
+        let key = ClarificationKey::from_question(&question);
+        if let Some(cached_answer) = self.clarification_memory.get(&key).cloned() {
+            let answer = Answer::text(id.clone(), cached_answer);
+            if let Ok(outcome) = crate::tool::ask::outcome(&question, &answer) {
+                self.emit_tool_call(ToolCall {
+                    status: ToolCallStatus::Pending,
+                    ..tool_call.clone()
+                })
+                .await;
+                let mut result = self.ok_tool_result(&tool_call, outcome.output).await;
+                result.cancelled = outcome.cancelled;
+                return Ok(result);
+            }
+            // Cached value is no longer valid for this question; evict and ask normally.
+            self.clarification_memory.remove(&key);
+        }
+
         self.emit_tool_call(ToolCall {
             status: ToolCallStatus::Pending,
             ..tool_call.clone()
@@ -29,10 +77,49 @@ impl<M: Model + 'static> ReactLoop<M> {
         let answer = self.wait_for_answer(&id, shutdown_rx).await?;
         self.emit_event(Event::Answer(answer.clone()));
 
+        // Validate and resolve before caching so invalid, cancelled, or unavailable answers
+        // are never stored, and option-only answers cache their resolved option label.
         let outcome = crate::tool::ask::outcome(&question, &answer).map_err(ReactError::Tool)?;
+        if answer.status == AnswerStatus::Answered
+            && !Self::is_generic_confirmation(&question)
+            && let Ok((resolved, _)) = crate::tool::ask::resolve(&question, &answer)
+            && !resolved.is_empty()
+        {
+            self.clarification_memory.insert(key, resolved);
+        }
+
         let mut result = self.ok_tool_result(&tool_call, outcome.output).await;
         result.cancelled = outcome.cancelled;
         Ok(result)
+    }
+
+    /// Detect generic context-dependent confirmation prompts (e.g. "Continue?" / Yes-No)
+    /// that must not be silently auto-answered on subsequent calls.
+    fn is_generic_confirmation(question: &crate::events::Question) -> bool {
+        if question.options.len() == 2 {
+            let labels: Vec<String> = question
+                .options
+                .iter()
+                .map(|o| o.label.trim().to_ascii_lowercase())
+                .collect();
+            let is_binary_pair = |a: &str, b: &str| {
+                (labels[0] == a && labels[1] == b) || (labels[0] == b && labels[1] == a)
+            };
+            if is_binary_pair("yes", "no")
+                || is_binary_pair("continue", "cancel")
+                || is_binary_pair("proceed", "cancel")
+                || is_binary_pair("proceed", "abort")
+                || is_binary_pair("confirm", "cancel")
+                || is_binary_pair("ok", "cancel")
+            {
+                return true;
+            }
+        }
+        let q = question.question.trim().to_ascii_lowercase();
+        matches!(
+            q.trim_end_matches('?').trim(),
+            "continue" | "proceed" | "confirm" | "are you sure" | "should i continue"
+        )
     }
 
     /// Wait for the `Answer` to question `id`. Resolves as `unavailable` when no answer

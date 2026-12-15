@@ -14,7 +14,7 @@ use crate::ui::components::welcome_screen::WelcomeAction;
 use crate::ui::components::{
     ApprovalModal, CommandAction, CommandPalette, ComposerMouse, ConfigModal, ConfigModalResult,
     ConversationPane, FleetView, InputComposer, LogTailPanel, ModelPicker, ModelSource,
-    QuestionCard, ReasoningPicker, StatusBar, TodoPanel, WelcomeScreen,
+    QuestionCard, ReasoningPicker, StatusBar, TierPicker, TodoPanel, WelcomeScreen,
 };
 use crate::ui::layout::LayoutRects;
 
@@ -67,6 +67,7 @@ pub struct TerminalApp {
     pub config_modal: ConfigModal,
     pub model_picker: ModelPicker,
     pub reasoning_picker: ReasoningPicker,
+    pub tier_picker: TierPicker,
     /// Lists the configured providers when /model opens the picker (reads the config afresh).
     model_sources: Option<ModelSourcesFn>,
     /// `model.name` of the running model, marked in the picker.
@@ -81,10 +82,10 @@ pub struct TerminalApp {
     pub approval_rx: Option<mpsc::Receiver<crate::events::Approval>>,
     pub answer_tx: mpsc::Sender<crate::events::Answer>,
     pub answer_rx: Option<mpsc::Receiver<crate::events::Answer>>,
-    pub composer_tx: mpsc::Sender<String>,
-    pub composer_rx: Option<mpsc::Receiver<String>>,
+    pub composer_tx: mpsc::Sender<components::ComposerSubmission>,
+    pub composer_rx: Option<mpsc::Receiver<components::ComposerSubmission>>,
     /// Prompts submitted while a turn runs arrive here (M44) and wait in `queue`.
-    queue_rx: mpsc::Receiver<String>,
+    queue_rx: mpsc::Receiver<components::ComposerSubmission>,
     queue: prompt_queue::PromptQueue,
     /// Messages for the running turn (M45) arrive here from the composer and go to `steer`.
     steer_rx: mpsc::Receiver<String>,
@@ -230,6 +231,7 @@ impl TerminalApp {
             config_modal,
             model_picker: ModelPicker::new(theme.clone()),
             reasoning_picker: ReasoningPicker::new(theme.clone()),
+            tier_picker: TierPicker::new(theme.clone()),
             model_sources: None,
             current_model: String::new(),
             current_reasoning: None,
@@ -290,8 +292,10 @@ impl TerminalApp {
         self.answer_rx.take()
     }
 
-    /// Get the composer receiver for receiving user prompts.
-    pub fn take_composer_receiver(&mut self) -> Option<mpsc::Receiver<String>> {
+    /// Get the composer receiver for receiving user prompts and attached images.
+    pub fn take_composer_receiver(
+        &mut self,
+    ) -> Option<mpsc::Receiver<components::ComposerSubmission>> {
         self.composer_rx.take()
     }
 
@@ -363,7 +367,7 @@ impl TerminalApp {
     fn sync_queue(&mut self) {
         self.input_composer.set_queued(self.queue.len());
         self.conversation
-            .set_queued(self.queue.iter().cloned().collect());
+            .set_queued(self.queue.iter().map(|s| s.text.clone()).collect());
     }
 
     /// Number of prompts waiting for the turn to end (or for the user, when held).
@@ -378,7 +382,7 @@ impl TerminalApp {
 
     /// The oldest queued prompt, once the turn has ended normally (or the user released the
     /// queue). The caller runs it as a normal turn.
-    pub fn take_next_queued(&mut self) -> Option<String> {
+    pub fn take_next_queued(&mut self) -> Option<components::ComposerSubmission> {
         self.drain_queue_input();
         let prompt = self.queue.next(self.turn_in_progress);
         if prompt.is_some() {
@@ -402,7 +406,8 @@ impl TerminalApp {
             return false;
         };
         self.sync_queue();
-        self.input_composer.set_input(&prompt);
+        self.input_composer
+            .set_input_with_images(&prompt.text, prompt.images);
         true
     }
     /// Say that `command` waits for the turn to end.
@@ -436,8 +441,10 @@ impl TerminalApp {
     fn apply_permission_mode(&mut self, mode: crate::harness::PermissionMode) {
         if let Some(handle) = &self.permission_mode {
             handle.set(mode);
-            self.input_composer
-                .set_error(format!("Permission mode: {mode}"));
+            if !self.turn_in_progress {
+                self.input_composer
+                    .set_error(format!("Permission mode: {mode}"));
+            }
         }
     }
 
@@ -485,6 +492,11 @@ impl TerminalApp {
     pub fn set_current_model(&mut self, name: &str) {
         self.current_model = name.to_string();
         self.status_bar.set_current_model(name);
+    }
+
+    /// Get the current model name.
+    pub fn get_current_model(&self) -> String {
+        self.current_model.clone()
     }
 
     pub fn set_reasoning_options(
@@ -543,6 +555,10 @@ impl TerminalApp {
         self.reasoning_picker.take_selection()
     }
 
+    pub fn take_tier_selection(&mut self) -> Option<Option<crate::model::ModelTier>> {
+        self.tier_picker.take_selection()
+    }
+
     /// Open the model picker (`/model`).
     pub async fn open_model_picker(&mut self) {
         use crate::events::LogLevel;
@@ -574,6 +590,22 @@ impl TerminalApp {
             &self.reasoning_levels,
             self.current_reasoning.as_deref(),
         );
+    }
+
+    /// Open the tier picker (`/tier`).
+    pub async fn open_tier_picker(&mut self) {
+        if self.turn_in_progress {
+            self.refuse_during_turn("/tier").await;
+            return;
+        }
+        // Get current tier from the loop
+        let current_tier = self.get_current_tier();
+        self.tier_picker
+            .show(&self.get_current_model(), current_tier);
+    }
+
+    fn get_current_tier(&self) -> Option<crate::model::ModelTier> {
+        self.status_bar.current_tier_override()
     }
 
     async fn open_reasoning_picker(&mut self) {
@@ -761,9 +793,9 @@ impl TerminalApp {
 
             // Check for composer input (user submitted a prompt)
             if let Some(ref mut rx) = self.composer_rx
-                && let Ok(prompt) = rx.try_recv()
+                && let Ok(submission) = rx.try_recv()
             {
-                self.handle_user_prompt(prompt).await;
+                self.handle_user_prompt(submission.text).await;
             }
 
             // Check for command palette actions
@@ -801,6 +833,7 @@ impl TerminalApp {
                     &self.config_modal,
                     &self.model_picker,
                     &self.reasoning_picker,
+                    &self.tier_picker,
                     &theme,
                 )
             })?;
@@ -844,7 +877,7 @@ impl TerminalApp {
             self.config_modal.paste(text);
         } else if self.model_picker.is_visible() {
             self.model_picker.paste(text);
-        } else if self.reasoning_picker.is_visible() {
+        } else if self.reasoning_picker.is_visible() || self.tier_picker.is_visible() {
             let _ = text;
         } else if self.question_card.is_visible() && !self.command_palette.is_visible() {
             self.question_card.paste(text);
@@ -854,6 +887,22 @@ impl TerminalApp {
             && !self.status_bar.is_popup_open()
         {
             self.input_composer.paste(text);
+        }
+    }
+
+    /// Paste an image into the composer only when no modal or overlay is active.
+    pub fn handle_image_paste(&mut self, image: crate::model::ImagePart) {
+        if !self.welcome_screen.is_visible()
+            && !self.config_modal.is_visible()
+            && !self.model_picker.is_visible()
+            && !self.reasoning_picker.is_visible()
+            && !self.tier_picker.is_visible()
+            && !self.question_card.is_visible()
+            && !self.approval_modal.is_visible()
+            && !self.command_palette.is_visible()
+            && !self.status_bar.is_popup_open()
+        {
+            self.input_composer.paste_image(image);
         }
     }
 
@@ -875,6 +924,10 @@ impl TerminalApp {
         }
         if self.reasoning_picker.is_visible() {
             self.reasoning_picker.handle_mouse(mouse);
+            return;
+        }
+        if self.tier_picker.is_visible() {
+            self.tier_picker.handle_mouse(mouse);
             return;
         }
 
@@ -947,6 +1000,8 @@ impl TerminalApp {
             ComposerMouse::Paste => {
                 if let Some(text) = self.clipboard.get_text() {
                     self.input_composer.paste(&text);
+                } else if let Some(image) = self.clipboard.get_image() {
+                    self.input_composer.paste_image(image);
                 }
                 return;
             }
@@ -981,6 +1036,8 @@ impl TerminalApp {
         if !self.welcome_screen.is_visible() && clipboard::is_paste_key(key) {
             if let Some(text) = self.clipboard.get_text() {
                 self.handle_paste(&text);
+            } else if let Some(image) = self.clipboard.get_image() {
+                self.handle_image_paste(image);
             }
             return Ok(true);
         }
@@ -991,6 +1048,10 @@ impl TerminalApp {
         }
         if self.reasoning_picker.is_visible() {
             self.reasoning_picker.handle_key(key);
+            return Ok(true);
+        }
+        if self.tier_picker.is_visible() {
+            self.tier_picker.handle_key(key);
             return Ok(true);
         }
 
@@ -1064,13 +1125,6 @@ impl TerminalApp {
                 self.toggle_theme();
                 return Ok(true);
             }
-            (KeyCode::Char('d'), KeyModifiers::CONTROL) => {
-                // Ctrl+D: exit
-                if !self.turn_in_progress && self.input_composer.get_input().is_empty() {
-                    self.running = false;
-                }
-                return Ok(true);
-            }
             (KeyCode::BackTab, _)
                 if !self.approval_modal.is_visible() && !self.command_palette.is_visible() =>
             {
@@ -1089,6 +1143,7 @@ impl TerminalApp {
             }
             (KeyCode::Esc, KeyModifiers::NONE) => {
                 // Esc at idle: clear the prompts the cancelled turn left queued
+                #[allow(clippy::collapsible_match)]
                 if !self.command_palette.is_visible() && !self.approval_modal.is_visible() {
                     let dropped = self.clear_queue();
                     if dropped > 0 {
@@ -1288,8 +1343,8 @@ impl TerminalApp {
             CommandAction::Provider => self.open_config_modal(),
             CommandAction::Model => self.open_model_picker().await,
             CommandAction::Thinking => self.open_reasoning_picker().await,
+            CommandAction::Tier => self.open_tier_picker().await,
             CommandAction::Mcp => self.status_bar.show_mcp(),
-            CommandAction::Custom(_) => {}
         }
     }
 
@@ -1327,6 +1382,7 @@ impl TerminalApp {
             self.command_palette.set_theme(theme.clone());
             self.model_picker.set_theme(theme.clone());
             self.reasoning_picker.set_theme(theme.clone());
+            self.tier_picker.set_theme(theme.clone());
             self.input_composer.set_theme(theme.clone());
             self.welcome_screen.set_theme(theme.clone());
             self.layout = LayoutRects::with_sidebar(
@@ -1411,6 +1467,7 @@ impl TerminalApp {
         config_modal: &ConfigModal,
         model_picker: &ModelPicker,
         reasoning_picker: &ReasoningPicker,
+        tier_picker: &TierPicker,
         theme: &Theme,
     ) {
         let area = frame.area();
@@ -1477,6 +1534,9 @@ impl TerminalApp {
         }
         if reasoning_picker.is_visible() {
             reasoning_picker.render(area, frame.buffer_mut());
+        }
+        if tier_picker.is_visible() {
+            tier_picker.render(area, frame.buffer_mut());
         }
 
         // Render approval modal overlay
@@ -1783,6 +1843,7 @@ mod tests {
                         &ConfigModal::new(theme.clone()),
                         &ModelPicker::new(theme.clone()),
                         &ReasoningPicker::new(theme.clone()),
+                        &TierPicker::new(theme.clone()),
                         &theme,
                     );
                 })

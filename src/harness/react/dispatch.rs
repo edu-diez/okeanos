@@ -469,7 +469,20 @@ impl<M: Model + 'static> ReactLoop<M> {
         };
         self.add_tool_result_message(result.output.clone(), result.id.clone(), !result.ok, images)
             .await?;
+        let is_todo = result.name == "todo";
+        let todo_ok = result.ok;
+        let todo_item = if is_todo && todo_ok {
+            serde_json::from_str::<crate::events::Todo>(&result.output).ok()
+        } else {
+            None
+        };
         self.emit_tool_result(result).await;
+
+        // Emit Event::Todo for the single mutated item (add/complete) so the UI todo panel
+        // stays in sync without re-emitting the entire list or firing on read-only `list`.
+        if let Some(item) = todo_item {
+            self.emit_event(Event::Todo(item));
+        }
         Ok(())
     }
 

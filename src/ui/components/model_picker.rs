@@ -19,6 +19,18 @@ use tokio::sync::oneshot;
 
 type Listing = Result<Vec<crate::model::list::ListedModel>, String>;
 
+/// Infer a human-readable label for a provider from its kind and base_url.
+/// Falls back to a generic label if no specific provider is recognized.
+fn infer_provider_label(kind: &str, _base_url: &str) -> String {
+    match kind {
+        "anthropic" => "Anthropic".to_string(),
+        "openai" => "OpenAI".to_string(),
+        "google" => "Google Gemini".to_string(),
+        "openai-compatible" => "OpenAI-compatible".to_string(),
+        _ => kind.to_string(),
+    }
+}
+
 pub(super) fn model_list_labels(entries: &[crate::model::list::ListedModel]) -> Vec<String> {
     let mut counts = HashMap::new();
     for entry in entries {
@@ -47,6 +59,8 @@ pub struct ModelSource {
     pub kind: ProviderKind,
     pub base_url: String,
     pub api_key: String,
+    /// Optional SOCKS5 proxy; model listing must use it just like chat traffic does.
+    pub socks5_proxy: Option<String>,
     pub listing_fields: Option<std::collections::BTreeMap<String, String>>,
     /// Prefixes that name another provider: a default-provider id starting with one of
     /// these would be routed to that provider, so it can't be selected by bare id.
@@ -63,7 +77,17 @@ impl ModelSource {
         if let Some(section) = &config.provider
             && let Some(spec) = ProviderSpec::from_section(section)
         {
-            let label = section.kind.clone().unwrap_or_else(|| "default".into());
+            let kind = section.kind.clone().unwrap_or_else(|| "default".into());
+            let base_url = section
+                .base_url
+                .clone()
+                .unwrap_or_else(|| spec.kind.default_base_url().to_string());
+            // Use user-defined label if available, otherwise infer from base_url
+            let label = section
+                .label
+                .clone()
+                .filter(|l| !l.trim().is_empty())
+                .unwrap_or_else(|| infer_provider_label(&kind, &base_url));
             sources.push(Self::new(
                 label,
                 None,
@@ -76,8 +100,13 @@ impl ModelSource {
         named.sort_by_key(|(name, _)| name.as_str());
         for (name, section) in named {
             if let Some(spec) = ProviderSpec::from_section(section) {
+                let label = section
+                    .label
+                    .clone()
+                    .filter(|l| !l.trim().is_empty())
+                    .unwrap_or_else(|| name.clone());
                 sources.push(Self::new(
-                    name.clone(),
+                    label,
                     Some(name.clone()),
                     spec,
                     section.listing_fields.clone(),
@@ -101,6 +130,7 @@ impl ModelSource {
             kind: spec.kind,
             base_url: spec.base_url,
             api_key: spec.api_key,
+            socks5_proxy: spec.socks5_proxy,
             listing_fields,
             reserved,
         }
@@ -216,18 +246,20 @@ impl ModelPicker {
                 let fetch = match &runtime {
                     Some(rt) => {
                         let (tx, rx) = oneshot::channel();
-                        let (kind, url, key, fields) = (
+                        let (kind, url, key, proxy, fields) = (
                             source.kind,
                             source.base_url.clone(),
                             source.api_key.clone(),
+                            source.socks5_proxy.clone(),
                             source.listing_fields.clone(),
                         );
                         rt.spawn(async move {
                             let _ = tx.send(
-                                crate::model::list::list_model_entries(
+                                crate::model::list::list_model_entries_with_proxy(
                                     kind,
                                     &url,
                                     &key,
+                                    proxy.as_deref(),
                                     fields.as_ref(),
                                 )
                                 .await,
@@ -494,6 +526,43 @@ mod tests {
     use super::*;
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
+    #[test]
+    fn model_sources_carry_each_provider_proxy() {
+        let config: Config = toml::from_str(
+            r#"
+[provider]
+api_key = "default"
+socks5_proxy = "socks5://default.proxy:1080"
+
+[providers.work]
+api_key = "work"
+socks5_proxy = "socks5h://work.proxy:1080"
+
+[providers.direct]
+api_key = "direct"
+"#,
+        )
+        .unwrap();
+        let sources = ModelSource::from_config(&config);
+        let proxy_of = |prefix: Option<&str>| {
+            sources
+                .iter()
+                .find(|s| s.prefix.as_deref() == prefix)
+                .unwrap_or_else(|| panic!("no source for {prefix:?}"))
+                .socks5_proxy
+                .clone()
+        };
+        assert_eq!(
+            proxy_of(None).as_deref(),
+            Some("socks5://default.proxy:1080")
+        );
+        assert_eq!(
+            proxy_of(Some("work")).as_deref(),
+            Some("socks5h://work.proxy:1080")
+        );
+        assert_eq!(proxy_of(Some("direct")), None);
+    }
+
     fn picker_with(
         sources: Vec<(&str, Option<&str>, Vec<&str>)>,
         reserved: &[&str],
@@ -509,6 +578,7 @@ mod tests {
                     kind: ProviderKind::OpenAICompatible,
                     base_url: String::new(),
                     api_key: String::new(),
+                    socks5_proxy: None,
                     listing_fields: None,
                     reserved: reserved.iter().map(|r| r.to_string()).collect(),
                 },
@@ -678,6 +748,6 @@ api_key = "k2"
         .unwrap();
         let sources = ModelSource::from_config(&config);
         let labels: Vec<_> = sources.iter().map(|s| s.label.as_str()).collect();
-        assert_eq!(labels, ["openai", "anthropic"]);
+        assert_eq!(labels, ["OpenAI", "anthropic"]);
     }
 }

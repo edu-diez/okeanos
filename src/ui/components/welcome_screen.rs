@@ -227,7 +227,7 @@ impl WelcomeScreen {
             ("Enter", "Send prompt (in composer)"),
             ("Shift+Enter", "New line (in composer)"),
             ("Ctrl+C", "Cancel in-flight turn / Exit"),
-            ("Ctrl+D", "Exit"),
+            ("Ctrl+Q", "Exit"),
             ("↑/↓", "Scroll conversation"),
             ("PgUp/PgDn", "Page scroll"),
             ("Home/End", "Jump to top/bottom"),

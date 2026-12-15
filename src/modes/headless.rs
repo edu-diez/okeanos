@@ -231,11 +231,7 @@ pub(crate) async fn run_headless(
 
     // Configure ReAct loop from config + CLI overrides
     let react_config = ReactConfig {
-        max_iterations: config
-            .context
-            .as_ref()
-            .and_then(|c| c.max_iterations)
-            .unwrap_or(50),
+        max_iterations: config.context.as_ref().and_then(|c| c.max_iterations),
         max_elapsed_sec: config.context.as_ref().and_then(|c| c.max_elapsed_sec),
         generation_params,
         fallback: config.react_fallback_config(),

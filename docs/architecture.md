@@ -155,7 +155,7 @@ Headless/RPC (JSON over stdout/stdio/HTTP)            │
 | Input | Composer (user types; while a turn runs `Enter` steers it through the `SteerInbox` (M45) and `Alt+Enter` queues prompts in `ui/prompt_queue.rs`, sent one at a time after the turn ends normally, M44) | CLI arg / RPC request |
 | Turn control | One `run_turn()` per user prompt | Continuous until done/error/cap |
 | Approval | Modal blocks composer | JSON event on stdout / RPC call |
-| Exit | Ctrl+D / `/quit` | Task complete / error / SIGINT |
+| Exit | Ctrl+Q / `/quit` | Task complete / error / SIGINT |
 
 - In both modes, the harness emits the **same event structs** (tui-design.md §7).
 - The TUI is a **renderer + input driver** in interactive mode; a **passive renderer** in headless mode (not used).
@@ -380,6 +380,41 @@ The harness `lib` still never depends on `ui`, `headless` or `cli`, and no depen
 
 `ListedModel.name` retains an optional display label independently of `id`: common `display_name`/`displayName` aliases, Anthropic `display_name`, Google `displayName` (never its resource `name`), and OpenAI-compatible `name`. Custom paths use `listing_fields.display_name`. Empty/non-string names stay unknown and control characters are removed. Old cache files without names still deserialize. The TUI resolves status labels using its configured model selection (including any named-provider prefix), since `status.model` carries the wire ID. Labels come from the selected provider's cache, never another provider with a matching ID; JSON status and model routing remain ID-based. Visual and editing behavior is specified in tui-design.md §5.
 
+## Proactive clarification (M55)
+
+Requirement: FR-85 in [product-spec.md](design/product-spec.md); milestone notes in [roadmap.md](roadmap.md#proactive-clarification-m55).
+
+The model detects ambiguity in user requests and uses the built-in `ask` tool to clarify before acting, rather than guessing and iterating. This builds on the M42 `ask` tool infrastructure.
+
+| Concern | Where |
+|---|---|
+| System prompt guidance | `assets/prompts/{mid,frontier}_system_prompt.txt`: explicit instructions for when to ask clarifying questions |
+| Ambiguity heuristics | System prompt includes evaluation criteria: multiple interpretations? wrong guess = rework? user can easily provide info? |
+| Calibration / session memory | `src/harness/react/ask.rs`: `clarification_memory` HashMap stores normalized question patterns → resolved user answers to avoid re-asking (excluding generic confirmations) |
+| Question handling | `src/harness/react/ask.rs`: `handle_ask` checks memory before emitting `Question` event |
+| Integration tests | `src/harness/react/tests/proactive_clarification.rs`: integration tests covering provider label ambiguity, multiple providers, no over-asking, session memory, generic confirmations, max one per turn, free text, and dismissed questions |
+
+The system prompt includes explicit instructions for when to ask:
+- When a requirement has multiple valid interpretations (e.g., "should this work for X or Y?")
+- When a user-facing label/name is needed but not specified
+- When a config choice affects behavior and the user hasn't expressed a preference
+- When the model would otherwise need to make an assumption about intent
+
+Before executing a tool call or making a design decision, the model evaluates:
+1. Are there multiple reasonable ways to interpret this request?
+2. Would a wrong guess require significant rework?
+3. Is the missing information something the user can easily provide?
+
+If yes to all three, the model formulates a focused question using `ask` with 2-4 options plus "Other…" and free text.
+
+Calibration to avoid over-asking:
+- Questions are only triggered for *actionable* ambiguities (where the answer changes the outcome)
+- Maximum 1 clarification per turn unless the user's answer introduces new ambiguity
+- The model prefers concrete options over open-ended questions
+- A "don't ask again for this session" option is offered for repeated patterns (implemented via `clarification_memory`)
+
+Headless/RPC parity: `question`/`answer` events work identically; the model can ask in any mode. The TUI question card (M42) renders the options. No new event types or UI elements.
+
 ## Security model
 
 1. **Safe by default:** No write, delete, or network operation executes without policy approval. Read-only operations (read, grep, todo list) run without confirmation.
@@ -456,7 +491,7 @@ The harness `lib` still never depends on `ui`, `headless` or `cli`, and no depen
 - **Diff crate (M40):** `similar` (3.x, default features: text diffing only, pure Rust, no dependencies) builds the unified diffs behind `edit`/`write`/`delete` previews in `src/tool/diff.rs`. It is used only there; the TUI parses the resulting unified text and never depends on it.
 - **No C dependencies** in the primary tree: avoid git2, openssl, rapidjson. Build with `--target x86_64-unknown-linux-musl` for full static.
 - **Platform process-control crates (M29):** `nix` (`signal`, `process`; Unix-only target dependency) for process-group signalling and starting `run` children in a new session and `windows-sys` (Windows-only target dependency, features `Win32_Foundation`/`Security`/`System_IO`/`System_JobObjects`/`System_Threading`) for Job Objects. Both are raw-binding crates with no C code; neither is compiled on the other platform. tokio additionally enables `io-util` and `sync`.
-- **TUI input crates (`tui` feature):** `arboard` (`default-features = false`, so no image support) for the system clipboard in the input composer, and `unicode-width` (0.1, the version ratatui 0.28 uses) to map mouse columns to text columns. `arboard` is pure Rust on all targets (Win32 via `clipboard-win`, `objc2` on macOS, `x11rb` on Linux; no Wayland feature), so musl static builds stay C-free. Both are used only from `src/ui/`.
+- **TUI input crates (`tui` feature):** `arboard` (`default-features = false`, `features = ["image-data"]`) for text and image clipboard access in the input composer, `base64` (0.23, pure Rust) for `ImagePart` encoding (PNG framing uses the primary `flate2` crate), and `unicode-width` (0.1, the version ratatui 0.28 uses) to map mouse columns to text columns. `arboard` is pure Rust on all targets (Win32 via `clipboard-win`, `objc2` on macOS, `x11rb` on Linux; no Wayland feature), so musl static builds stay C-free. All are used only from `src/ui/`.
 - **Feature flags:** `tui`, `config-file` and `markdown` (default; `tui` also enables `toml` for theme files, and the `okeanos` binary requires `config-file`); `rpc` (jsonrpsee HTTP/WebSocket), `mcp` (MCP client), `otel` (OTLP export), `markdown` (pulldown-cmark + syntect rendering, with process-wide cached syntax/theme definitions), `mock-provider` (test-only MockModel), `simd-json` (performance opt). Builds without `markdown` retain literal assistant text.
 - **Config crate rule:** `toml` is added only for config parsing; it sits in the CLI/config layer, never in the harness `lib`.
 - **Layering rule:** `src/lib` (harness) depends only on model/tool/perm/context/session/snapshot/events — never on `ui`, `headless`, or `cli`. UI and headless depend on the harness, not vice versa. Sub-agent delegation (`src/harness/subagent.rs`) is part of the harness lib; it uses `ReactLoop`, `ToolRegistry`, `Policy`, `CostTracker`, `Conversation`, `SnapshotStore` — all harness-internal.

@@ -125,6 +125,16 @@ impl StatusBar {
         self.context_snapshot = Some(snapshot);
     }
 
+    /// Return the active tier override if the running tier came from configuration (`None` = auto).
+    pub fn current_tier_override(&self) -> Option<crate::model::ModelTier> {
+        let status = self.status.as_ref()?;
+        if status.tier_source == Some(crate::events::ModelTierSource::Config) {
+            status.tier
+        } else {
+            None
+        }
+    }
+
     fn refresh_model_display(&mut self) {
         self.model_refresh = Instant::now();
         self.model_display = self.status.as_ref().and_then(|status| {
@@ -158,7 +168,11 @@ impl StatusBar {
         let line = self.build_line(status);
         let mut x = area.x;
         for (index, span) in line.spans.iter().enumerate() {
-            if span.content.starts_with('~') || span.content == "context unavailable" {
+            // Context is formatted as "~X (Y%)" - contains a parenthesis
+            // Cost is formatted as "~$X.XX" - contains a dollar sign
+            if (span.content.starts_with('~') && span.content.contains('('))
+                || span.content == "context unavailable"
+            {
                 self.context_hit = RRect::new(
                     x.min(area.right()),
                     area.y,

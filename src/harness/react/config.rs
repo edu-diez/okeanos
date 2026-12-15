@@ -32,10 +32,10 @@ impl Default for FallbackConfig {
 }
 
 /// Configuration for the ReAct loop.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ReactConfig {
-    /// Maximum number of iterations.
-    pub max_iterations: usize,
+    /// Maximum number of iterations; `None` (the default) means no limit.
+    pub max_iterations: Option<usize>,
     /// Maximum wall-clock time per turn in seconds; `None` (the default) means no limit.
     pub max_elapsed_sec: Option<u64>,
     /// Generation parameters for the model.
@@ -44,16 +44,4 @@ pub struct ReactConfig {
     pub retry_policy: RetryPolicy,
     /// Fallback strategy configuration for malformed/failed tool calls.
     pub fallback: FallbackConfig,
-}
-
-impl Default for ReactConfig {
-    fn default() -> Self {
-        Self {
-            max_iterations: 50,
-            max_elapsed_sec: None,
-            generation_params: GenerationParams::default(),
-            retry_policy: RetryPolicy::default(),
-            fallback: FallbackConfig::default(),
-        }
-    }
 }

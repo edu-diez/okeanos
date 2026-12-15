@@ -6,6 +6,27 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 
 ## [Unreleased]
 
+## [0.48.0]
+### Added
+- **M55: Proactive clarification** — the model detects ambiguity in user requests and uses the built-in `ask` tool to clarify before acting. Mid and frontier system prompts include guidance for when to ask (multiple interpretations, missing labels/names, config choices, assumptions about intent) and calibration to avoid over-asking (actionable ambiguities only, max one clarification per turn, concrete options preferred). Session memory (`clarification_memory`) remembers resolved user preferences to avoid re-asking identical non-generic questions within a session.
+- **TUI**: Paste images from the clipboard into the input composer (`Ctrl+V`, `Shift+Insert`, or right-click). Pasted images are encoded as PNG (capped at 5 MiB), shown as inline `[Image N]` markers that stay synchronized when edited or deleted, and remain bound to their prompt when queued or recalled. Sending images to a non-vision model warns and strips them instead of failing at the provider.
+- **TUI**: `/tier` command opens an interactive model tier picker (`auto`, `small`, `mid`, `frontier`). Choosing a tier saves or clears `[models."<id>"].tier` in the user's global `config.toml` (preserving `{env:VAR}`/`{file:path}` secrets), clears any learned tier override, and reloads the running session's prompt, tools, and generation settings live.
+- **TUI**: Cross-message grouping collapses consecutive empty-content assistant turns of completed local read-only calls (`read`/`grep`/`glob`) into a single expandable `Explored` row, including across streamed thinking iterations.
+- **Provider labels**: `[provider]` and `[providers.<name>]` support an optional `label` field for display in `/model`. Provider setup (`/provider`) prefills `OpenRouter` and `Ollama` and prompts for a label on custom OpenAI-compatible providers.
+- **CLI**: `okeanos models listing <name> [--refresh]` inspects or refreshes a provider's cached model listing entry.
+
+### Changed
+- `max_iterations` is now optional and unset by default (no iteration limit); set it to cap iterations. `okeanos init` no longer writes `max_iterations = 50` (a config that has it keeps the limit).
+- **TUI**: `Ctrl+Q` is now the only quit shortcut; `Ctrl+D` no longer exits. Key hints updated accordingly.
+- **TUI**: Removed the unused "Custom command" entry from the command palette.
+
+### Fixed
+- **TUI**: The todo sidebar now updates live when todo items are added or completed (including completions from delegated sub-agents).
+- **TUI**: `/model` lists models through the provider's `socks5_proxy`, as chat and provider setup already did. Previously the picker connected directly and failed with "could not connect" for proxied providers.
+- **TUI**: Clicking the context summary (`~X (Y%)`) in the status bar no longer collides with the cost estimate (`~$X.XX`).
+- **TUI**: The working spinner in the input composer stays visible when permission mode changes during a running turn, while in-turn errors remain visible.
+- **Model metadata**: Provider listing cache lookup now prioritizes exact model ID matches (including `:variant` suffixes such as OpenRouter `:free`) before case-insensitive provider-prefix and base-model fallbacks, fixing context-window percentage and vision detection.
+
 ## [0.47.0]
 ### Added
 - Provider setup now offers an optional per-provider SOCKS5 proxy field. It validates `socks5://` and `socks5h://` URLs, uses the setting when loading that provider's models, and saves it as `[provider] socks5_proxy`.
@@ -124,7 +145,7 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 - The composer shows that the agent is working: `⠹ Working… 1m 23s · Esc to cancel` with an animated spinner (a static `…` with reduced motion) for as long as the turn runs.
 ### Changed
 - The prompt box wraps long text at its edge and grows with it (up to 10 rows, then scrolls), instead of running off the box. `↑`/`↓`, `Home`/`End` and clicks follow the wrapped rows.
-- A turn no longer stops after 300 seconds. `[context] max_elapsed_sec` is now optional and unset by default (no time limit); set it to cap a turn. `okeanos init` no longer writes `max_elapsed_sec = 300` (a config that has it keeps the limit). `max_iterations` still defaults to 50.
+- A turn no longer stops after 300 seconds. `[context] max_elapsed_sec` is now optional and unset by default (no time limit); set it to cap a turn. `okeanos init` no longer writes `max_elapsed_sec = 300` (a config that has it keeps the limit).
 - The Tool Calls panel is gone from the right rail: it repeated the conversation. The rail is now todos, FleetView and logs.
 
 ## [0.34.0]

@@ -141,6 +141,9 @@ pub struct ReactLoop<M: Model> {
     context_snapshot: Option<Arc<RwLock<crate::context::ContextBreakdown>>>,
     /// Questions asked so far; makes question ids unique within the loop.
     question_seq: u64,
+    /// Session memory for proactive clarification: tracks normalized question patterns to
+    /// avoid re-asking identical non-generic questions within a session.
+    clarification_memory: std::collections::HashMap<ask::ClarificationKey, String>,
     /// Signature of the previous tool call and its consecutive repeat count.
     stall: StallDetector,
     verify: Option<verify::VerifyConfig>,
@@ -456,6 +459,23 @@ impl<M: Model + 'static> ReactLoop<M> {
         };
         // Expand @file mentions (and optional scan) into the user message
         let prompt = self.expand_prompt(&prompt).await;
+
+        // If images were provided but the model doesn't support vision, warn and drop them.
+        let images = if !images.is_empty() && !self.model.capabilities().vision {
+            self.emit_log(
+                LogLevel::Warn,
+                format!(
+                    "Model '{}' does not support image inputs; {} image(s) will be ignored",
+                    self.model.model_id(),
+                    images.len()
+                ),
+            )
+            .await;
+            Vec::new()
+        } else {
+            images
+        };
+
         self.conversation
             .add_user_message_with_images(prompt, images)
             .context("failed to add user prompt")?;
@@ -516,9 +536,11 @@ impl<M: Model + 'static> ReactLoop<M> {
     /// Per-iteration preamble shared by `run` and `run_turn`: enforce limits,
     /// warn on context usage and compact if needed.
     async fn prepare_iteration(&mut self) -> Result<(), ReactError> {
-        if self.iteration >= self.config.max_iterations {
+        if let Some(max_iterations) = self.config.max_iterations
+            && self.iteration >= max_iterations
+        {
             return Err(ReactError::MaxIterations {
-                max_iter: self.config.max_iterations,
+                max_iter: max_iterations,
             });
         }
         if let Some(max_elapsed_sec) = self.config.max_elapsed_sec

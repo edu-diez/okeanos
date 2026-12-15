@@ -160,6 +160,14 @@ pub enum ModelsAction {
         #[arg(value_name = "MODEL")]
         name: String,
     },
+    /// Show the provider listing cache entry for a model (requires API key in config).
+    Listing {
+        #[arg(value_name = "MODEL")]
+        name: String,
+        /// Force refresh from provider API instead of using cache.
+        #[arg(long)]
+        refresh: bool,
+    },
     /// Reset the learned tier for a model.
     ResetTier {
         #[arg(value_name = "MODEL")]

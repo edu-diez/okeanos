@@ -14,8 +14,9 @@ pub mod model_picker;
 pub mod question_card;
 pub mod reasoning_picker;
 pub mod status_bar;
+pub mod tier_picker;
 pub mod todo_panel;
-pub(crate) mod tool_summary;
+pub mod tool_summary;
 pub mod welcome_screen;
 
 pub use approval_modal::ApprovalModal;
@@ -23,7 +24,7 @@ pub use command_palette::{CommandAction, CommandPalette};
 pub use config_modal::{ConfigModal, ConfigModalResult};
 pub use conversation::ConversationPane;
 pub use fleet_view::FleetView;
-pub use input_composer::{ComposerMouse, ComposerStatus, InputComposer};
+pub use input_composer::{ComposerMouse, ComposerStatus, ComposerSubmission, InputComposer};
 pub use log_tail::{LogFilter, LogTailPanel};
 #[cfg(feature = "markdown")]
 pub use markdown::{RenderMode, render_markdown};
@@ -31,6 +32,7 @@ pub use model_picker::{ModelPicker, ModelSource};
 pub use question_card::QuestionCard;
 pub use reasoning_picker::ReasoningPicker;
 pub use status_bar::StatusBar;
+pub use tier_picker::TierPicker;
 pub use todo_panel::TodoPanel;
 pub use welcome_screen::WelcomeScreen;
 

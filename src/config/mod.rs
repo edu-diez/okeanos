@@ -9,6 +9,8 @@
 //! This module is feature-gated behind `config-file` (enabled by default).
 //! When the feature is disabled, only programmatic config construction is available.
 
+use std::io::Write;
+
 mod agent_profile;
 mod secret;
 pub mod trust;
@@ -476,6 +478,9 @@ pub struct ProviderSection {
     /// Provider-specific field paths in its model-list response.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listing_fields: Option<std::collections::BTreeMap<String, String>>,
+    /// Optional user-assigned label for display (used for openai-compatible providers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -879,6 +884,117 @@ impl Config {
         file_load::load_from_raw(global, project)
     }
 
+    /// Persist a per-model tier override (`[models."<model_name>"].tier`) to the user-level
+    /// global config file without touching secrets, project config, or unrelated tables.
+    /// Passing `None` removes the override so automatic tier detection applies.
+    #[cfg(feature = "config-file")]
+    pub fn save_model_tier(model_name: &str, tier: Option<ModelTier>) -> Result<(), String> {
+        let path = crate::context::memory::user_config_dir()
+            .map(|d| d.join("config.toml"))
+            .ok_or("Cannot locate your home directory for the config file.")?;
+        Self::save_model_tier_at(&path, model_name, tier)
+    }
+
+    /// Raw TOML table edit of `path` to set or clear `[models."<model_name>"].tier`.
+    /// Existing files are backed up to `<path>.bak` and updated atomically.
+    #[cfg(feature = "config-file")]
+    pub fn save_model_tier_at(
+        path: &Path,
+        model_name: &str,
+        tier: Option<ModelTier>,
+    ) -> Result<(), String> {
+        let (mut root, existed) = match std::fs::read_to_string(path) {
+            Ok(text) => {
+                let table = text.parse::<toml::Table>().map_err(|e| {
+                    format!(
+                        "{} is not valid TOML ({e}); fix or remove it first",
+                        path.display()
+                    )
+                })?;
+                (table, true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (toml::Table::new(), false),
+            Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+        };
+
+        match tier {
+            Some(t) => {
+                let models_val = root
+                    .entry("models".to_string())
+                    .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+                if !models_val.is_table() {
+                    *models_val = toml::Value::Table(toml::Table::new());
+                }
+                let models_table = models_val.as_table_mut().expect("ensured table");
+                let entry_val = models_table
+                    .entry(model_name.to_string())
+                    .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+                if !entry_val.is_table() {
+                    *entry_val = toml::Value::Table(toml::Table::new());
+                }
+                entry_val
+                    .as_table_mut()
+                    .expect("ensured table")
+                    .insert("tier".to_string(), toml::Value::String(t.to_string()));
+            }
+            None => {
+                if let Some(models_table) = root.get_mut("models").and_then(|v| v.as_table_mut()) {
+                    if let Some(entry_table) = models_table
+                        .get_mut(model_name)
+                        .and_then(|v| v.as_table_mut())
+                    {
+                        entry_table.remove("tier");
+                        if entry_table.is_empty() {
+                            models_table.remove(model_name);
+                        }
+                    }
+                    if models_table.is_empty() {
+                        root.remove("models");
+                    }
+                }
+                // If `[model].tier` applies to this model, clear it too so `auto` takes effect.
+                if let Some(model_table) = root.get_mut("model").and_then(|v| v.as_table_mut()) {
+                    let applies = model_table
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .is_none_or(|n| n == model_name);
+                    if applies {
+                        model_table.remove("tier");
+                    }
+                }
+            }
+        }
+
+        let mut out = String::new();
+        if !existed {
+            out.push_str(
+                "# okeanos configuration\n\
+                 # Secrets can also be written as {env:VAR} or {file:path}.\n\n",
+            );
+        }
+        out.push_str(&toml::to_string_pretty(&root).map_err(|e| e.to_string())?);
+
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("cannot create directory: {e}"))?;
+        }
+        if existed {
+            let backup = path.with_extension("toml.bak");
+            std::fs::copy(path, &backup).map_err(|e| format!("cannot back up: {e}"))?;
+        }
+
+        // Write beside the target and rename, so a crash never leaves a half-written config.
+        let tmp = path.with_extension("toml.tmp");
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options
+            .open(&tmp)
+            .and_then(|mut f| f.write_all(out.as_bytes()))
+            .map_err(|e| format!("cannot write: {e}"))?;
+        std::fs::rename(&tmp, path).map_err(|e| format!("cannot replace: {e}"))
+    }
+
     /// Validate configuration values after deserialization.
     ///
     /// This is a public method so CI can gate on `okeanos config validate`
@@ -897,7 +1013,7 @@ impl Config {
                 && max_iter == 0
             {
                 return Err(ConfigError::Validation {
-                    message: "context.max_iterations must be > 0".to_string(),
+                    message: "context.max_iterations must be > 0 or unset for no limit".to_string(),
                 });
             }
             if let Some(max_elapsed) = ctx.max_elapsed_sec
@@ -2135,7 +2251,7 @@ max_iterations = 0
             let err = config.validate().unwrap_err();
             assert!(
                 err.to_string()
-                    .contains("context.max_iterations must be > 0")
+                    .contains("context.max_iterations must be > 0 or unset for no limit")
             );
         }
 
@@ -2723,6 +2839,54 @@ cap = 0
             // validate should fail
             let err = config.validate().unwrap_err();
             assert!(err.to_string().contains("context.cap must be > 0"));
+        }
+
+        #[test]
+        fn test_save_model_tier_preserves_secret_placeholders_and_clears_auto() {
+            let dir = tmp_dir();
+            let path = dir.join("config.toml");
+            write_file(
+                &path,
+                r#"
+[provider]
+kind = "openai-compatible"
+base_url = "https://openrouter.ai/api/v1"
+api_key = "{env:OPENROUTER_API_KEY}"
+
+[model]
+name = "anthropic/claude-sonnet-4"
+"#,
+            );
+
+            Config::save_model_tier_at(
+                &path,
+                "anthropic/claude-sonnet-4",
+                Some(ModelTier::Frontier),
+            )
+            .expect("save explicit tier");
+            let saved = std::fs::read_to_string(&path).expect("read saved config");
+            assert!(
+                saved.contains("{env:OPENROUTER_API_KEY}"),
+                "secret placeholder must never be expanded: {saved}"
+            );
+            assert!(
+                saved.contains("tier = \"frontier\""),
+                "per-model tier should be persisted: {saved}"
+            );
+            assert!(
+                path.with_extension("toml.bak").exists(),
+                "existing config should be backed up before write"
+            );
+
+            // Reset to auto (None) removes the tier override while preserving secrets.
+            Config::save_model_tier_at(&path, "anthropic/claude-sonnet-4", None)
+                .expect("clear tier for auto");
+            let cleared = std::fs::read_to_string(&path).expect("read cleared config");
+            assert!(cleared.contains("{env:OPENROUTER_API_KEY}"));
+            assert!(
+                !cleared.contains("tier ="),
+                "tier override should be removed when reset to auto: {cleared}"
+            );
         }
     }
 }

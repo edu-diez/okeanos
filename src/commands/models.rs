@@ -1,12 +1,14 @@
 use crate::prelude::*;
+use okeanos::model::catalog;
+use okeanos::model::list;
+use okeanos::model::registry;
 
-/// `okeanos models update|show`.
+/// `okeanos models update|show|listing`.
 pub(crate) async fn cmd_models(
     cli: &okeanos::cli::Cli,
     action: &okeanos::cli::ModelsAction,
 ) -> anyhow::Result<()> {
     use okeanos::cli::ModelsAction;
-    use okeanos::model::catalog;
     match action {
         ModelsAction::Update { out } => {
             let entries = catalog::fetch()
@@ -40,6 +42,69 @@ pub(crate) async fn cmd_models(
                 None => println!("catalog: not found (using name heuristics)"),
             }
             print_effective(cli, name, &c);
+        }
+        ModelsAction::Listing { name, refresh } => {
+            let config = Config::load_raw(cli.root.as_deref())?;
+            let (spec, model_id) = registry::resolve(&config, name);
+            let Some(spec) = spec else {
+                anyhow::bail!("no provider configured for model '{}'", name);
+            };
+
+            // Get the provider section for listing_fields (falling back to default `[provider]`
+            // when the slash prefix is part of the model ID, e.g. OpenRouter `anthropic/...`).
+            let provider_section = name
+                .split_once('/')
+                .and_then(|(prefix, _)| config.providers.get(prefix))
+                .or(config.provider.as_ref());
+
+            if *refresh {
+                // Force refresh the listing
+                let fields = provider_section.and_then(|s| s.listing_fields.clone());
+                let body = list::fetch_listing_body(
+                    spec.kind,
+                    &spec.base_url,
+                    &spec.api_key,
+                    spec.socks5_proxy.as_deref(),
+                    list::LIST_TIMEOUT,
+                )
+                .await
+                .map_err(|e| anyhow::anyhow!("failed to fetch provider listing: {}", e))?;
+                let entries = list::parse_model_entries(spec.kind, &body, fields.as_ref());
+                list::write_cached_listing(&spec.base_url, &entries)
+                    .context("failed to write cache")?;
+                println!("Refreshed listing cache for {}", spec.base_url);
+            }
+
+            // Show cached entry
+            if let Some(entry) = list::cached_entry(&spec.base_url, &model_id) {
+                println!("provider: {}", spec.base_url);
+                println!("model_id: {}", model_id);
+                println!("cached entry:");
+                println!("  id:              {}", entry.id);
+                println!("  name:            {:?}", entry.name);
+                println!("  context:         {:?}", entry.context);
+                println!("  max_output:      {:?}", entry.max_output);
+                println!("  tool_calling:    {:?}", entry.tool_calling);
+                println!("  vision:          {:?}", entry.vision);
+                println!("  reasoning:       {:?}", entry.reasoning);
+                println!("  reasoning_levels: {:?}", entry.reasoning_levels);
+                println!("  input_per_million:     {:?}", entry.input_per_million);
+                println!("  output_per_million:    {:?}", entry.output_per_million);
+                println!(
+                    "  cache_read_per_million: {:?}",
+                    entry.cache_read_per_million
+                );
+                println!(
+                    "  cache_write_per_million: {:?}",
+                    entry.cache_write_per_million
+                );
+            } else {
+                println!(
+                    "No cached entry found for model_id '{}' at provider '{}'",
+                    model_id, spec.base_url
+                );
+                println!("Run with --refresh to fetch from provider API");
+            }
         }
         ModelsAction::ResetTier { name } => {
             let reset = okeanos::model::profile::reset(name)
