@@ -6,6 +6,8 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 
 ## [Unreleased]
 
+## [0.49.0]
+
 ### Added
 - **Model tiers from coding benchmarks (M56)**: `okeanos models update` also downloads models.dev's per-model benchmark results and ranks each catalog model by its mean percentile across the coding benchmarks (Terminal-Bench, SWE-Bench, DeepSWE, CursorBench, Aider Polyglot and others). A model at or above the 60th percentile with a 128k+ window is Frontier; below the 15th is Small; otherwise Mid. Price no longer decides a tier once a rank exists. `okeanos models show` prints the rank.
 - **Catalog**: Models from other labs in models.dev's benchmark listing (NVIDIA, Meta and others) join the catalog with their coding rank, so they are classified by benchmark instead of as unknown. A model id with parameter-count tokens, such as `nemotron-3-ultra-550b-a55b`, also resolves from its short name (`nemotron-3-ultra`) when that name is unambiguous.
