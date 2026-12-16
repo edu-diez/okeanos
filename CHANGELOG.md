@@ -15,10 +15,22 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 - `/model` reloads the new model's tier, prompt, tools and limits instead of keeping the previous model's tier. History and todos are kept.
 - Thinking is replayed into context only when the model declares thinking and has a 128k+ window, not because of its tier.
 - The learned-tier downgrade also counts edits that did not apply and the same failing call three times in a row.
+- Frontier models use their declared output limit as the reply budget, bounded to half the context window, instead of an 8,192-token ceiling. Cut-off recovery still raises the budget when needed.
+- The frontier system prompt states the goal and completion criteria and leaves planning, delegation and checking to the model: it checks the result once at the end, and the clarification guidance is shorter. The mid prompt is tightened the same way; the small prompt is unchanged.
+- `okeanos eval --suite frontier` runs five harder multi-file tasks with traps that a blunt edit gets wrong. Each suite keeps its own baseline, and a plain run that replaces a baseline keeps the old one as `.bak` with a warning.
+- Each `okeanos eval` task line reports the model replies cut off by the output limit.
 
 ### Fixed
 - A `$0` gateway or proxy price in a provider listing no longer hides the catalog price.
 - A model switch no longer keeps the previous model's tier (for example a Mid tier carried over to a Frontier model).
+- Headless `run` no longer hangs after the agent finishes: the event loop ends when the loop task does, instead of waiting for a sender that stayed open.
+- `okeanos eval` runs each task inside its fixture directory. Before, relative writes and `run` commands used the repository as their working directory.
+- A tool call the policy or the user refused is not asked about again in the same turn. Before, an identical retry re-opened the approval prompt each time, so a denied `run` could wait out the approval timeout over and over; the model now gets the refusal back at once, and a third identical refusal stops the turn.
+- `--root` sets the working directory. Relative paths and `run` commands resolve against the project root, which is also what the write checks use. Before, an unscoped `run` in headless mode used the directory okeanos was launched from.
+- Shell redirections (`>`, `>>`) in `sh`, `bash`, `cmd` and PowerShell scripts are checked against the workspace roots. Before, `run` with `cmd /C "echo x > file"` could write outside them.
+- RPC and WebSocket modes write the last events of a run to the session log before the session ends.
+- ACP: closing stdin no longer hangs while a turn is waiting for an approval; the wait is capped at 10 seconds.
+- `okeanos eval` closes the child process's stdin, so a task that waits for input cannot hang the run.
 
 ## [0.48.0]
 ### Added

@@ -267,9 +267,12 @@ pub(crate) async fn run_headless(
     loop_ = loop_.with_cost_tracker(cost_tracker);
 
     // Run the loop in a separate task so we can process events in the main task
-    let loop_handle = tokio::spawn(async move { loop_.run(prompt).await });
+    let mut loop_handle = tokio::spawn(async move { loop_.run(prompt).await });
 
-    // Process events in the main task
+    // Process events in the main task until the loop task ends. `event_emitter` keeps a
+    // sender alive for this whole function, so the channel alone never closes; buffered
+    // events are sent before the loop finishes, and the biased select drains them first.
+    let mut loop_outcome = None;
     loop {
         tokio::select! {
             biased;
@@ -344,11 +347,19 @@ pub(crate) async fn run_headless(
                     Err(_) => break, // Channel closed
                 }
             }
+            joined = &mut loop_handle => {
+                loop_outcome = Some(joined);
+                break;
+            }
         }
     }
 
     // Wait for the loop result
-    let result = loop_handle.await.unwrap_or_else(|_| {
+    let joined = match loop_outcome {
+        Some(joined) => joined,
+        None => loop_handle.await,
+    };
+    let result = joined.unwrap_or_else(|_| {
         Err(okeanos::harness::react::ReactError::Stopped {
             reason: "loop task panicked".to_string(),
         })
@@ -420,6 +431,41 @@ pub(crate) fn create_question_receiver(
     });
 
     rx
+}
+
+/// Write every event to the session log until `stop` fires, then drain what is
+/// already queued. The sender is held by the caller for the whole run, so the
+/// channel never closes on its own; `stop` is what ends the logger. A lagging
+/// receiver skips the missed events instead of silently ending the log.
+#[cfg(feature = "rpc")]
+pub(crate) async fn log_events_until(
+    mut event_rx: tokio::sync::broadcast::Receiver<Event>,
+    session: Arc<Mutex<SessionManager>>,
+    mut stop: tokio::sync::oneshot::Receiver<()>,
+) {
+    use tokio::sync::broadcast::error::{RecvError, TryRecvError};
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut stop => break,
+            event = event_rx.recv() => match event {
+                Ok(event) => {
+                    let _ = session.lock().await.log_event(event);
+                }
+                Err(RecvError::Lagged(_)) => continue,
+                Err(RecvError::Closed) => return,
+            },
+        }
+    }
+    loop {
+        match event_rx.try_recv() {
+            Ok(event) => {
+                let _ = session.lock().await.log_event(event);
+            }
+            Err(TryRecvError::Lagged(_)) => continue,
+            Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+        }
+    }
 }
 
 /// Handle approval requests in headless mode with policy.

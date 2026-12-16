@@ -99,19 +99,17 @@ impl TierConfig {
     /// Create a tier config from model capabilities (allows override from config).
     /// Sampling follows the tier; budgets (output tokens, tool-result cap, selective
     /// context) follow [`ModelCapabilities::resource_tier`], so a weak model with a roomy
-    /// window is not starved. Thinking is replayed only when the model thinks and has a
-    /// 128k+ window: the tier says how capable a model is, not whether its reasoning helps
-    /// on later turns.
+    /// window is not starved. The output budget is [`ModelCapabilities::output_budget`],
+    /// the same value requests are sent with. Thinking is replayed only when the model
+    /// thinks and has a 128k+ window: the tier says how capable a model is, not whether its
+    /// reasoning helps on later turns.
     pub fn from_capabilities(capabilities: &ModelCapabilities) -> Self {
         let mut config = Self::for_tier(capabilities.tier);
         let resources = Self::for_tier(capabilities.resource_tier());
-        config.generation_params.max_tokens = resources.generation_params.max_tokens;
+        config.generation_params.max_tokens = capabilities.output_budget();
         config.selective_context = resources.selective_context;
         config.tool_output_cap = resources.tool_output_cap;
         config.replay_thinking = capabilities.thinking && capabilities.max_context >= 128_000;
-        if capabilities.max_output > 0 {
-            config.generation_params.max_tokens = Some(capabilities.max_output.min(8192));
-        }
         config
     }
 }
@@ -180,6 +178,65 @@ mod tests {
         let cap = |t| TierConfig::for_tier(t).tool_output_cap;
         assert!(cap(ModelTier::Small) < cap(ModelTier::Mid));
         assert!(cap(ModelTier::Mid) < cap(ModelTier::Frontier));
+    }
+
+    #[test]
+    fn frontier_output_budget_follows_the_declared_limit() {
+        let frontier = |max_context, max_output| ModelCapabilities {
+            tier: ModelTier::Frontier,
+            max_context,
+            max_output,
+            ..Default::default()
+        };
+        // A declared limit below half the window is used as-is, past the old 8k ceiling.
+        let big = frontier(1_000_000, 128_000);
+        assert_eq!(
+            TierConfig::from_capabilities(&big)
+                .generation_params
+                .max_tokens,
+            Some(128_000)
+        );
+        assert_eq!(big.default_generation_params().max_tokens, Some(128_000));
+        // Half the window bounds the budget so input keeps room.
+        let tight = frontier(128_000, 128_000);
+        assert_eq!(
+            TierConfig::from_capabilities(&tight)
+                .generation_params
+                .max_tokens,
+            Some(64_000)
+        );
+        assert_eq!(tight.default_generation_params().max_tokens, Some(64_000));
+        // An unknown declared limit keeps the frontier tier default.
+        let unknown = frontier(200_000, 0);
+        assert_eq!(
+            TierConfig::from_capabilities(&unknown)
+                .generation_params
+                .max_tokens,
+            Some(8192)
+        );
+    }
+
+    #[test]
+    fn output_budget_in_tier_config_matches_the_request_budget() {
+        for tier in [ModelTier::Small, ModelTier::Mid, ModelTier::Frontier] {
+            for max_context in [8_192, 64_000, 1_000_000] {
+                for max_output in [0, 4_096, 16_000, 128_000] {
+                    let caps = ModelCapabilities {
+                        tier,
+                        max_context,
+                        max_output,
+                        ..Default::default()
+                    };
+                    assert_eq!(
+                        TierConfig::from_capabilities(&caps)
+                            .generation_params
+                            .max_tokens,
+                        caps.default_generation_params().max_tokens,
+                        "{tier:?} window {max_context} output {max_output}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -4,9 +4,11 @@
 //! oscillating between two calls (A, B, A, B, …) and failing the same way again and again.
 //! Each produces a corrective nudge first and a stop if the model keeps going.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 
+/// Identical calls refused (denied by policy or by the user) in one turn before the loop stops.
+pub(super) const REFUSAL_STOP: u32 = 3;
 /// Identical consecutive calls before the model is told to change course.
 const REPEAT_WARN: u32 = 3;
 /// Identical consecutive calls before the loop is stopped.
@@ -41,6 +43,16 @@ pub(super) struct StallDetector {
     repeat: u32,
     failure_key: Option<String>,
     failures: u32,
+    /// Refusals per call signature in the current turn.
+    refused: HashMap<u64, u32>,
+}
+
+/// Identity of a call: tool name plus its arguments.
+pub(super) fn call_signature(name: &str, args: &serde_json::Value) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    name.hash(&mut hasher);
+    args.to_string().hash(&mut hasher);
+    hasher.finish()
 }
 
 impl StallDetector {
@@ -49,12 +61,21 @@ impl StallDetector {
         *self = Self::default();
     }
 
+    /// How many times this exact call has been refused in the current turn.
+    pub(super) fn refusals(&self, sig: u64) -> u32 {
+        self.refused.get(&sig).copied().unwrap_or(0)
+    }
+
+    /// Record a refusal of this exact call and return the new count.
+    pub(super) fn note_refusal(&mut self, sig: u64) -> u32 {
+        let count = self.refused.entry(sig).or_insert(0);
+        *count += 1;
+        *count
+    }
+
     /// Observe a tool call about to run.
     pub(super) fn observe_call(&mut self, name: &str, args: &serde_json::Value) -> Verdict {
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        name.hash(&mut hasher);
-        args.to_string().hash(&mut hasher);
-        let sig = hasher.finish();
+        let sig = call_signature(name, args);
 
         if self.recent.back() == Some(&sig) {
             self.repeat += 1;

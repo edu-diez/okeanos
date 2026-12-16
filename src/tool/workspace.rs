@@ -103,34 +103,9 @@ impl WorkspaceScope {
     }
 
     pub fn guard_run(&self, program: &str, args: &[String]) -> Result<(), ToolError> {
-        let name = Path::new(program)
-            .file_stem()
-            .map(|s| s.to_string_lossy().to_ascii_lowercase())
-            .unwrap_or_default();
-        let operands = || {
-            args.iter()
-                .filter(|a| !a.starts_with('-') && !a.is_empty())
-                .map(String::as_str)
-        };
-        let targets: Vec<&str> = match name.as_str() {
-            "tee" | "touch" | "mkdir" | "truncate" | "rm" | "rmdir" | "del" | "erase" | "rd"
-            | "ren" | "rename" | "mv" | "move" => operands().collect(),
-            "cp" | "copy" | "ln" | "rsync" | "install" => {
-                operands().next_back().into_iter().collect()
-            }
-            "chmod" | "chown" | "chgrp" => operands().skip(1).collect(),
-            "sed"
-                if args
-                    .iter()
-                    .any(|a| a == "--in-place" || a.starts_with("-i")) =>
-            {
-                operands().skip(1).collect()
-            }
-            "dd" => args.iter().filter_map(|a| a.strip_prefix("of=")).collect(),
-            _ => return Ok(()),
-        };
+        let (name, targets) = command_write_targets(program, args);
         for target in targets {
-            self.guard_write(Path::new(target))
+            self.guard_write(Path::new(&target))
                 .map_err(|e| ToolError::ExecutionFailed(format!("`{name}` blocked: {e}")))?;
         }
         Ok(())
@@ -253,6 +228,29 @@ pub fn guard_read(path: &Path) -> Result<(), ToolError> {
 /// `run` cannot trivially bypass the write confinement of `write`/`edit`.
 /// It only knows common programs; the OS sandbox is the real boundary.
 pub fn guard_run(program: &str, args: &[String]) -> Result<(), ToolError> {
+    let (name, targets) = command_write_targets(program, args);
+    for target in targets {
+        guard_write(Path::new(&target))
+            .map_err(|e| ToolError::ExecutionFailed(format!("`{name}` blocked: {e}")))?;
+    }
+    Ok(())
+}
+
+/// Shells whose script may redirect output with `>` or `>>`.
+const SHELLS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "dash",
+    "ksh",
+    "cmd",
+    "powershell",
+    "pwsh",
+];
+
+/// Program name and the paths a command line will write to, best effort:
+/// operands of common file commands, `dd of=`, and redirections in shell scripts.
+fn command_write_targets(program: &str, args: &[String]) -> (String, Vec<String>) {
     let name = Path::new(program)
         .file_stem()
         .map(|s| s.to_string_lossy().to_ascii_lowercase())
@@ -262,26 +260,75 @@ pub fn guard_run(program: &str, args: &[String]) -> Result<(), ToolError> {
             .filter(|a| !a.starts_with('-') && !a.is_empty())
             .map(String::as_str)
     };
-    let targets: Vec<&str> = match name.as_str() {
+    let mut targets: Vec<String> = match name.as_str() {
         "tee" | "touch" | "mkdir" | "truncate" | "rm" | "rmdir" | "del" | "erase" | "rd"
-        | "ren" | "rename" | "mv" | "move" => operands().collect(),
-        "cp" | "copy" | "ln" | "rsync" | "install" => operands().next_back().into_iter().collect(),
-        "chmod" | "chown" | "chgrp" => operands().skip(1).collect(),
+        | "ren" | "rename" | "mv" | "move" => operands().map(str::to_string).collect(),
+        "cp" | "copy" | "ln" | "rsync" | "install" => operands()
+            .next_back()
+            .map(str::to_string)
+            .into_iter()
+            .collect(),
+        "chmod" | "chown" | "chgrp" => operands().skip(1).map(str::to_string).collect(),
         "sed"
             if args
                 .iter()
                 .any(|a| a == "--in-place" || (a.starts_with("-i"))) =>
         {
-            operands().skip(1).collect()
+            operands().skip(1).map(str::to_string).collect()
         }
-        "dd" => args.iter().filter_map(|a| a.strip_prefix("of=")).collect(),
-        _ => return Ok(()),
+        "dd" => args
+            .iter()
+            .filter_map(|a| a.strip_prefix("of="))
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
     };
-    for t in targets {
-        guard_write(Path::new(t))
-            .map_err(|e| ToolError::ExecutionFailed(format!("`{name}` blocked: {e}")))?;
+    if SHELLS.contains(&name.as_str()) {
+        targets.extend(args.iter().flat_map(|a| redirect_targets(a)));
     }
-    Ok(())
+    (name, targets)
+}
+
+/// Targets of `>` and `>>` redirections in a shell script. Descriptor
+/// duplication (`2>&1`, `>&2`) and the null devices are not file writes.
+fn redirect_targets(script: &str) -> Vec<String> {
+    let mut targets = Vec::new();
+    let mut chars = script.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '>' {
+            continue;
+        }
+        while chars.peek() == Some(&'>') {
+            chars.next();
+        }
+        if chars.peek() == Some(&'&') {
+            chars.next();
+            continue;
+        }
+        while chars.peek().is_some_and(|c| c.is_whitespace()) {
+            chars.next();
+        }
+        let mut token = String::new();
+        let mut quote: Option<char> = None;
+        while let Some(&c) = chars.peek() {
+            match quote {
+                Some(q) if c == q => quote = None,
+                Some(_) => token.push(c),
+                None if c == '"' || c == '\'' => quote = Some(c),
+                None if c.is_whitespace() || matches!(c, ';' | '&' | '|' | ')' | '<' | '>') => {
+                    break;
+                }
+                None => token.push(c),
+            }
+            chars.next();
+        }
+        let null_device = token.eq_ignore_ascii_case("nul")
+            || matches!(token.as_str(), "/dev/null" | "/dev/stdout" | "/dev/stderr");
+        if !token.is_empty() && !null_device {
+            targets.push(token);
+        }
+    }
+    targets
 }
 
 /// Install the writable roots for this process. Roots that cannot be
@@ -472,6 +519,37 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.contains("not a directory"));
+    }
+
+    #[test]
+    fn shell_redirections_are_checked_as_writes() {
+        let dir = tempdir().unwrap();
+        let other = tempdir().unwrap();
+        let r = roots(dir.path());
+
+        let outside = other.path().join("x.txt");
+        let (_, targets) = command_write_targets(
+            "cmd",
+            &["/C".into(), format!("echo hi > {}", outside.display())],
+        );
+        assert_eq!(targets.len(), 1);
+        assert!(check_write_in(&r, Path::new(&targets[0])).is_err());
+
+        let (_, targets) = command_write_targets(
+            "sh",
+            &[
+                "-c".into(),
+                "echo a > ANSWER.txt 2>&1 && ls 2>/dev/null >> log.txt".into(),
+            ],
+        );
+        assert_eq!(targets, ["ANSWER.txt", "log.txt"]);
+
+        let (_, targets) = command_write_targets("cmd", &["/C".into(), "dir 2>nul".into()]);
+        assert!(targets.is_empty());
+
+        // Redirections only matter for shells, not for other programs' arguments.
+        let (_, targets) = command_write_targets("git", &["log".into(), "a > b".into()]);
+        assert!(targets.is_empty());
     }
 
     #[test]
