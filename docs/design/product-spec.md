@@ -47,7 +47,7 @@ A single static Rust binary that turns a language model into an autonomous codin
 | FR-06 | Context management: hard token/message cap with a clear error when exceeded (no silent truncation). Optional compaction (basic or LLM-based, automatic or `/compact`) preserves recent turns, the system prompt, skills and todos. |
 | FR-07 | Resilience: error-in-context with bounded retries (2–3) on tool errors; exponential backoff optional. |
 | FR-08 | Session log: append-only JSONL of every message, tool call, result, approval, and snapshot event. |
-| FR-09 | Git snapshots: snapshot before destructive actions and on `/undo`/`/redo` boundaries; gix-based, no libgit2 FFI. |
+| FR-09 | Git snapshots: snapshot before destructive actions and on `/undo`/`/redo` boundaries; uses the `git` CLI, no libgit2 FFI. |
 | FR-10 | TUI: conversation pane, streaming token render, tool-call panel, approval modal, todo panel, status bar, command palette, log tail; responsive at 80×24 minimum / 120×40 comfortable. Status is visible before the first prompt, shows the active conversation tier beside the model, current context usage rather than cumulative tokens, and exposes enabled MCP servers through a mouse/keyboard-accessible popup. `/context` identifies the tier source (automatic classification, config, learned profile, adaptive downgrade or retained session tier); status and headless/RPC events carry the same optional tier fields (tui-design §4/§5.6/§7). Tests include startup status, runtime downgrade/model-switch status refresh, tier badge width, context source display, backward-compatible status deserialization and context popup tests. |
 | FR-11 | Headless/RPC: identical JSON event stream to TUI (per tui-design.md §7) over stdout or JSON-RPC (stdio/HTTP, feature-gated). |
 | FR-12 | Logging: `tracing` JSON structured logs to file/stdout; levels filterable via `RUST_LOG`. |
@@ -79,7 +79,7 @@ A single static Rust binary that turns a language model into an autonomous codin
 | FR-38 | Sub-agent execution: async background execution with periodic progress events (`SubAgentProgress`) emitted on parent's event stream; parent continues working. On completion, `SubAgentComplete` event delivers structured result; parent's todo item is marked complete. |
 | FR-39 | Approval bubbling: sub-agent `PolicyDecision::RequireApproval` emits `ApprovalRequest` on parent's event channel; parent UI/RPC handles approval; decision routed back to sub-agent's approval channel to resume execution. |
 | FR-40 | Delegation limits: configurable max delegation depth (default 1, enforced at spawn); global spawn budget per session (default 64); at most 4 sub-agents run concurrently; per-sub-agent turn limit (`max_turns`) and token budget; real sub-agent spend is charged to the parent's cost tracker. |
-| FR-41 | Workspace isolation modes: `inherit` (shared workspace, default M27), `branch` (isolated git worktree via gix, optional), `share` (shared directory storage). `branch` mode creates a temporary worktree for the sub-agent's lifetime. |
+| FR-41 | Workspace isolation modes: `inherit` (shared workspace, default M27), `branch` (isolated git worktree via the `git` CLI, optional), `share` (shared directory storage). `branch` mode creates a temporary worktree for the sub-agent's lifetime. |
 | FR-42 | FleetView TUI: dedicated panel showing active sub-agents (id, profile, status, tokens used, depth), with steer/stop controls. Background sub-agents emit progress updates; parent can open a sub-agent's transcript. |
 | FR-43 | Model override per agent: profile `model` field accepts `"inherit"` (parent's model) or explicit `provider/model#variant`; enables cost optimization (Haiku for exploration, Opus for reasoning). |
 | FR-44 | Project instruction files: at startup, load `AGENTS.md` (fallback `CLAUDE.md`, per directory) from the user config dir (`~/.config/okeanos/`) and from each directory between the project root and CWD (root first, CWD last = highest priority). Appended after the tier prompt and skills in the system prompt, each labeled with its source path. Total size capped (default 16 KiB; 4 KiB for the small tier); truncation is explicit and names the file. Re-sent every request as part of the system prompt, so it survives compaction untouched. Configurable/disableable via `[memory]`. |
@@ -130,7 +130,7 @@ A single static Rust binary that turns a language model into an autonomous codin
 | ID | Requirement |
 |----|-------------|
 | NF-01 | Single static binary; builds with `cargo build --release` (glibc) and `--target x86_64-unknown-linux-musl` (musl). |
-| NF-02 | No C dependencies in the primary dependency tree (rules out git2/openssl; uses gix + rustls). |
+| NF-02 | No C dependencies in the primary dependency tree (rules out git2/openssl/zstd-sys/aws-lc; uses the `git` CLI + rustls with the ring provider). |
 | NF-03 | TUI starts and renders the first frame in < 200 ms on a modern terminal. |
 | NF-04 | Memory bounded by the hard context cap; no unbounded growth. |
 | NF-05 | Deterministic unit-testable harness logic with a mock provider (no network in unit tests). |

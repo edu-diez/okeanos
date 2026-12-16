@@ -2,7 +2,7 @@
 //!
 //! Provides isolated ReAct loop execution for sub-agents with:
 //! - Profile-based configuration (model, tools, depth, budget, workspace)
-//! - Workspace isolation modes (Inherit, Branch via gix worktree, Share)
+//! - Workspace isolation modes (Inherit, Branch via `git worktree`, Share)
 //! - Token budget enforcement (child CostTracker)
 //! - Approval bubbling to parent event stream
 //! - Background async execution with progress events
@@ -314,9 +314,6 @@ pub enum SubAgentError {
     #[error("snapshot error: {0}")]
     Snapshot(#[from] SnapshotError),
 
-    #[error("git worktree error: {0}")]
-    Worktree(#[from] gix::open::Error),
-
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 
@@ -375,10 +372,7 @@ pub enum WorkspaceHandle {
     /// Inherit parent's working directory (shared).
     Inherit { cwd: PathBuf },
     /// Git worktree for isolated changes (created on spawn, cleaned up on completion).
-    Branch {
-        worktree_path: PathBuf,
-        repo: Box<gix::Repository>,
-    },
+    Branch { worktree_path: PathBuf },
     /// Shared directory with path-scoped access (not fully implemented).
     Share { shared_dir: PathBuf },
 }
@@ -785,7 +779,7 @@ async fn create_workspace(
             cwd: parent_cwd.to_path_buf(),
         }),
         WorkspaceMode::Branch => {
-            // Create a git worktree for isolation using git CLI (gix worktree API is unstable)
+            // Create a git worktree for isolation using the git CLI
             use std::process::Command;
 
             // Generate a unique worktree name
@@ -808,14 +802,7 @@ async fn create_workspace(
                 });
             }
 
-            // Open the repo for cleanup later (clone parent_cwd for gix::open)
-            let repo = gix::open(parent_cwd.clone()).map_err(SubAgentError::Worktree)?;
-            let repo = Box::new(repo);
-
-            Ok(WorkspaceHandle::Branch {
-                worktree_path,
-                repo,
-            })
+            Ok(WorkspaceHandle::Branch { worktree_path })
         }
         WorkspaceMode::Share => {
             // Shared directory mode - create a subdirectory

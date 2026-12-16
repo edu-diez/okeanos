@@ -41,9 +41,6 @@ uuid = { version = "1.8", features = ["v4", "serde"] }
 async-stream = "0.3"
 zstd = "0.13"
 flate2 = "1.0"
-gix = { version = "0.71", features = ["dirwalk", "gix-worktree-stream"] }
-
-
 
 # Optional dependencies (feature-flagged)
 ratatui = { version = "0.28", optional = true }
