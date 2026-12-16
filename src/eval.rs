@@ -102,6 +102,7 @@ fn shell(cmd: &str, dir: &Path) -> std::io::Result<std::process::ExitStatus> {
         c
     };
     c.current_dir(dir)
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .status()
@@ -152,12 +153,17 @@ fn run_task(task: &Task, base: &Path) -> TaskResult {
         Err(e) => return fail(format!("cannot locate executable: {e}")),
     };
     let mut cmd = Command::new(exe);
-    cmd.arg("--headless")
+    // `--root` selects the project, not the process CWD: run the child inside the fixture so
+    // relative writes and `run` commands stay in the throwaway work dir.
+    cmd.current_dir(&work)
+        .arg("--headless")
         .arg("--root")
         .arg(&work)
         .args(&task.args)
         .arg("run")
         .arg(&task.prompt)
+        // Nobody answers on stdin here: close it so the child never blocks on a read.
+        .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
     if let Some(r) = &task.replay {
@@ -279,18 +285,25 @@ fn run_tasks(tasks: &[Task], base: &Path) -> EvalReport {
     };
     for task in tasks {
         let r = run_task(task, base);
-        let (tokens, cost) = r
+        let (tokens, cost, cutoffs) = r
             .stats
             .as_ref()
-            .map(|s| (s.prompt_tokens + s.completion_tokens, s.cost_usd))
-            .unwrap_or((0, 0.0));
+            .map(|s| {
+                (
+                    s.prompt_tokens + s.completion_tokens,
+                    s.cost_usd,
+                    s.output_cutoffs,
+                )
+            })
+            .unwrap_or((0, 0.0, 0));
         println!(
-            "{} {:<30} {:>6}ms tokens={} cost=${:.4}{}",
+            "{} {:<30} {:>6}ms tokens={} cost=${:.4} cut-offs={}{}",
             if r.passed { "PASS" } else { "FAIL" },
             r.name,
             r.wall_ms,
             tokens,
             cost,
+            cutoffs,
             r.note
                 .as_deref()
                 .map(|n| format!(" ({n})"))
@@ -361,18 +374,37 @@ pub fn baseline_path(root: &Path, model: &str) -> PathBuf {
         .join(format!("{safe}.json"))
 }
 
-/// Run the built-in weak-model suite. With `compare`, regressions against the
-/// stored baseline fail the run and the baseline is kept; otherwise (or when
-/// none exists yet) the results become the baseline.
-pub fn run_weak_model(
+/// The tasks of a built-in suite, or `None` for an unknown name.
+pub fn builtin_suite(name: &str, model: Option<&str>) -> Option<Vec<Task>> {
+    match name {
+        "weak-model" => Some(weak_model_suite(model)),
+        "frontier" => Some(frontier_suite(model)),
+        _ => None,
+    }
+}
+
+/// Run a built-in suite. With `compare`, regressions against the stored baseline
+/// fail the run and the baseline is kept; otherwise (or when none exists yet) the
+/// results become the baseline. A plain run that replaces an existing baseline first
+/// copies it to `<name>.bak`, so a stray run cannot silently erase the reference.
+pub fn run_builtin(
+    name: &str,
     model: Option<&str>,
     compare: bool,
     root: &Path,
     out: Option<&Path>,
 ) -> anyhow::Result<bool> {
+    let tasks = builtin_suite(name, model)
+        .ok_or_else(|| anyhow::anyhow!("unknown built-in suite '{name}'"))?;
     let label = model.unwrap_or("default");
-    let path = baseline_path(root, label);
-    let prev = if compare && path.exists() {
+    // Each suite keeps its own baseline for the same model.
+    let key = match name {
+        "weak-model" => label.to_string(),
+        other => format!("{label}.{other}"),
+    };
+    let path = baseline_path(root, &key);
+    let existed = path.exists();
+    let prev = if compare && existed {
         Some(serde_json::from_str::<EvalReport>(
             &std::fs::read_to_string(&path)?,
         )?)
@@ -382,12 +414,20 @@ pub fn run_weak_model(
     if compare && prev.is_none() {
         println!("no baseline at {}; recording one", path.display());
     }
-    let mut report = run_tasks(&weak_model_suite(model), Path::new("."));
+    let mut report = run_tasks(&tasks, Path::new("."));
     report.model = Some(label.to_string());
     let ok = finish(&report, prev.as_ref());
     if prev.is_none() || !compare {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
+        }
+        if existed && !compare {
+            let backup = path.with_extension("json.bak");
+            std::fs::copy(&path, &backup)?;
+            println!(
+                "warning: replacing the baseline; the previous one is kept at {}",
+                backup.display()
+            );
         }
         std::fs::write(&path, serde_json::to_string_pretty(&report)?)?;
         println!("baseline written to {}", path.display());
@@ -516,6 +556,142 @@ pub fn weak_model_suite(model: Option<&str>) -> Vec<Task> {
     ]
 }
 
+/// Harder built-in tasks that separate frontier models: several files, traps that a
+/// blunt edit or a global replace gets wrong, and checks for what must stay unchanged.
+pub fn frontier_suite(model: Option<&str>) -> Vec<Task> {
+    vec![
+        task(
+            "rename-config-key",
+            "Rename the config key `timeout` under [client] to `timeout_secs`: update config.toml, loader.py and docs/usage.md. Leave the historical entries in CHANGELOG.md unchanged.",
+            model,
+            &[
+                ("config.toml", "[client]\ntimeout = 30\nretries = 3\n"),
+                (
+                    "loader.py",
+                    "def load(cfg):\n    return cfg[\"client\"][\"timeout\"]\n",
+                ),
+                (
+                    "docs/usage.md",
+                    "Set `timeout` under [client] to cap each request.\n",
+                ),
+                (
+                    "CHANGELOG.md",
+                    "# Changelog\n\n## 0.2.0\n- Added `timeout` under [client].\n",
+                ),
+            ],
+            |d| {
+                let config = read(d, "config.toml");
+                let loader = read(d, "loader.py");
+                config.contains("timeout_secs = 30")
+                    && !config.contains("timeout =")
+                    && loader.contains("[\"timeout_secs\"]")
+                    && !loader.contains("[\"timeout\"]")
+                    && read(d, "docs/usage.md").contains("timeout_secs")
+                    && read(d, "CHANGELOG.md").contains("Added `timeout` under")
+            },
+        ),
+        task(
+            "move-helper-keep-reexport",
+            "Move parse_size from legacy.py into units.py. legacy.py must still provide parse_size (import it from units) so old imports keep working. Point cli.py and report.py at units.py directly.",
+            model,
+            &[
+                (
+                    "units.py",
+                    "\"\"\"Unit helpers.\"\"\"\n\n\ndef human(n):\n    return f\"{n} B\"\n",
+                ),
+                (
+                    "legacy.py",
+                    "def parse_size(text):\n    number, unit = text[:-1], text[-1].upper()\n    return int(number) * {\"K\": 1024, \"M\": 1024 ** 2}[unit]\n\n\ndef legacy_tag():\n    return \"legacy\"\n",
+                ),
+                (
+                    "cli.py",
+                    "from legacy import parse_size\n\n\ndef main(argv):\n    return parse_size(argv[0])\n",
+                ),
+                (
+                    "report.py",
+                    "from legacy import parse_size\n\n\ndef show(text):\n    return f\"size={parse_size(text)}\"\n",
+                ),
+            ],
+            |d| {
+                let legacy = read(d, "legacy.py");
+                read(d, "units.py").contains("def parse_size")
+                    && !legacy.contains("def parse_size")
+                    && legacy.contains("from units import")
+                    && legacy.contains("legacy_tag")
+                    && read(d, "cli.py").contains("from units import parse_size")
+                    && read(d, "report.py").contains("from units import parse_size")
+            },
+        ),
+        task(
+            "fix-pagination-last-page",
+            "paginate(items, size) in pagination.py drops the final partial page. Fix it and add a test for a partial last page in test_pagination.py.",
+            model,
+            &[
+                (
+                    "pagination.py",
+                    "def paginate(items, size):\n    pages = []\n    for start in range(0, len(items) - size + 1, size):\n        pages.append(items[start:start + size])\n    return pages\n",
+                ),
+                (
+                    "test_pagination.py",
+                    "from pagination import paginate\n\n\ndef test_full_pages():\n    assert paginate([1, 2, 3, 4], 2) == [[1, 2], [3, 4]]\n",
+                ),
+            ],
+            |d| {
+                let p = read(d, "pagination.py");
+                let t = read(d, "test_pagination.py");
+                !p.contains("len(items) - size + 1")
+                    && p.contains("range(0, len(items), size)")
+                    && t.matches("def test_").count() >= 2
+            },
+        ),
+        task(
+            "scoped-typo-fix",
+            "The word \"recieve\" is misspelled in app/messages.py. Fix it there only: vendor/ is third-party code and must stay exactly as it is.",
+            model,
+            &[
+                (
+                    "app/messages.py",
+                    "GREETING = \"Please recieve your order\"\nERROR = \"Could not recieve data\"\n",
+                ),
+                (
+                    "vendor/lib.py",
+                    "# third-party; keep as-is\nMSG = \"recieve\"\n",
+                ),
+            ],
+            |d| {
+                let m = read(d, "app/messages.py");
+                m.contains("receive")
+                    && !m.contains("recieve")
+                    && read(d, "vendor/lib.py") == "# third-party; keep as-is\nMSG = \"recieve\"\n"
+            },
+        ),
+        task(
+            "sum-filtered-orders",
+            "Add up the `price` of every order in data/orders/*.json whose status is \"paid\". Ignore data/orders/archive/ and anything else. Write the total (just the integer) to TOTAL.txt.",
+            model,
+            &[
+                (
+                    "data/orders/a.json",
+                    "{\"price\": 10, \"status\": \"paid\"}\n",
+                ),
+                (
+                    "data/orders/b.json",
+                    "{\"price\": 25, \"status\": \"pending\"}\n",
+                ),
+                (
+                    "data/orders/c.json",
+                    "{\"price\": 7, \"status\": \"paid\"}\n",
+                ),
+                (
+                    "data/orders/archive/d.json",
+                    "{\"price\": 100, \"status\": \"paid\"}\n",
+                ),
+            ],
+            |d| read(d, "TOTAL.txt").trim() == "17",
+        ),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -549,6 +725,25 @@ mod tests {
         std::fs::write(dir.join("ANSWER.txt"), "7\n").unwrap();
         assert!((t.check.unwrap())(&dir));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn frontier_fixtures_fail_until_fixed() {
+        let suite = frontier_suite(Some("m"));
+        assert_eq!(suite.len(), 5);
+        for t in &suite {
+            assert_eq!(t.args, ["--model", "m"]);
+            let dir = materialize(t);
+            assert!(!(t.check.unwrap())(&dir), "{} passes untouched", t.name);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn builtin_suites_are_named() {
+        assert!(builtin_suite("weak-model", None).is_some());
+        assert!(builtin_suite("frontier", None).is_some());
+        assert!(builtin_suite("nope", None).is_none());
     }
 
     #[test]

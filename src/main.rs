@@ -67,9 +67,10 @@ async fn real_main() -> anyhow::Result<()> {
             baseline,
             out,
         }) => {
-            let ok = if builtin.is_some() {
+            let ok = if let Some(name) = builtin {
                 let root = std::env::current_dir()?;
-                okeanos::eval::run_weak_model(
+                okeanos::eval::run_builtin(
+                    name,
                     cli.model.as_deref(),
                     *compare,
                     &root,
@@ -78,7 +79,7 @@ async fn real_main() -> anyhow::Result<()> {
             } else if let Some(suite) = suite {
                 okeanos::eval::run_suite(suite, baseline.as_deref(), out.as_deref())?
             } else {
-                anyhow::bail!("provide a suite file or --suite weak-model");
+                anyhow::bail!("provide a suite file or --suite weak-model|frontier");
             };
             std::process::exit(if ok { 0 } else { 1 });
         }

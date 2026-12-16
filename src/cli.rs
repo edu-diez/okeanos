@@ -108,8 +108,9 @@ pub enum Command {
         /// Suite file (JSON); omit when using `--suite`.
         #[arg(value_name = "SUITE", required_unless_present = "builtin")]
         suite: Option<std::path::PathBuf>,
-        /// Run a built-in suite instead of a file: `weak-model`.
-        #[arg(long = "suite", value_name = "NAME", id = "builtin", value_parser = ["weak-model"])]
+        /// Run a built-in suite instead of a file: `weak-model` or `frontier` (harder tasks
+        /// that separate frontier models).
+        #[arg(long = "suite", value_name = "NAME", id = "builtin", value_parser = ["weak-model", "frontier"])]
         builtin: Option<String>,
         /// Compare a built-in suite against the stored `.okeanos/evals/<model>.json`
         /// (the model comes from the global `--model`).

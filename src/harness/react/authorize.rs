@@ -4,7 +4,43 @@ impl<M: Model + 'static> ReactLoop<M> {
     /// Run the shared gate (PreToolUse hooks + permission policy) for a call and
     /// obtain approval when it is required. Hook-rewritten arguments are
     /// written back into `tool_call`.
+    ///
+    /// A call the policy or the user refused is not asked about again in the same
+    /// turn: the model gets the refusal back at once, and an identical retry that
+    /// keeps coming back stops the loop.
     pub(super) async fn authorize(
+        &mut self,
+        tool_call: &mut ToolCall,
+        spec: &crate::tool::tool_trait::ToolSpec,
+    ) -> Result<(), ReactError> {
+        let sig = call_signature(&tool_call.name, &tool_call.args);
+        if self.stall.refusals(sig) > 0 {
+            let count = self.stall.note_refusal(sig);
+            if count >= REFUSAL_STOP {
+                return Err(ReactError::Stopped {
+                    reason: format!(
+                        "`{}` was refused {count} times with the same arguments; \
+                         stopping instead of asking again",
+                        tool_call.name
+                    ),
+                });
+            }
+            return Err(ReactError::Tool(format!(
+                "permission denied: `{}` with these arguments was already refused in this turn \
+                 and will not be asked again. Do not retry it unchanged: take a different \
+                 approach, or ask the user.",
+                tool_call.name
+            )));
+        }
+        let result = self.decide(tool_call, spec).await;
+        if matches!(&result, Err(ReactError::Tool(msg)) if msg.starts_with("permission denied")) {
+            self.stall.note_refusal(sig);
+        }
+        result
+    }
+
+    /// Hooks, then the permission policy, then approval when required.
+    async fn decide(
         &mut self,
         tool_call: &mut ToolCall,
         spec: &crate::tool::tool_trait::ToolSpec,

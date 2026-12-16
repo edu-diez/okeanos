@@ -357,6 +357,54 @@ async fn plain_run_command_line_is_split_before_approval() {
 }
 
 #[tokio::test]
+async fn refused_call_is_not_asked_again_in_the_same_turn() {
+    let identical = || ToolCall {
+        args: json!({"command": "ls", "args": ["-la"]}),
+        ..call("again", "run")
+    };
+    let model = MockModel::frontier("m");
+    model.push_responses(vec![
+        MockModel::tool_call_response("", vec![identical()]),
+        MockModel::tool_call_response("", vec![identical()]),
+        MockModel::text_response("done"),
+    ]);
+    let mut tools = ToolRegistry::new();
+    tools.register(crate::tool::RunTool::new());
+    let (approval_tx, approval_rx) = mpsc::channel(4);
+    let mut loop_ = make_loop(model, tools).with_approval_receiver(approval_rx);
+    let mut events = loop_.event_tx().subscribe();
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let asked_by_responder = asked.clone();
+    let responder = tokio::spawn(async move {
+        while let Ok(event) = events.recv().await {
+            if let Event::ApprovalRequest(request) = event {
+                asked_by_responder.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                approval_tx
+                    .send(Approval {
+                        id: request.id,
+                        decision: ApprovalDecision::Deny,
+                    })
+                    .await
+                    .unwrap();
+            }
+        }
+    });
+
+    run_one(&mut loop_, "list files").await.unwrap();
+    responder.abort();
+    let outputs = tool_messages(&loop_);
+    assert!(
+        outputs.iter().any(|o| o.contains("already refused")),
+        "{outputs:?}"
+    );
+    assert_eq!(
+        asked.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the refused call was asked twice"
+    );
+}
+
+#[tokio::test]
 async fn corrected_native_edit_still_requires_and_honors_approval() {
     for decision in [ApprovalDecision::Allow, ApprovalDecision::Deny] {
         let dir = tempfile::tempdir().unwrap();

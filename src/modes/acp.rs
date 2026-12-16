@@ -9,6 +9,8 @@ pub(crate) struct AcpPrompt {
 pub(crate) struct AcpSession {
     prompt_tx: mpsc::Sender<AcpPrompt>,
     cancel: Arc<std::sync::Mutex<Option<mpsc::Sender<()>>>>,
+    /// The session's prompt loop; it ends once `prompt_tx` is dropped and the running turn ends.
+    task: tokio::task::JoinHandle<()>,
 }
 
 pub(crate) type AcpPending = Arc<
@@ -252,7 +254,7 @@ pub(crate) async fn acp_new_session(
     let cancel: Arc<std::sync::Mutex<Option<mpsc::Sender<()>>>> = Arc::default();
     let cancel_task = cancel.clone();
 
-    tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         use okeanos::harness::{LoopDecision, ReactError};
         let mut event_rx = event_rx;
         while let Some(job) = prompt_rx.recv().await {
@@ -299,7 +301,14 @@ pub(crate) async fn acp_new_session(
         ctx.session.lock().await.end_session().ok();
     });
 
-    Ok((session_id, AcpSession { prompt_tx, cancel }))
+    Ok((
+        session_id,
+        AcpSession {
+            prompt_tx,
+            cancel,
+            task,
+        },
+    ))
 }
 
 /// Agent Client Protocol server over stdio (newline-delimited JSON-RPC).
@@ -409,10 +418,20 @@ pub(crate) async fn run_acp(cli: &Cli, config: &Config) -> anyhow::Result<()> {
         }
     }
 
-    // Stdin closed: stop sessions and flush pending output.
-    drop(sessions);
+    // Stdin closed: let running turns finish so their session logs end cleanly, then flush
+    // output. Both waits are bounded: a turn stuck on an approval that can no longer arrive
+    // must not keep the process open.
+    let grace = std::time::Duration::from_secs(10);
+    let tasks: Vec<_> = sessions.drain().map(|(_, session)| session.task).collect();
+    for task in tasks {
+        if tokio::time::timeout(grace, task).await.is_err() {
+            eprintln!("[ACP] a session did not finish after stdin closed; exiting");
+        }
+    }
     drop(out_tx);
-    let _ = writer.await;
+    if tokio::time::timeout(grace, writer).await.is_err() {
+        eprintln!("[ACP] output did not flush after stdin closed; exiting");
+    }
     Ok(())
 }
 
