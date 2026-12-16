@@ -2,7 +2,7 @@
 
 Where okeanos is, how work is organized, and what is next. For the full release history see [CHANGELOG.md](../CHANGELOG.md); for requirements see [design/product-spec.md](design/product-spec.md).
 
-**Current version:** `0.48.0` (pre-1.0: any minor release may contain breaking changes).
+**Current version:** `0.49.0` (pre-1.0: any minor release may contain breaking changes).
 
 ## How we work
 
@@ -77,6 +77,7 @@ Where okeanos is, how work is organized, and what is next. For the full release 
 | 0.45.0 | M54 | Provider model-list metadata for capabilities and pricing, per-provider listing cache, and fail-closed runtime model switching |
 | 0.46.0 | — | TUI readability, responsive layout, and provider setup improvements; clearer `run` argument guidance |
 | 0.48.0 | M55 | Proactive clarification: model detects ambiguity and uses `ask` tool before acting (system prompt guidance, ambiguity heuristics, calibration to avoid over-asking, integration tests) |
+| 0.49.0 | M56 | Data-driven model tiers from coding benchmarks; frontier output budget and prompt; mid prompt tightened; refused calls not re-asked; `--root` working directory and shell-redirect checks; RPC/ACP exit fixes; frontier eval suite |
 
 ## Next
 
@@ -120,7 +121,7 @@ Model listings now retain context/output limits, tool/vision/reasoning support, 
 
 Listings are cached by normalized provider base URL (never API key), refreshed in the background when stale, and fetched once with a five-second bound only when the selected model needs uncached capabilities. Setup and `/model` refresh the same cache from their existing requests. Listing prices override catalog prices per provider/model and remain below explicit `[models."<id>"]` rates. No dependency, event or UI element was added.
 
-### Shipped: data-driven model tiers (M56, next minor release)
+### Shipped: data-driven model tiers (M56 in 0.49.0)
 
 Requirements: [FR-23](design/product-spec.md), [FR-30](design/product-spec.md), [FR-66](design/product-spec.md); code map: [architecture.md: model tiers](architecture.md).
 
