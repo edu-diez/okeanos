@@ -24,7 +24,7 @@ CI additionally runs clippy with `--all-targets --all-features` on several opera
 
 - Read [docs/architecture.md](docs/architecture.md) first. Key rule: the harness library never depends on `ui`, `headless` or `cli`.
 - The TUI and headless modes are renderers of the same event stream. Don't add UI-only state; see [docs/design/tui-design.md](docs/design/tui-design.md).
-- No C dependencies in the primary dependency tree.
+- No C dependencies in the primary dependency tree. If you add or bump a dependency, run `cargo deny check` (install with `cargo install cargo-deny --locked`); CI enforces `deny.toml`.
 - Add or update tests for behaviour you change. Harness logic is tested with the mock provider (`okeanos::model::mock::MockModel`).
 - Add an entry to [CHANGELOG.md](CHANGELOG.md) for user-visible changes.
 - Instructions for AI agents working on this repo are in [AGENTS.md](AGENTS.md).
