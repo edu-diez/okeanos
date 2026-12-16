@@ -487,7 +487,7 @@ impl CommandPalette {
                 height: layout[1].height,
             };
 
-            let mut state = self.list_state.clone();
+            let mut state = self.list_state;
             ratatui::widgets::StatefulWidget::render(list, list_area, buf, &mut state);
             self.list_area.set(list_area);
             self.list_offset.set(state.offset());

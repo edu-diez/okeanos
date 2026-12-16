@@ -237,7 +237,7 @@ impl LogTailPanel {
             .highlight_symbol("► ")
             .highlight_spacing(ratatui::widgets::HighlightSpacing::Always);
 
-        let mut state = self.list_state.clone();
+        let mut state = self.list_state;
         ratatui::widgets::StatefulWidget::render(list, area, buf, &mut state);
         self.hits.record(content, state.offset(), heights);
         self.list_state = state;
