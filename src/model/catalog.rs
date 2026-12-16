@@ -379,7 +379,7 @@ fn is_param_count(token: &str) -> bool {
 /// Download and convert the current models.dev listings. Both documents are required: the
 /// coding ranks come from the second one, so a partial refresh would silently drop them.
 pub async fn fetch() -> Result<Vec<CatalogEntry>, CatalogError> {
-    let client = reqwest::Client::builder()
+    let client = crate::model::http::client_builder()
         .timeout(Duration::from_secs(30))
         .build()?;
     let body: Value = fetch_json(&client, MODELS_DEV_URL).await?;

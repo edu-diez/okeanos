@@ -595,7 +595,7 @@ mod tests {
 
     fn model(id: &str, thinking: bool) -> OpenAIResponsesModel {
         OpenAIResponsesModel::new(
-            reqwest::Client::new(),
+            crate::model::http::test_client(),
             "https://api.openai.com",
             "k",
             id,
@@ -701,7 +701,7 @@ mod tests {
     #[test]
     fn url_handles_v1_suffix() {
         let m = OpenAIResponsesModel::new(
-            reqwest::Client::new(),
+            crate::model::http::test_client(),
             "https://proxy.example/v1/",
             "k",
             "gpt-4.1",

@@ -491,9 +491,7 @@ async fn establish(
     handler: McpHandler,
 ) -> Result<(Service, Vec<Tool>), McpError> {
     let client = if let Some(url) = &cfg.url {
-        // rmcp's reqwest is built without a bundled provider; use pure-Rust-friendly ring.
-        #[allow(deprecated)]
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        crate::model::http::ensure_crypto_provider();
         let mut http = StreamableHttpClientTransportConfig::with_uri(url.as_str());
         if let Some(token) = &cfg.bearer_token {
             http = http.auth_header(token.clone());
@@ -505,7 +503,7 @@ async fn establish(
             None
         };
         let served = if let Some(manager) = oauth {
-            let auth = AuthClient::new(reqwest13::Client::default(), manager);
+            let auth = AuthClient::new(reqwest::Client::default(), manager);
             handler
                 .serve(StreamableHttpClientTransport::with_client(auth, http))
                 .await

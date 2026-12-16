@@ -8,6 +8,7 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 
 ### Changed
 - Rotated session-log segments are compressed as gzip (`.jsonl.gz`). zstd compression is removed because it linked C code; `rotation.compression = "zstd"`, `rotation.zstd_level` and `rotation.zstd_long_distance_matching` are still accepted but deprecated, log a warning at startup, and write gzip. Existing `.jsonl.zst` segments still load on `--resume`.
+- HTTPS certificates are verified by the operating system's verifier on Windows and macOS (the same trust store and enterprise CAs as the browser), and against the system store plus Mozilla's bundled roots on Linux. Before, okeanos checked the system and bundled root lists itself. Model providers, `web_fetch`, the model catalog and MCP servers now share one HTTP stack (reqwest 0.13).
 
 ### Removed
 - Unused dependencies and the no-op `simd-json` and `mock-provider` Cargo features.

@@ -292,7 +292,7 @@ async fn resolve_addresses(url: &reqwest::Url) -> Result<Vec<SocketAddr>, ToolEr
 }
 
 fn build_client(host: &str, addresses: &[SocketAddr]) -> Result<reqwest::Client, ToolError> {
-    let mut builder = reqwest::Client::builder()
+    let mut builder = crate::model::http::client_builder()
         .no_proxy()
         .connect_timeout(CONNECT_TIMEOUT)
         .redirect(reqwest::redirect::Policy::none());
