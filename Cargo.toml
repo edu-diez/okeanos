@@ -39,8 +39,8 @@ rand = "0.8"
 bytes = "1"
 uuid = { version = "1.8", features = ["v4", "serde"] }
 async-stream = "0.3"
-zstd = "0.13"
 flate2 = "1.0"
+ruzstd = "0.9"
 
 # Optional dependencies (feature-flagged)
 ratatui = { version = "0.28", optional = true }

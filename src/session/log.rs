@@ -179,62 +179,30 @@ impl CompressionWorker {
             source,
         })?;
 
-        let compression = config.compression.as_deref().unwrap_or("zstd");
-        let compressed_data = match compression {
-            "zstd" => {
-                let level = config.zstd_level.unwrap_or(3);
-                let mut encoder = zstd::stream::Encoder::new(Vec::new(), level).map_err(|e| {
-                    SessionError::Compression {
-                        message: format!("zstd encoder creation failed: {e}"),
-                    }
+        // New segments are always gzip; "zstd" is a deprecated alias (see
+        // `RotationSection::deprecation_warnings`). Existing `.zst` segments
+        // remain readable.
+        let compression = config.compression.as_deref().unwrap_or("gzip");
+        if !matches!(compression, "gzip" | "zstd") {
+            return Err(SessionError::Compression {
+                message: format!("unknown compression algorithm: {compression}"),
+            });
+        }
+        let compressed_data = {
+            use flate2::Compression;
+            use flate2::write::GzEncoder;
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+            encoder
+                .write_all(&data)
+                .map_err(|e| SessionError::Compression {
+                    message: format!("gzip write failed: {e}"),
                 })?;
-                if config.zstd_long_distance_matching.unwrap_or(true) {
-                    encoder.long_distance_matching(true).map_err(|e| {
-                        SessionError::Compression {
-                            message: format!("zstd long distance matching failed: {e}"),
-                        }
-                    })?;
-                    // Use a 32 MiB window (windowLog 25) for repeated content
-                    encoder
-                        .window_log(25)
-                        .map_err(|e| SessionError::Compression {
-                            message: format!("zstd window log failed: {e}"),
-                        })?;
-                }
-                encoder
-                    .write_all(&data)
-                    .map_err(|e| SessionError::Compression {
-                        message: format!("zstd write failed: {e}"),
-                    })?;
-                encoder.finish().map_err(|e| SessionError::Compression {
-                    message: format!("zstd finish failed: {e}"),
-                })?
-            }
-            "gzip" => {
-                use flate2::Compression;
-                use flate2::write::GzEncoder;
-                let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-                encoder
-                    .write_all(&data)
-                    .map_err(|e| SessionError::Compression {
-                        message: format!("gzip write failed: {e}"),
-                    })?;
-                encoder.finish().map_err(|e| SessionError::Compression {
-                    message: format!("gzip finish failed: {e}"),
-                })?
-            }
-            _ => {
-                return Err(SessionError::Compression {
-                    message: format!("unknown compression algorithm: {compression}"),
-                });
-            }
+            encoder.finish().map_err(|e| SessionError::Compression {
+                message: format!("gzip finish failed: {e}"),
+            })?
         };
 
-        let compressed_path = if compression == "gzip" {
-            path.with_extension("jsonl.gz")
-        } else {
-            path.with_extension("jsonl.zst")
-        };
+        let compressed_path = path.with_extension("jsonl.gz");
 
         crate::tool::builtin::fsio::atomic_write(&compressed_path, &compressed_data).map_err(
             |source| SessionError::WriteLog {
@@ -409,8 +377,11 @@ impl SessionManager {
             .map(|c| c.enabled.unwrap_or(true))
             .unwrap_or(false)
         {
-            let worker =
-                CompressionWorker::new(manager.storage_root.clone(), rotation_config.unwrap());
+            let rotation_config = rotation_config.unwrap();
+            for warning in rotation_config.deprecation_warnings() {
+                tracing::warn!("{warning}");
+            }
+            let worker = CompressionWorker::new(manager.storage_root.clone(), rotation_config);
             manager.compression_worker = Some(Arc::new(Mutex::new(worker)));
         }
 
@@ -999,50 +970,49 @@ impl SessionManager {
         let is_compressed = path.extension().and_then(|s| s.to_str()) == Some("zst")
             || path.extension().and_then(|s| s.to_str()) == Some("gz");
 
-        let data =
-            if is_compressed {
-                let compressed_data = fs::read(path).map_err(|source| SessionError::ReadLog {
-                    path: path.to_path_buf(),
-                    source,
-                })?;
-                let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("");
-                match extension {
-                    "zst" => {
-                        let mut decoder = zstd::stream::Decoder::new(&compressed_data[..])
-                            .map_err(|e| SessionError::Decompression {
-                                message: format!("zstd decoder creation failed: {e}"),
-                            })?;
-                        let mut decompressed = Vec::new();
-                        std::io::copy(&mut decoder, &mut decompressed).map_err(|e| {
-                            SessionError::Decompression {
-                                message: format!("zstd decompression failed: {e}"),
-                            }
+        let data = if is_compressed {
+            let compressed_data = fs::read(path).map_err(|source| SessionError::ReadLog {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+            match extension {
+                "zst" => {
+                    let mut decoder = ruzstd::decoding::StreamingDecoder::new(&compressed_data[..])
+                        .map_err(|e| SessionError::Decompression {
+                            message: format!("zstd decoder creation failed: {e}"),
                         })?;
-                        decompressed
-                    }
-                    "gz" => {
-                        use flate2::read::GzDecoder;
-                        let mut decoder = GzDecoder::new(&compressed_data[..]);
-                        let mut decompressed = Vec::new();
-                        std::io::copy(&mut decoder, &mut decompressed).map_err(|e| {
-                            SessionError::Decompression {
-                                message: format!("gzip decompression failed: {e}"),
-                            }
-                        })?;
-                        decompressed
-                    }
-                    _ => {
-                        return Err(SessionError::Decompression {
-                            message: format!("unknown compression format: {extension}"),
-                        });
-                    }
+                    let mut decompressed = Vec::new();
+                    std::io::copy(&mut decoder, &mut decompressed).map_err(|e| {
+                        SessionError::Decompression {
+                            message: format!("zstd decompression failed: {e}"),
+                        }
+                    })?;
+                    decompressed
                 }
-            } else {
-                fs::read(path).map_err(|source| SessionError::ReadLog {
-                    path: path.to_path_buf(),
-                    source,
-                })?
-            };
+                "gz" => {
+                    use flate2::read::GzDecoder;
+                    let mut decoder = GzDecoder::new(&compressed_data[..]);
+                    let mut decompressed = Vec::new();
+                    std::io::copy(&mut decoder, &mut decompressed).map_err(|e| {
+                        SessionError::Decompression {
+                            message: format!("gzip decompression failed: {e}"),
+                        }
+                    })?;
+                    decompressed
+                }
+                _ => {
+                    return Err(SessionError::Decompression {
+                        message: format!("unknown compression format: {extension}"),
+                    });
+                }
+            }
+        } else {
+            fs::read(path).map_err(|source| SessionError::ReadLog {
+                path: path.to_path_buf(),
+                source,
+            })?
+        };
 
         let content = String::from_utf8(data).map_err(|e| SessionError::ParseEvent {
             source: serde_json::Error::io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
@@ -1132,12 +1102,98 @@ mod tests {
             rotate_on_compaction: Some(true),
             max_file_size_mb: Some(1), // 1 MB for testing
             compress_after_rotation: Some(true),
-            compression: Some("zstd".to_string()),
-            zstd_level: Some(3),
-            zstd_long_distance_matching: Some(true),
+            compression: Some("gzip".to_string()),
+            zstd_level: None,
+            zstd_long_distance_matching: None,
             max_age_days: Some(30),
             keep_rotated_segments: Some(5),
             background_worker_interval_sec: Some(1800),
+        }
+    }
+
+    fn user_message(content: String) -> Event {
+        Event::Message(Message {
+            role: MessageRole::User,
+            content,
+            tool_calls: None,
+            tool_call_id: None,
+            ts: 0,
+            thinking: None,
+            extras: Default::default(),
+        })
+    }
+
+    fn message_contents(events: &[Event]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Message(m) => Some(m.content.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Segment written by the former C zstd encoder (level 3, long-distance
+    /// matching, windowLog 25).
+    const LEGACY_ZSTD_SESSION: &str = "session-1a27cf6f055-41649672";
+    const LEGACY_ZSTD_SEGMENT: &[u8] =
+        include_bytes!("testdata/session-1a27cf6f055-41649672.1.jsonl.zst");
+
+    #[test]
+    fn legacy_zstd_segment_still_loads() {
+        let dir = tempdir().unwrap();
+        let manager = SessionManager::new(dir.path()).unwrap();
+        fs::write(
+            manager
+                .storage_root()
+                .join(format!("{LEGACY_ZSTD_SESSION}.1.jsonl.zst")),
+            LEGACY_ZSTD_SEGMENT,
+        )
+        .unwrap();
+
+        let (header, events, warnings) = manager.load_session(LEGACY_ZSTD_SESSION).unwrap();
+        assert_eq!(header.id, LEGACY_ZSTD_SESSION);
+        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+        assert_eq!(
+            message_contents(&events),
+            ["Legacy message 0", "Legacy message 1", "Legacy message 2"]
+        );
+    }
+
+    #[tokio::test]
+    async fn rotated_segments_are_compressed_as_gzip_and_reload() {
+        for compression in [None, Some("gzip"), Some("zstd")] {
+            let dir = tempdir().unwrap();
+            let root = dir.path().to_path_buf();
+            let mut config = create_test_config();
+            config.compression = compression.map(str::to_string);
+            let mut manager = SessionManager::new_with_config(&root, Some(config.clone())).unwrap();
+            let id = manager.start_session(&root, &root).unwrap();
+            for i in 0..3 {
+                manager
+                    .log_event(user_message(format!("Message {i}")))
+                    .unwrap();
+            }
+            manager.rotate().unwrap();
+
+            let segments = manager.find_session_segments(&id).unwrap();
+            let (_, rotated) = segments.iter().find(|(i, _)| *i == 1).unwrap();
+            let compressed = CompressionWorker::compress_segment(rotated, &config)
+                .await
+                .unwrap();
+            assert!(
+                compressed.to_string_lossy().ends_with(".1.jsonl.gz"),
+                "{compression:?} wrote {}",
+                compressed.display()
+            );
+            assert!(!rotated.exists());
+
+            let (_, events, warnings) = manager.load_session(&id).unwrap();
+            assert!(warnings.is_empty());
+            assert_eq!(
+                message_contents(&events),
+                ["Message 0", "Message 1", "Message 2"]
+            );
         }
     }
 

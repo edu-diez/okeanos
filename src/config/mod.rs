@@ -689,11 +689,12 @@ pub struct RotationSection {
     pub max_file_size_mb: Option<u64>,
     /// Compress rotated segments (default: true)
     pub compress_after_rotation: Option<bool>,
-    /// Compression algorithm: "zstd" or "gzip" (default: "zstd")
+    /// Compression algorithm: "gzip" (default). "zstd" is deprecated and
+    /// writes gzip; existing `.zst` segments are still read.
     pub compression: Option<String>,
-    /// zstd compression level 1-22 (default: 3)
+    /// Deprecated and ignored (zstd compression was removed).
     pub zstd_level: Option<i32>,
-    /// Enable zstd long-distance matching for repeated content (default: true)
+    /// Deprecated and ignored (zstd compression was removed).
     pub zstd_long_distance_matching: Option<bool>,
     /// Maximum age in days before segments are eligible for cleanup (default: 30)
     pub max_age_days: Option<u64>,
@@ -701,6 +702,27 @@ pub struct RotationSection {
     pub keep_rotated_segments: Option<usize>,
     /// Background worker interval in seconds (default: 1800 = 30 min)
     pub background_worker_interval_sec: Option<u64>,
+}
+
+impl RotationSection {
+    /// Warnings for deprecated settings that are accepted but no longer take effect.
+    pub fn deprecation_warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if self.compression.as_deref() == Some("zstd") {
+            warnings.push(
+                "rotation.compression = \"zstd\" is deprecated; rotated segments are written as gzip. Existing .zst segments are still read. Set rotation.compression = \"gzip\" to silence this warning.".to_string(),
+            );
+        }
+        if self.zstd_level.is_some() {
+            warnings.push("rotation.zstd_level is deprecated and ignored.".to_string());
+        }
+        if self.zstd_long_distance_matching.is_some() {
+            warnings.push(
+                "rotation.zstd_long_distance_matching is deprecated and ignored.".to_string(),
+            );
+        }
+        warnings
+    }
 }
 
 /// Tool result caching configuration.
@@ -1420,18 +1442,13 @@ impl Config {
                     message: "rotation.max_file_size_mb must be > 0".to_string(),
                 });
             }
-            if let Some(level) = rotation.zstd_level
-                && !(1..=22).contains(&level)
-            {
-                return Err(ConfigError::Validation {
-                    message: "rotation.zstd_level must be between 1 and 22".to_string(),
-                });
-            }
             if let Some(comp) = &rotation.compression
                 && !matches!(comp.as_str(), "zstd" | "gzip")
             {
                 return Err(ConfigError::Validation {
-                    message: "rotation.compression must be 'zstd' or 'gzip'".to_string(),
+                    message:
+                        "rotation.compression must be 'gzip' ('zstd' is accepted but deprecated)"
+                            .to_string(),
                 });
             }
             if let Some(interval) = rotation.background_worker_interval_sec
@@ -2258,6 +2275,53 @@ max_iterations = 0
             assert!(
                 err.to_string()
                     .contains("context.max_iterations must be > 0 or unset for no limit")
+            );
+        }
+
+        #[test]
+        fn deprecated_zstd_rotation_settings_load_with_warnings() {
+            let dir = tmp_dir();
+            let path = dir.join("config.toml");
+            write_file(
+                &path,
+                r#"
+[rotation]
+compression = "zstd"
+zstd_level = 19
+zstd_long_distance_matching = false
+"#,
+            );
+            let config = Config::load_from_raw(None, Some(&path)).expect("load_raw should succeed");
+            config
+                .validate()
+                .expect("deprecated settings still validate");
+            let warnings = config.rotation.as_ref().unwrap().deprecation_warnings();
+            assert_eq!(warnings.len(), 3, "{warnings:?}");
+            assert!(warnings[0].contains("written as gzip"));
+
+            let gzip = RotationSection {
+                compression: Some("gzip".into()),
+                ..Default::default()
+            };
+            assert!(gzip.deprecation_warnings().is_empty());
+        }
+
+        #[test]
+        fn test_validation_unknown_rotation_compression_fails() {
+            let dir = tmp_dir();
+            let path = dir.join("config.toml");
+            write_file(
+                &path,
+                r#"
+[rotation]
+compression = "brotli"
+"#,
+            );
+            let config = Config::load_from_raw(None, Some(&path)).expect("load_raw should succeed");
+            let err = config.validate().unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("rotation.compression must be 'gzip'")
             );
         }
 
