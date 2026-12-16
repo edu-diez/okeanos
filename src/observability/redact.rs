@@ -3,9 +3,9 @@
 //! Applied to each serialized session-log line. Replacements never contain
 //! quotes or backslashes, so a scrubbed line is still valid JSON.
 
-use once_cell::sync::Lazy;
 use regex::{Regex, RegexSet};
 use std::borrow::Cow;
+use std::sync::LazyLock;
 
 const REDACTED: &str = "[REDACTED]";
 
@@ -28,10 +28,11 @@ const RULES: &[(&str, &str)] = &[
     ),
 ];
 
-static SET: Lazy<RegexSet> =
-    Lazy::new(|| RegexSet::new(RULES.iter().map(|(p, _)| *p)).expect("valid redaction patterns"));
+static SET: LazyLock<RegexSet> = LazyLock::new(|| {
+    RegexSet::new(RULES.iter().map(|(p, _)| *p)).expect("valid redaction patterns")
+});
 
-static REGEXES: Lazy<Vec<Regex>> = Lazy::new(|| {
+static REGEXES: LazyLock<Vec<Regex>> = LazyLock::new(|| {
     RULES
         .iter()
         .map(|(p, _)| Regex::new(p).expect("valid redaction pattern"))

@@ -141,14 +141,12 @@ impl CompressionWorker {
 
             // Try to acquire exclusive lock to prevent concurrent access
             if let Ok(file) = File::open(&path) {
-                use fd_lock::RwLock;
-                let mut lock = RwLock::new(file);
-                if lock.try_write().is_err() {
+                if file.try_lock().is_err() {
                     // File is locked by another process (active writer), skip
                     continue;
                 }
                 // We have the lock, compress now
-                drop(lock);
+                drop(file);
                 if let Err(e) = Self::compress_segment(&path, config).await {
                     eprintln!("Failed to compress segment {}: {}", path.display(), e);
                 }

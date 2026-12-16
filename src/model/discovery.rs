@@ -3,9 +3,9 @@
 //! Fetches model metadata from OpenRouter and maps to internal capabilities.
 
 use crate::model::ModelTier;
-use once_cell::sync::Lazy;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::sync::LazyLock;
 use thiserror::Error;
 
 /// Errors during model discovery.
@@ -155,8 +155,8 @@ fn map_to_tier(model: &OpenRouterModel) -> ModelTier {
 }
 
 /// Extract parameter count from model ID (e.g., "llama-3.1-70b" -> 70).
-static PARAM_REGEX: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)(\d+(?:\.\d+)?)\s*[bB](?:[^a-z]|$)").unwrap());
+static PARAM_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(\d+(?:\.\d+)?)\s*[bB](?:[^a-z]|$)").unwrap());
 
 /// Extract parameter count from model ID. Public for use by classifier.
 pub fn extract_params_from_id(id: &str) -> Option<u32> {
