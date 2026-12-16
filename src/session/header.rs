@@ -100,7 +100,7 @@ pub fn generate_session_id() -> String {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    let random: u32 = rand::random();
+    let random = getrandom::u32().unwrap_or_else(|_| std::process::id());
     format!("session-{:x}-{:x}", timestamp, random)
 }
 

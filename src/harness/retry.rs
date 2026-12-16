@@ -4,7 +4,6 @@
 //! retried with exponential backoff. Permanent errors are never retried.
 
 use crate::model::ModelError;
-use rand::Rng;
 use std::time::Duration;
 
 /// Upper bound applied to provider `Retry-After` hints.
@@ -77,7 +76,8 @@ impl RetryPolicy {
         let jitter = if half == 0 {
             0
         } else {
-            rand::thread_rng().gen_range(0..=half)
+            // A failed OS RNG only loses the jitter, never the retry.
+            getrandom::u64().map_or(0, |r| r % (half + 1))
         };
         Duration::from_millis(half + jitter)
     }

@@ -492,6 +492,7 @@ async fn establish(
 ) -> Result<(Service, Vec<Tool>), McpError> {
     let client = if let Some(url) = &cfg.url {
         // rmcp's reqwest is built without a bundled provider; use pure-Rust-friendly ring.
+        #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
         let mut http = StreamableHttpClientTransportConfig::with_uri(url.as_str());
         if let Some(token) = &cfg.bearer_token {

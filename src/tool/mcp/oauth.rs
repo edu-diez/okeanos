@@ -217,6 +217,7 @@ pub async fn login(cfg: &McpServerConfig, announce: impl FnOnce(&str)) -> Result
         .ok_or_else(|| McpError::AuthFailed("no user data directory available".to_string()))?;
 
     // rmcp's reqwest has no bundled TLS provider.
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;

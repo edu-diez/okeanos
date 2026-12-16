@@ -44,7 +44,7 @@ pub(crate) use crate::modes::*;
 pub(crate) use crate::wiring::*;
 #[cfg(feature = "rpc")]
 pub(crate) use {
-    jsonrpsee::server::{PingConfig, RpcModule, ServerBuilder},
+    jsonrpsee::server::{PingConfig, RpcModule, ServerBuilder, ServerConfig},
     jsonrpsee::types::{ErrorObject, Params},
     std::collections::HashMap,
     std::sync::atomic::{AtomicBool, AtomicUsize, Ordering},
