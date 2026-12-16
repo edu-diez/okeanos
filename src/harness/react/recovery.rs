@@ -9,6 +9,8 @@ use std::path::PathBuf;
 pub(super) const MIN_CALLS: u32 = 10;
 /// Downgrade when fewer than this fraction of calls were valid.
 const MIN_VALIDITY: f64 = 0.5;
+/// Identical failing calls in a row that count as one semantic failure.
+const REPEAT_FAILURES: u32 = 3;
 /// Temperature added per candidate attempt.
 const CANDIDATE_TEMP_STEP: f64 = 0.3;
 const CANDIDATE_TEMP_MAX: f64 = 1.2;
@@ -33,7 +35,13 @@ pub(super) struct Recovery {
     /// Failure output waiting for the candidate pass at the iteration boundary.
     pub pending: Option<String>,
     pub calls: u32,
+    /// Calls rejected by schema validation or an unknown tool name.
     pub invalid: u32,
+    /// Well-formed calls that still failed in a way a weaker model repeats: an edit that
+    /// did not apply, or the same failing call repeated. Counted like `invalid`.
+    pub semantic: u32,
+    /// The last failing call (tool and arguments) and how many times it failed in a row.
+    pub failure_streak: Option<(String, u32)>,
     /// The tier came from the classifier, so it may be lowered at runtime.
     pub adaptive_tier: bool,
     /// Provenance of the tier reported in status and `/context`.
@@ -66,15 +74,55 @@ impl Recovery {
         }
     }
 
+    /// Calls that were malformed or failed in a way a weaker model repeats.
+    pub fn failed_calls(&self) -> u32 {
+        self.invalid.saturating_add(self.semantic)
+    }
+
     pub fn should_downgrade(&self) -> bool {
         self.adaptive_tier
             && self.calls >= MIN_CALLS
-            && (self.calls - self.invalid) as f64 / (self.calls as f64) < MIN_VALIDITY
+            && (self.calls.saturating_sub(self.failed_calls())) as f64 / (self.calls as f64)
+                < MIN_VALIDITY
+    }
+
+    /// Record the outcome of a call that reached execution. Failures from permission
+    /// denials are the user's decision and never count. An edit that did not apply counts
+    /// at once. Otherwise the same failing call counts after [`REPEAT_FAILURES`] repeats in
+    /// a row. `run` is excluded from repeats because its failures come from the environment.
+    pub fn note_outcome(&mut self, name: &str, args: &serde_json::Value, ok: bool, output: &str) {
+        if ok {
+            self.failure_streak = None;
+            return;
+        }
+        if output.contains("permission denied") {
+            return;
+        }
+        if name == "edit" {
+            self.semantic = self.semantic.saturating_add(1);
+            return;
+        }
+        if name == "run" {
+            return;
+        }
+        let signature = format!("{name} {args}");
+        let repeats = match &self.failure_streak {
+            Some((previous, count)) if *previous == signature => count + 1,
+            _ => 1,
+        };
+        if repeats >= REPEAT_FAILURES {
+            self.semantic = self.semantic.saturating_add(1);
+            self.failure_streak = None;
+        } else {
+            self.failure_streak = Some((signature, repeats));
+        }
     }
 
     pub fn reset_validity(&mut self) {
         self.calls = 0;
         self.invalid = 0;
+        self.semantic = 0;
+        self.failure_streak = None;
     }
 
     /// Record a failed verification and decide the response.
@@ -316,7 +364,7 @@ impl<M: Model + 'static> ReactLoop<M> {
             self.recovery.reset_validity();
             return;
         };
-        let (calls, invalid) = (self.recovery.calls, self.recovery.invalid);
+        let (calls, failed) = (self.recovery.calls, self.recovery.failed_calls());
         self.conversation.lower_tier(target);
         self.recovery.tier_source = crate::events::ModelTierSource::AdaptiveDowngrade;
         let caps = self.conversation.capabilities();
@@ -326,7 +374,7 @@ impl<M: Model + 'static> ReactLoop<M> {
         self.emit_log(
             LogLevel::Warn,
             format!(
-                "[tier] {invalid} of {calls} tool calls were invalid; lowering tier {current} -> {target} for this session (it is kept for later sessions only if this happens again in another session)"
+                "[tier] {failed} of {calls} tool calls were invalid or failed repeatedly; lowering tier {current} -> {target} for this session (it is kept for later sessions only if this happens again in another session)"
             ),
         )
         .await;
@@ -570,6 +618,83 @@ mod tests {
         for i in 0..10 {
             r.note_call(i % 2 == 0);
         }
+        assert!(!r.should_downgrade());
+    }
+
+    fn adaptive(calls: u32) -> Recovery {
+        let mut r = Recovery {
+            adaptive_tier: true,
+            ..Default::default()
+        };
+        for _ in 0..calls {
+            r.note_call(true);
+        }
+        r
+    }
+
+    #[test]
+    fn failed_edits_count_toward_the_validity_ratio() {
+        let args = serde_json::json!({"path": "a.rs"});
+        let mut r = adaptive(10);
+        for _ in 0..5 {
+            r.note_outcome("edit", &args, false, "Error: old_string not found");
+        }
+        assert!(!r.should_downgrade(), "5 of 10 valid is not below half");
+        r.note_outcome("edit", &args, false, "Error: old_string not found");
+        assert!(r.should_downgrade(), "6 failed edits out of 10 calls");
+    }
+
+    #[test]
+    fn repeated_identical_failures_count_once_per_run_of_three() {
+        let args = serde_json::json!({"path": "missing.rs"});
+        let mut r = adaptive(10);
+        r.note_outcome("read", &args, false, "Error: no such file");
+        r.note_outcome("read", &args, false, "Error: no such file");
+        assert_eq!(r.semantic, 0);
+        r.note_outcome("read", &args, false, "Error: no such file");
+        assert_eq!(r.semantic, 1);
+        // A different call starts a new streak.
+        let other = serde_json::json!({"path": "other.rs"});
+        r.note_outcome("read", &other, false, "Error: no such file");
+        assert_eq!(r.semantic, 1);
+    }
+
+    #[test]
+    fn a_success_breaks_the_streak() {
+        let args = serde_json::json!({"path": "x.rs"});
+        let mut r = adaptive(10);
+        r.note_outcome("read", &args, false, "Error");
+        r.note_outcome("read", &args, false, "Error");
+        r.note_outcome("read", &args, true, "ok");
+        r.note_outcome("read", &args, false, "Error");
+        assert_eq!(r.semantic, 0);
+    }
+
+    #[test]
+    fn permission_denials_and_run_failures_never_count() {
+        let args = serde_json::json!({"command": "cargo test"});
+        let mut r = adaptive(10);
+        for _ in 0..5 {
+            r.note_outcome("run", &args, false, "exit code 101");
+            r.note_outcome(
+                "edit",
+                &args,
+                false,
+                "Error: permission denied: edit blocked",
+            );
+        }
+        assert_eq!(r.semantic, 0);
+        assert!(!r.should_downgrade());
+    }
+
+    #[test]
+    fn failures_beyond_the_call_count_do_not_underflow() {
+        let mut r = adaptive(10);
+        r.invalid = 10;
+        r.semantic = 5;
+        assert!(r.should_downgrade());
+        r.reset_validity();
+        assert_eq!(r.failed_calls(), 0);
         assert!(!r.should_downgrade());
     }
 }

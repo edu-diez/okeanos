@@ -2,7 +2,7 @@
 
 Where okeanos is, how work is organized, and what is next. For the full release history see [CHANGELOG.md](../CHANGELOG.md); for requirements see [design/product-spec.md](design/product-spec.md).
 
-**Current version:** `0.48.0` (pre-1.0: any minor release may contain breaking changes).
+**Current version:** `0.49.0` (pre-1.0: any minor release may contain breaking changes).
 
 ## How we work
 
@@ -77,6 +77,7 @@ Where okeanos is, how work is organized, and what is next. For the full release 
 | 0.45.0 | M54 | Provider model-list metadata for capabilities and pricing, per-provider listing cache, and fail-closed runtime model switching |
 | 0.46.0 | — | TUI readability, responsive layout, and provider setup improvements; clearer `run` argument guidance |
 | 0.48.0 | M55 | Proactive clarification: model detects ambiguity and uses `ask` tool before acting (system prompt guidance, ambiguity heuristics, calibration to avoid over-asking, integration tests) |
+| 0.49.0 | M56 | Data-driven model tiers from coding benchmarks; frontier output budget and prompt; mid prompt tightened; refused calls not re-asked; `--root` working directory and shell-redirect checks; RPC/ACP exit fixes; frontier eval suite |
 
 ## Next
 
@@ -119,6 +120,12 @@ Requirement: [FR-84](design/product-spec.md); code map: [architecture.md: listin
 Model listings now retain context/output limits, tool/vision/reasoning support, prices and chat-model type where the provider supplies them. Built-in provider shapes and common OpenAI-compatible aliases are parsed; `listing_fields` maps gateway-specific response paths. Untrusted values are validated, non-chat entries are excluded, and listing metadata layers above the catalog and below explicit configuration. Missing context size or tool support still fails closed with the exact `[models."<id>"]` key needed to declare it.
 
 Listings are cached by normalized provider base URL (never API key), refreshed in the background when stale, and fetched once with a five-second bound only when the selected model needs uncached capabilities. Setup and `/model` refresh the same cache from their existing requests. Listing prices override catalog prices per provider/model and remain below explicit `[models."<id>"]` rates. No dependency, event or UI element was added.
+
+### Shipped: data-driven model tiers (M56 in 0.49.0)
+
+Requirements: [FR-23](design/product-spec.md), [FR-30](design/product-spec.md), [FR-66](design/product-spec.md); code map: [architecture.md: model tiers](architecture.md).
+
+Tiers come from each model's coding percentile across models.dev's per-model benchmarks, not from names or fixed price cutoffs, so they follow the field as it moves. A model without a rank is offered the tier picker once, and `/model` now reloads the new model's tier and prompt. Thinking replay follows the thinking capability and window size, and failed edits count toward the learned downgrade. The listing price bug where a `$0` rate hid the catalog price is fixed in the same change.
 
 ### Shipped: proactive clarification (M55 in 0.48.0)
 

@@ -13,13 +13,42 @@ use crate::context::tokens::ModelPricing;
 use crate::model::ModelTier;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::{Duration, SystemTime};
 use thiserror::Error;
 
 pub const MODELS_DEV_URL: &str = "https://models.dev/api.json";
+
+/// Per-model benchmark results. `api.json` omits them, so the coding rank needs this document.
+pub const MODELS_DEV_BENCHMARKS_URL: &str = "https://models.dev/models.json";
+
+/// Coding benchmarks that feed the relative rank. Names as models.dev spells them.
+const CODING_BENCHMARKS: &[&str] = &[
+    "Terminal-Bench",
+    "Terminal-Bench Hard",
+    "SWE-Bench Pro",
+    "SWE-Bench Verified",
+    "SWE-Bench Multilingual",
+    "DeepSWE",
+    "CursorBench",
+    "FrontierCode",
+    "Aider Polyglot",
+    "Artificial Analysis Coding Index",
+    "Artificial Analysis Coding Agent Index",
+    "LiveCodeBench",
+];
+
+/// A (benchmark, version) group ranks its models only once it has this many of them.
+const MIN_RANKED_GROUP: usize = 5;
+
+/// Coding percentile at or above which a large-window tool caller is Frontier. The rank is
+/// relative to the catalog, so it moves as the field moves; the fixture tests pin the line.
+pub const FRONTIER_MIN_PERCENTILE: f32 = 0.60;
+
+/// Coding percentile below which a model is Small, whatever its price or window.
+pub const SMALL_BELOW_PERCENTILE: f32 = 0.15;
 
 /// How old the cache may get before a background refresh is attempted.
 pub const CACHE_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -71,6 +100,10 @@ pub struct CatalogEntry {
     pub cache_read_per_million: Option<f64>,
     #[serde(default)]
     pub cache_write_per_million: Option<f64>,
+    /// Mean relative rank across the coding benchmarks the model has, in `0.0..=1.0`.
+    /// `None` when no benchmark group ranks the model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coding_percentile: Option<f32>,
 }
 
 impl CatalogEntry {
@@ -84,31 +117,120 @@ impl CatalogEntry {
         })
     }
 
-    /// Tier derived from capabilities rather than names: Small cannot call
-    /// tools, has a tiny window, or is a sub-128k-window model priced under
-    /// $1/M output; Frontier is a large-window tool caller priced at $2+/M
-    /// output (price is the only portable quality signal; unpriced models stay
-    /// Mid); the rest, including cheap large-window open models, is Mid.
+    /// Tier from the coding rank when the catalog has one, otherwise from capabilities
+    /// (see [`tier_for_capabilities`]).
     pub fn tier(&self) -> ModelTier {
-        tier_for_capabilities(self.context, self.tool_calling, self.output_per_million)
+        tier_for_capabilities(
+            self.context,
+            self.tool_calling,
+            self.output_per_million,
+            self.coding_percentile,
+        )
     }
 }
 
+/// Tier from capabilities and the relative coding rank.
+///
+/// Models that cannot call tools, or have a window under 32k, are Small. A model with a
+/// coding percentile is ranked against the rest of the catalog: at or above
+/// [`FRONTIER_MIN_PERCENTILE`] with a 128k+ window it is Frontier, below
+/// [`SMALL_BELOW_PERCENTILE`] it is Small, and otherwise Mid. Price is ignored once a rank
+/// exists. Without a rank the price/window heuristic applies; the classifier reports that
+/// result as low confidence.
 pub fn tier_for_capabilities(
     context: usize,
     tool_calling: bool,
     output_per_million: f64,
+    coding_percentile: Option<f32>,
 ) -> ModelTier {
     let large = context >= 128_000;
-    // Cheap large open models are capable enough for the Mid tool set;
-    // a low price only marks small-window models as Small.
-    let cheap = output_per_million > 0.0 && output_per_million < 1.0 && !large;
-    if !tool_calling || context < 32_000 || cheap {
-        ModelTier::Small
-    } else if large && output_per_million >= 2.0 {
-        ModelTier::Frontier
-    } else {
-        ModelTier::Mid
+    if !tool_calling || context < 32_000 {
+        return ModelTier::Small;
+    }
+    match coding_percentile {
+        Some(rank) if rank < SMALL_BELOW_PERCENTILE => ModelTier::Small,
+        Some(rank) if rank >= FRONTIER_MIN_PERCENTILE && large => ModelTier::Frontier,
+        Some(_) => ModelTier::Mid,
+        None => {
+            // Cheap large open models are capable enough for the Mid tool set;
+            // a low price only marks small-window models as Small.
+            let cheap = output_per_million > 0.0 && output_per_million < 1.0 && !large;
+            if cheap {
+                ModelTier::Small
+            } else if large && output_per_million >= 2.0 {
+                ModelTier::Frontier
+            } else {
+                ModelTier::Mid
+            }
+        }
+    }
+}
+
+/// Coding percentile of the catalog model `model`, if it has benchmark results.
+pub fn coding_percentile(model: &str) -> Option<f32> {
+    lookup(model).and_then(|entry| entry.coding_percentile)
+}
+
+/// Relative coding rank of each model, keyed by normalized catalog id.
+///
+/// For every coding benchmark (name and version) with at least [`MIN_RANKED_GROUP`]
+/// models, a model's rank is the share of that group scoring at or below it. A model's
+/// percentile is the mean of its ranks. Each model counts once per group, at its best
+/// score, so resellers that repeat a model do not add weight.
+pub fn coding_percentiles(benchmarks: &Value) -> HashMap<String, f32> {
+    let mut groups: BTreeMap<(String, String), BTreeMap<String, f64>> = BTreeMap::new();
+    for (key, m) in benchmarks.as_object().into_iter().flatten() {
+        let id = normalize(m.get("id").and_then(Value::as_str).unwrap_or(key));
+        for b in m
+            .get("benchmarks")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let name = b.get("name").and_then(Value::as_str).unwrap_or_default();
+            if !CODING_BENCHMARKS.contains(&name) {
+                continue;
+            }
+            let Some(score) = b
+                .get("score")
+                .and_then(Value::as_f64)
+                .filter(|s| s.is_finite())
+            else {
+                continue;
+            };
+            let version = b.get("version").and_then(Value::as_str).unwrap_or_default();
+            let best = groups
+                .entry((name.to_string(), version.to_string()))
+                .or_default()
+                .entry(id.clone())
+                .or_insert(f64::NEG_INFINITY);
+            *best = best.max(score);
+        }
+    }
+
+    let mut sums: HashMap<String, (f32, u32)> = HashMap::new();
+    for scores in groups
+        .values()
+        .filter(|scores| scores.len() >= MIN_RANKED_GROUP)
+    {
+        let mut sorted: Vec<f64> = scores.values().copied().collect();
+        sorted.sort_by(f64::total_cmp);
+        let n = sorted.len() as f32;
+        for (id, score) in scores {
+            let at_or_below = sorted.partition_point(|v| v <= score) as f32;
+            let sum = sums.entry(id.clone()).or_insert((0.0, 0));
+            sum.0 += at_or_below / n;
+            sum.1 += 1;
+        }
+    }
+    sums.into_iter()
+        .map(|(id, (sum, count))| (id, sum / count as f32))
+        .collect()
+}
+
+fn attach_coding_percentiles(entries: &mut [CatalogEntry], percentiles: &HashMap<String, f32>) {
+    for entry in entries {
+        entry.coding_percentile = percentiles.get(&entry.id).copied();
     }
 }
 
@@ -121,7 +243,10 @@ fn normalize(name: &str) -> String {
 
 /// Convert a models.dev `api.json` document into catalog entries.
 pub fn from_models_dev(root: &Value) -> Vec<CatalogEntry> {
-    let mut seen = HashSet::new();
+    from_models_dev_with(root, &mut HashSet::new())
+}
+
+fn from_models_dev_with(root: &Value, seen: &mut HashSet<String>) -> Vec<CatalogEntry> {
     let mut out = Vec::new();
     for provider in FIRST_PARTY {
         let Some(models) = root
@@ -132,67 +257,148 @@ pub fn from_models_dev(root: &Value) -> Vec<CatalogEntry> {
             continue;
         };
         for (key, m) in models {
-            let context = m
-                .pointer("/limit/context")
-                .and_then(Value::as_u64)
-                .unwrap_or(0) as usize;
-            let text_out = m
-                .pointer("/modalities/output")
-                .and_then(Value::as_array)
-                .is_none_or(|o| o.iter().any(|v| v.as_str() == Some("text")));
-            let id = normalize(m.get("id").and_then(Value::as_str).unwrap_or(key));
-            if context == 0 || !text_out || !seen.insert(id.clone()) {
-                continue;
-            }
-            let max_output = m
-                .pointer("/limit/output")
-                .and_then(Value::as_u64)
-                .filter(|&n| n > 0)
-                .map_or(context.min(8192), |n| n as usize);
-            let flag = |k: &str| m.get(k).and_then(Value::as_bool).unwrap_or(false);
-            let price = |k: &str| m.pointer(k).and_then(Value::as_f64).unwrap_or(0.0);
-            let cache_price = |k: &str| {
-                m.pointer(k)
-                    .and_then(Value::as_f64)
-                    .filter(|rate| rate.is_finite() && *rate >= 0.0)
-            };
-            out.push(CatalogEntry {
-                id,
-                context,
-                max_output,
-                tool_calling: flag("tool_call"),
-                vision: m
-                    .pointer("/modalities/input")
-                    .and_then(Value::as_array)
-                    .is_some_and(|i| i.iter().any(|v| v.as_str() == Some("image"))),
-                reasoning: flag("reasoning"),
-                input_per_million: price("/cost/input"),
-                output_per_million: price("/cost/output"),
-                cache_read_per_million: cache_price("/cost/cache_read"),
-                cache_write_per_million: cache_price("/cost/cache_write"),
-            });
+            out.extend(model_entry(key, m, seen));
         }
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
     out
 }
 
-/// Download and convert the current models.dev listing.
+/// One catalog entry from a models.dev model record. `None` when the record has no context
+/// window, produces no text, or its id is already in `seen`.
+fn model_entry(key: &str, m: &Value, seen: &mut HashSet<String>) -> Option<CatalogEntry> {
+    let context = m
+        .pointer("/limit/context")
+        .and_then(Value::as_u64)
+        .unwrap_or(0) as usize;
+    let text_out = m
+        .pointer("/modalities/output")
+        .and_then(Value::as_array)
+        .is_none_or(|o| o.iter().any(|v| v.as_str() == Some("text")));
+    let id = normalize(m.get("id").and_then(Value::as_str).unwrap_or(key));
+    if context == 0 || !text_out || !seen.insert(id.clone()) {
+        return None;
+    }
+    let max_output = m
+        .pointer("/limit/output")
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)
+        .map_or(context.min(8192), |n| n as usize);
+    let flag = |k: &str| m.get(k).and_then(Value::as_bool).unwrap_or(false);
+    let price = |k: &str| m.pointer(k).and_then(Value::as_f64).unwrap_or(0.0);
+    let cache_price = |k: &str| {
+        m.pointer(k)
+            .and_then(Value::as_f64)
+            .filter(|rate| rate.is_finite() && *rate >= 0.0)
+    };
+    Some(CatalogEntry {
+        id,
+        context,
+        max_output,
+        tool_calling: flag("tool_call"),
+        vision: m
+            .pointer("/modalities/input")
+            .and_then(Value::as_array)
+            .is_some_and(|i| i.iter().any(|v| v.as_str() == Some("image"))),
+        reasoning: flag("reasoning"),
+        input_per_million: price("/cost/input"),
+        output_per_million: price("/cost/output"),
+        cache_read_per_million: cache_price("/cost/cache_read"),
+        cache_write_per_million: cache_price("/cost/cache_write"),
+        coding_percentile: None,
+    })
+}
+
+/// The whole catalog from both models.dev documents.
+///
+/// First-party models come from `api.json` with their prices. Every other lab in
+/// `models.json` joins with its capabilities (that document has no prices) unless its id is
+/// already present. Each model gets its coding rank. A model whose id ends in parameter-count
+/// tokens (such as `-550b-a55b`) also gets the short name (`nemotron-3-ultra`) as an alias,
+/// but only when that short name is free and names exactly one model.
+pub fn catalog_entries(api: &Value, benchmarks: &Value) -> Vec<CatalogEntry> {
+    let mut seen = HashSet::new();
+    let mut out = from_models_dev_with(api, &mut seen);
+    if let Some(labs) = benchmarks.as_object() {
+        out.extend(
+            labs.iter()
+                .filter_map(|(key, m)| model_entry(key, m, &mut seen)),
+        );
+    }
+    attach_coding_percentiles(&mut out, &coding_percentiles(benchmarks));
+    let aliases = size_aliases(&out);
+    out.extend(aliases);
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
+}
+
+/// Short-name aliases for models whose id ends in parameter-count tokens. An alias is only
+/// created when exactly one model shares it and no entry already uses that id.
+fn size_aliases(entries: &[CatalogEntry]) -> Vec<CatalogEntry> {
+    let ids: HashSet<&str> = entries.iter().map(|e| e.id.as_str()).collect();
+    let mut by_alias: BTreeMap<String, Vec<&CatalogEntry>> = BTreeMap::new();
+    for entry in entries {
+        if let Some(alias) = strip_size_suffix(&entry.id) {
+            by_alias.entry(alias).or_default().push(entry);
+        }
+    }
+    by_alias
+        .into_iter()
+        .filter_map(|(alias, owners)| match owners.as_slice() {
+            [owner] if !ids.contains(alias.as_str()) => {
+                let mut entry = (*owner).clone();
+                entry.id = alias;
+                Some(entry)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// `nemotron-3-ultra-550b-a55b` becomes `nemotron-3-ultra`: trailing parameter-count tokens
+/// are dropped. `None` when the id has none.
+fn strip_size_suffix(id: &str) -> Option<String> {
+    let mut parts: Vec<&str> = id.split('-').collect();
+    let mut dropped = 0;
+    while parts.len() > 1 && parts.last().is_some_and(|t| is_param_count(t)) {
+        parts.pop();
+        dropped += 1;
+    }
+    (dropped > 0).then(|| parts.join("-"))
+}
+
+/// A parameter-count token such as `550b`, `3.5b` or the active count `a55b`.
+fn is_param_count(token: &str) -> bool {
+    let body = token.strip_prefix('a').unwrap_or(token);
+    body.strip_suffix('b').is_some_and(|number| {
+        number.chars().any(|c| c.is_ascii_digit())
+            && number.chars().all(|c| c.is_ascii_digit() || c == '.')
+    })
+}
+
+/// Download and convert the current models.dev listings. Both documents are required: the
+/// coding ranks come from the second one, so a partial refresh would silently drop them.
 pub async fn fetch() -> Result<Vec<CatalogEntry>, CatalogError> {
-    let body: Value = reqwest::Client::builder()
+    let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(30))
-        .build()?
-        .get(MODELS_DEV_URL)
-        .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?;
-    let entries = from_models_dev(&body);
+        .build()?;
+    let body: Value = fetch_json(&client, MODELS_DEV_URL).await?;
+    let benchmarks: Value = fetch_json(&client, MODELS_DEV_BENCHMARKS_URL).await?;
+    let entries = catalog_entries(&body, &benchmarks);
     if entries.is_empty() {
         return Err(CatalogError::Empty);
     }
     Ok(entries)
+}
+
+async fn fetch_json(client: &reqwest::Client, url: &str) -> Result<Value, CatalogError> {
+    Ok(client
+        .get(url)
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?)
 }
 
 /// Write entries atomically (temp file + rename).
@@ -261,7 +467,16 @@ fn entries() -> &'static [CatalogEntry] {
 fn merge(base: Vec<CatalogEntry>, overlay: Vec<CatalogEntry>) -> Vec<CatalogEntry> {
     let mut map: HashMap<String, CatalogEntry> =
         base.into_iter().map(|e| (e.id.clone(), e)).collect();
-    map.extend(overlay.into_iter().map(|e| (e.id.clone(), e)));
+    for mut entry in overlay {
+        // Caches written before ranks existed carry none; keep the bundled rank rather than
+        // losing it until the next refresh.
+        if let Some(previous) = map.get(&entry.id)
+            && entry.coding_percentile.is_none()
+        {
+            entry.coding_percentile = previous.coding_percentile;
+        }
+        map.insert(entry.id.clone(), entry);
+    }
     let mut all: Vec<_> = map.into_values().collect();
     all.sort_by(|a, b| a.id.cmp(&b.id));
     all
@@ -307,6 +522,7 @@ mod tests {
             output_per_million: 5.0,
             cache_read_per_million: None,
             cache_write_per_million: None,
+            coding_percentile: None,
         }
     }
 
@@ -344,6 +560,25 @@ mod tests {
         );
         assert_eq!(lookup_in(&es, "gpt-4o-2024-08-06").unwrap().id, "gpt-4o");
         assert_eq!(lookup_in(&es, "gpt-4o-20241120").unwrap().id, "gpt-4o");
+    }
+
+    #[test]
+    fn cache_without_ranks_keeps_bundled_ranks() {
+        let mut ranked = entry("a");
+        ranked.coding_percentile = Some(0.7);
+        let merged = merge(vec![ranked], vec![entry("a")]);
+        assert_eq!(
+            lookup_in(&merged, "a").unwrap().coding_percentile,
+            Some(0.7)
+        );
+        // A cache entry that does carry a rank wins.
+        let mut fresh = entry("a");
+        fresh.coding_percentile = Some(0.2);
+        let merged = merge(vec![entry("a")], vec![fresh]);
+        assert_eq!(
+            lookup_in(&merged, "a").unwrap().coding_percentile,
+            Some(0.2)
+        );
     }
 
     #[test]
@@ -399,6 +634,198 @@ mod tests {
         e.output_per_million = 1.5;
         e.context = 16_000;
         assert_eq!(e.tier(), ModelTier::Small);
+    }
+
+    #[test]
+    fn coding_rank_decides_the_tier_when_present() {
+        // Price is ignored once a rank exists: a cheap, top-ranked large model is Frontier.
+        assert_eq!(
+            tier_for_capabilities(1_000_000, true, 0.5, Some(0.9)),
+            ModelTier::Frontier
+        );
+        // Expensive but mid-field is Mid, not Frontier.
+        assert_eq!(
+            tier_for_capabilities(1_000_000, true, 25.0, Some(0.45)),
+            ModelTier::Mid
+        );
+        // Bottom of the field is Small even with a roomy window and a high price.
+        assert_eq!(
+            tier_for_capabilities(1_000_000, true, 25.0, Some(0.12)),
+            ModelTier::Small
+        );
+        // A top rank still needs a 128k window.
+        assert_eq!(
+            tier_for_capabilities(64_000, true, 25.0, Some(0.95)),
+            ModelTier::Mid
+        );
+        // Tool calling and the 32k floor gate every rank.
+        assert_eq!(
+            tier_for_capabilities(1_000_000, false, 25.0, Some(0.95)),
+            ModelTier::Small
+        );
+        assert_eq!(
+            tier_for_capabilities(16_000, true, 25.0, Some(0.95)),
+            ModelTier::Small
+        );
+    }
+
+    #[test]
+    fn frontier_line_is_inclusive_at_the_threshold() {
+        let at = FRONTIER_MIN_PERCENTILE;
+        assert_eq!(
+            tier_for_capabilities(200_000, true, 0.0, Some(at)),
+            ModelTier::Frontier
+        );
+        let just_below = f32::from_bits(at.to_bits() - 1);
+        assert_eq!(
+            tier_for_capabilities(200_000, true, 0.0, Some(just_below)),
+            ModelTier::Mid
+        );
+    }
+
+    #[test]
+    fn coding_percentiles_rank_each_group_and_average() {
+        let benchmarks: Value = serde_json::from_str(
+            r#"{
+              "a/one": {"id": "one", "benchmarks": [{"name": "DeepSWE", "version": "1", "score": 10}]},
+              "b/two": {"id": "two", "benchmarks": [{"name": "DeepSWE", "version": "1", "score": 20}]},
+              "c/three": {"id": "three", "benchmarks": [{"name": "DeepSWE", "version": "1", "score": 30}]},
+              "d/four": {"id": "four", "benchmarks": [{"name": "DeepSWE", "version": "1", "score": 40}]},
+              "e/five": {"id": "five", "benchmarks": [
+                {"name": "DeepSWE", "version": "1", "score": 50},
+                {"name": "SciCode", "version": "1", "score": 99}]},
+              "f/lonely": {"id": "lonely", "benchmarks": [{"name": "Aider Polyglot", "score": 80}]},
+              "g/reseller": {"id": "one", "benchmarks": [{"name": "DeepSWE", "version": "1", "score": 60}]}
+            }"#,
+        )
+        .unwrap();
+        let ranks = coding_percentiles(&benchmarks);
+        // "one" counts once, at its best score (60): the DeepSWE group is 20, 30, 40, 50, 60.
+        // The Aider Polyglot group has one model, so it does not rank; SciCode is not a
+        // coding benchmark here.
+        assert!(
+            !ranks.contains_key("lonely"),
+            "groups under five models do not rank"
+        );
+        let three = ranks["three"];
+        assert!(
+            (three - 0.4).abs() < 1e-6,
+            "three is 2 of 5 at or below 30: {three}"
+        );
+        assert!(
+            (ranks["one"] - 1.0).abs() < 1e-6,
+            "best score is top of the group"
+        );
+    }
+
+    #[test]
+    fn five_model_group_puts_the_third_model_on_the_frontier_line() {
+        // Sonnet 5.5 sits exactly here in the bundled catalog: 3 of 5 at or below.
+        let doc = serde_json::json!({
+            "a": {"id": "a", "benchmarks": [{"name": "DeepSWE", "version": "1", "score": 1}]},
+            "b": {"id": "b", "benchmarks": [{"name": "DeepSWE", "version": "1", "score": 2}]},
+            "c": {"id": "c", "benchmarks": [{"name": "DeepSWE", "version": "1", "score": 3}]},
+            "d": {"id": "d", "benchmarks": [{"name": "DeepSWE", "version": "1", "score": 4}]},
+            "e": {"id": "e", "benchmarks": [{"name": "DeepSWE", "version": "1", "score": 5}]}
+        });
+        let ranks = coding_percentiles(&doc);
+        let middle = ranks["c"];
+        assert_eq!(middle, FRONTIER_MIN_PERCENTILE);
+        assert_eq!(
+            tier_for_capabilities(1_000_000, true, 10.0, Some(middle)),
+            ModelTier::Frontier
+        );
+    }
+
+    #[test]
+    fn percentiles_attach_by_catalog_id() {
+        let mut entries = vec![entry("c"), entry("unranked")];
+        let ranks = HashMap::from([("c".to_string(), 0.6_f32)]);
+        attach_coding_percentiles(&mut entries, &ranks);
+        assert_eq!(entries[0].coding_percentile, Some(0.6));
+        assert_eq!(entries[1].coding_percentile, None);
+        assert_eq!(entries[0].tier(), ModelTier::Frontier);
+    }
+
+    #[test]
+    fn lab_models_join_with_their_rank_and_a_short_alias() {
+        let api = serde_json::json!({
+            "anthropic": {"models": {"claude-x": {
+                "id": "claude-x", "tool_call": true,
+                "limit": {"context": 200000, "output": 8000},
+                "cost": {"input": 3, "output": 15}}}}
+        });
+        let benchmarks = serde_json::json!({
+            "nvidia/nemotron-3-ultra-550b-a55b": {
+                "id": "nvidia/nemotron-3-ultra-550b-a55b", "tool_call": true, "reasoning": true,
+                "limit": {"context": 1000000, "output": 128000},
+                "modalities": {"input": ["text"], "output": ["text"]},
+                "benchmarks": [{"name": "DeepSWE", "version": "1", "score": 50}]},
+            // Already first-party: the api.json record wins, with its price.
+            "x/claude-x": {"id": "claude-x", "limit": {"context": 5}},
+            "y/m1": {"id": "m1", "limit": {"context": 128000},
+                "benchmarks": [{"name": "DeepSWE", "version": "1", "score": 10}]},
+            "y/m2": {"id": "m2", "limit": {"context": 128000},
+                "benchmarks": [{"name": "DeepSWE", "version": "1", "score": 20}]},
+            "y/m3": {"id": "m3", "limit": {"context": 128000},
+                "benchmarks": [{"name": "DeepSWE", "version": "1", "score": 30}]},
+            "y/m4": {"id": "m4", "limit": {"context": 128000},
+                "benchmarks": [{"name": "DeepSWE", "version": "1", "score": 40}]}
+        });
+        let entries = catalog_entries(&api, &benchmarks);
+
+        let claude = lookup_in(&entries, "claude-x").unwrap();
+        assert_eq!(claude.context, 200_000);
+        assert_eq!(claude.output_per_million, 15.0);
+
+        let nemotron = lookup_in(&entries, "nvidia/nemotron-3-ultra-550b-a55b").unwrap();
+        assert_eq!(nemotron.context, 1_000_000);
+        assert_eq!(nemotron.coding_percentile, Some(1.0), "top of its group");
+        assert!(
+            nemotron.pricing().is_none(),
+            "models.json carries no prices"
+        );
+
+        // The short name the user types resolves to the same model and rank.
+        let short = lookup_in(&entries, "nemotron-3-ultra").unwrap();
+        assert_eq!(short.id, "nemotron-3-ultra");
+        assert_eq!(short.context, 1_000_000);
+        assert_eq!(short.coding_percentile, Some(1.0));
+        assert_eq!(short.tier(), ModelTier::Frontier);
+    }
+
+    #[test]
+    fn size_suffixes_are_stripped_only_from_parameter_counts() {
+        assert_eq!(
+            strip_size_suffix("nemotron-3-ultra-550b-a55b").as_deref(),
+            Some("nemotron-3-ultra")
+        );
+        assert_eq!(
+            strip_size_suffix("gpt-oss-120b").as_deref(),
+            Some("gpt-oss")
+        );
+        assert_eq!(
+            strip_size_suffix("qwen3-5-397b-a17b").as_deref(),
+            Some("qwen3-5")
+        );
+        assert_eq!(strip_size_suffix("claude-opus-5-5"), None);
+        assert_eq!(strip_size_suffix("nemotron-3.5-bolt-e4b"), None);
+        assert_eq!(strip_size_suffix("b"), None);
+    }
+
+    #[test]
+    fn an_ambiguous_short_name_gets_no_alias() {
+        let entries = vec![entry("gpt-oss-120b"), entry("gpt-oss-20b")];
+        let aliases = size_aliases(&entries);
+        assert!(aliases.is_empty(), "two sizes share gpt-oss");
+        let single = vec![entry("nemotron-3-ultra-550b-a55b")];
+        assert_eq!(size_aliases(&single)[0].id, "nemotron-3-ultra");
+        // A short name that is already an entry is never replaced.
+        let taken = vec![
+            entry("nemotron-3-ultra-550b-a55b"),
+            entry("nemotron-3-ultra"),
+        ];
+        assert!(size_aliases(&taken).is_empty());
     }
 
     #[test]

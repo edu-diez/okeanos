@@ -6,6 +6,34 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 
 ## [Unreleased]
 
+## [0.49.0]
+
+### Added
+- **Model tiers from coding benchmarks (M56)**: `okeanos models update` also downloads models.dev's per-model benchmark results and ranks each catalog model by its mean percentile across the coding benchmarks (Terminal-Bench, SWE-Bench, DeepSWE, CursorBench, Aider Polyglot and others). A model at or above the 60th percentile with a 128k+ window is Frontier; below the 15th is Small; otherwise Mid. Price no longer decides a tier once a rank exists. `okeanos models show` prints the rank.
+- **Catalog**: Models from other labs in models.dev's benchmark listing (NVIDIA, Meta and others) join the catalog with their coding rank, so they are classified by benchmark instead of as unknown. A model id with parameter-count tokens, such as `nemotron-3-ultra-550b-a55b`, also resolves from its short name (`nemotron-3-ultra`) when that name is unambiguous.
+- **TUI**: A model whose tier is only a guess (no benchmark rank) gets the tier picker once, with the guessed tier highlighted. Answering or dismissing it is remembered per model; `/tier` stays available.
+
+### Changed
+- `/model` reloads the new model's tier, prompt, tools and limits instead of keeping the previous model's tier. History and todos are kept.
+- Thinking is replayed into context only when the model declares thinking and has a 128k+ window, not because of its tier.
+- The learned-tier downgrade also counts edits that did not apply and the same failing call three times in a row.
+- Frontier models use their declared output limit as the reply budget, bounded to half the context window, instead of an 8,192-token ceiling. Cut-off recovery still raises the budget when needed.
+- The frontier system prompt states the goal and completion criteria and leaves planning, delegation and checking to the model: it checks the result once at the end, and the clarification guidance is shorter. The mid prompt is tightened the same way; the small prompt is unchanged.
+- `okeanos eval --suite frontier` runs five harder multi-file tasks with traps that a blunt edit gets wrong. Each suite keeps its own baseline, and a plain run that replaces a baseline keeps the old one as `.bak` with a warning.
+- Each `okeanos eval` task line reports the model replies cut off by the output limit.
+
+### Fixed
+- A `$0` gateway or proxy price in a provider listing no longer hides the catalog price.
+- A model switch no longer keeps the previous model's tier (for example a Mid tier carried over to a Frontier model).
+- Headless `run` no longer hangs after the agent finishes: the event loop ends when the loop task does, instead of waiting for a sender that stayed open.
+- `okeanos eval` runs each task inside its fixture directory. Before, relative writes and `run` commands used the repository as their working directory.
+- A tool call the policy or the user refused is not asked about again in the same turn. Before, an identical retry re-opened the approval prompt each time, so a denied `run` could wait out the approval timeout over and over; the model now gets the refusal back at once, and a third identical refusal stops the turn.
+- `--root` sets the working directory. Relative paths and `run` commands resolve against the project root, which is also what the write checks use. Before, an unscoped `run` in headless mode used the directory okeanos was launched from.
+- Shell redirections (`>`, `>>`) in `sh`, `bash`, `cmd` and PowerShell scripts are checked against the workspace roots. Before, `run` with `cmd /C "echo x > file"` could write outside them.
+- RPC and WebSocket modes write the last events of a run to the session log before the session ends.
+- ACP: closing stdin no longer hangs while a turn is waiting for an approval; the wait is capped at 10 seconds.
+- `okeanos eval` closes the child process's stdin, so a task that waits for input cannot hang the run.
+
 ## [0.48.0]
 ### Added
 - **M55: Proactive clarification** — the model detects ambiguity in user requests and uses the built-in `ask` tool to clarify before acting. Mid and frontier system prompts include guidance for when to ask (multiple interpretations, missing labels/names, config choices, assumptions about intent) and calibration to avoid over-asking (actionable ambiguities only, max one clarification per turn, concrete options preferred). Session memory (`clarification_memory`) remembers resolved user preferences to avoid re-asking identical non-generic questions within a session.

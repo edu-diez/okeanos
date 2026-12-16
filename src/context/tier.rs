@@ -16,7 +16,8 @@ pub struct TierConfig {
     pub generation_params: GenerationParams,
     /// Selective context configuration.
     pub selective_context: SelectiveContextConfig,
-    /// Whether to include thinking channel in context (replayed for frontier, not for small).
+    /// Whether to include the thinking channel in context. Set by [`TierConfig::from_capabilities`]
+    /// from the thinking capability and window size; the tier defaults only apply without it.
     pub replay_thinking: bool,
     /// Maximum bytes of a tool result shown to the model (head/tail truncated).
     pub tool_output_cap: usize,
@@ -96,18 +97,19 @@ impl TierConfig {
     }
 
     /// Create a tier config from model capabilities (allows override from config).
-    /// Sampling and thinking replay follow the tier; budgets (output tokens, tool-result
-    /// cap, selective context) follow [`ModelCapabilities::resource_tier`], so a weak model
-    /// with a roomy window is not starved.
+    /// Sampling follows the tier; budgets (output tokens, tool-result cap, selective
+    /// context) follow [`ModelCapabilities::resource_tier`], so a weak model with a roomy
+    /// window is not starved. The output budget is [`ModelCapabilities::output_budget`],
+    /// the same value requests are sent with. Thinking is replayed only when the model
+    /// thinks and has a 128k+ window: the tier says how capable a model is, not whether its
+    /// reasoning helps on later turns.
     pub fn from_capabilities(capabilities: &ModelCapabilities) -> Self {
         let mut config = Self::for_tier(capabilities.tier);
         let resources = Self::for_tier(capabilities.resource_tier());
-        config.generation_params.max_tokens = resources.generation_params.max_tokens;
+        config.generation_params.max_tokens = capabilities.output_budget();
         config.selective_context = resources.selective_context;
         config.tool_output_cap = resources.tool_output_cap;
-        if capabilities.max_output > 0 {
-            config.generation_params.max_tokens = Some(capabilities.max_output.min(8192));
-        }
+        config.replay_thinking = capabilities.thinking && capabilities.max_context >= 128_000;
         config
     }
 }
@@ -145,10 +147,96 @@ mod tests {
     }
 
     #[test]
+    fn thinking_replay_needs_thinking_and_a_large_window() {
+        let base = ModelCapabilities {
+            tier: ModelTier::Frontier,
+            thinking: true,
+            max_context: 200_000,
+            ..Default::default()
+        };
+        assert!(TierConfig::from_capabilities(&base).replay_thinking);
+        let no_thinking = ModelCapabilities {
+            thinking: false,
+            ..base.clone()
+        };
+        assert!(!TierConfig::from_capabilities(&no_thinking).replay_thinking);
+        let small_window = ModelCapabilities {
+            max_context: 64_000,
+            ..base.clone()
+        };
+        assert!(!TierConfig::from_capabilities(&small_window).replay_thinking);
+        // A tier that thinks with a large window replays even when it is not Frontier.
+        let mid = ModelCapabilities {
+            tier: ModelTier::Mid,
+            ..base
+        };
+        assert!(TierConfig::from_capabilities(&mid).replay_thinking);
+    }
+
+    #[test]
     fn tool_output_cap_grows_with_tier() {
         let cap = |t| TierConfig::for_tier(t).tool_output_cap;
         assert!(cap(ModelTier::Small) < cap(ModelTier::Mid));
         assert!(cap(ModelTier::Mid) < cap(ModelTier::Frontier));
+    }
+
+    #[test]
+    fn frontier_output_budget_follows_the_declared_limit() {
+        let frontier = |max_context, max_output| ModelCapabilities {
+            tier: ModelTier::Frontier,
+            max_context,
+            max_output,
+            ..Default::default()
+        };
+        // A declared limit below half the window is used as-is, past the old 8k ceiling.
+        let big = frontier(1_000_000, 128_000);
+        assert_eq!(
+            TierConfig::from_capabilities(&big)
+                .generation_params
+                .max_tokens,
+            Some(128_000)
+        );
+        assert_eq!(big.default_generation_params().max_tokens, Some(128_000));
+        // Half the window bounds the budget so input keeps room.
+        let tight = frontier(128_000, 128_000);
+        assert_eq!(
+            TierConfig::from_capabilities(&tight)
+                .generation_params
+                .max_tokens,
+            Some(64_000)
+        );
+        assert_eq!(tight.default_generation_params().max_tokens, Some(64_000));
+        // An unknown declared limit keeps the frontier tier default.
+        let unknown = frontier(200_000, 0);
+        assert_eq!(
+            TierConfig::from_capabilities(&unknown)
+                .generation_params
+                .max_tokens,
+            Some(8192)
+        );
+    }
+
+    #[test]
+    fn output_budget_in_tier_config_matches_the_request_budget() {
+        for tier in [ModelTier::Small, ModelTier::Mid, ModelTier::Frontier] {
+            for max_context in [8_192, 64_000, 1_000_000] {
+                for max_output in [0, 4_096, 16_000, 128_000] {
+                    let caps = ModelCapabilities {
+                        tier,
+                        max_context,
+                        max_output,
+                        ..Default::default()
+                    };
+                    assert_eq!(
+                        TierConfig::from_capabilities(&caps)
+                            .generation_params
+                            .max_tokens,
+                        caps.default_generation_params().max_tokens,
+                        "{tier:?} window {max_context} output {max_output}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

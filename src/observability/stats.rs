@@ -60,6 +60,9 @@ pub struct SessionStats {
     pub rollbacks: usize,
     #[serde(default)]
     pub tier_downgrades: usize,
+    /// Model replies cut off by the output-token limit (each was retried or continued).
+    #[serde(default)]
+    pub output_cutoffs: usize,
 }
 
 impl SessionStats {
@@ -138,6 +141,10 @@ impl SessionStats {
                         s.rollbacks += 1;
                     } else if m.starts_with("[tier]") {
                         s.tier_downgrades += 1;
+                    } else if m.starts_with("Model reply was cut off")
+                        || m.starts_with("[output-limit] rejected a cut-off")
+                    {
+                        s.output_cutoffs += 1;
                     }
                 }
                 _ => {}
@@ -341,12 +348,15 @@ mod tests {
             log("[stall] repeating"),
             log("[rollback] restored a.rs"),
             log("[tier] lowering"),
+            log("Model reply was cut off at 4096; raising it to 8192 tokens."),
+            log("[output-limit] rejected a cut-off tool call"),
         ];
         let s = SessionStats::from_entries(&entries);
         assert_eq!(
             (s.invalid_calls, s.stalls, s.rollbacks, s.tier_downgrades),
             (1, 1, 1, 1)
         );
+        assert_eq!(s.output_cutoffs, 2);
         assert!((s.tool_call_validity - 0.75).abs() < 1e-9);
     }
 }

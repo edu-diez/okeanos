@@ -93,7 +93,7 @@ pub(crate) async fn run_rpc_ws(
     };
 
     // Create event channel for logging
-    let (event_tx, mut event_rx) = okeanos::events::event_channel();
+    let (event_tx, event_rx) = okeanos::events::event_channel();
 
     // Create EventEmitter for shared event emission
     let event_emitter = EventEmitter::new(
@@ -930,17 +930,18 @@ pub(crate) async fn run_rpc_ws(
 
     let server_handle = server.start(rpc_module);
 
-    // Process events and log to session manager
-    let session_mgr = session_manager_arc.clone();
-    tokio::spawn(async move {
-        while let Ok(event) = event_rx.recv().await {
-            let mut session_mgr = session_mgr.lock().await;
-            let _ = session_mgr.log_event(event);
-        }
-    });
+    // Log events to the session; stop only after the loop's last events are written.
+    let (logger_stop_tx, logger_stop_rx) = tokio::sync::oneshot::channel();
+    let logger = tokio::spawn(log_events_until(
+        event_rx,
+        session_manager_arc.clone(),
+        logger_stop_rx,
+    ));
 
     // Wait for the loop to complete
     let _ = loop_handle.await;
+    let _ = logger_stop_tx.send(());
+    let _ = logger.await;
 
     // Shutdown RPC server
     server_handle.stop()?;

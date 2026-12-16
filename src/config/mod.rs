@@ -1571,7 +1571,10 @@ impl Config {
                             .unwrap_or_else(|| kind.default_base_url());
                         crate::model::list::cached_entry(base, &model_id)
                     })
-                    .and_then(|entry| entry.output_per_million);
+                    .and_then(|entry| entry.output_per_million)
+                    // A zero from a gateway or proxy listing says nothing about the model's
+                    // price, so it must not hide the catalog rate.
+                    .filter(|rate| *rate > 0.0);
                 let catalog_rate = crate::model::catalog::pricing(&model_id)
                     .map(|pricing| pricing.output_per_million);
                 let configured_rate = self
@@ -1585,6 +1588,7 @@ impl Config {
                     caps.max_context,
                     caps.tool_calling,
                     output_rate,
+                    crate::model::catalog::coding_percentile(&model_id),
                 );
                 if caps.edit_format == EditFormat::default_for_tier(caps.tier) {
                     caps.edit_format = EditFormat::default_for_tier(tier);
@@ -1758,6 +1762,7 @@ impl Config {
                 if explicit_tier.is_none() {
                     let output_price = entry
                         .output_per_million
+                        .filter(|rate| *rate > 0.0)
                         .or_else(|| {
                             catalog_entry
                                 .and_then(|catalog| catalog.pricing())
@@ -1768,6 +1773,7 @@ impl Config {
                         caps.max_context,
                         caps.tool_calling,
                         output_price,
+                        catalog_entry.and_then(|catalog| catalog.coding_percentile),
                     );
                     caps.edit_format = EditFormat::default_for_tier(caps.tier);
                 }
@@ -2536,7 +2542,8 @@ name = "gpt-4o"
             assert!(caps.structured_output);
             assert_eq!(caps.max_context, 128_000); // bundled catalog value
             assert_eq!(caps.max_output, 16_384);
-            assert_eq!(caps.tier, crate::model::ModelTier::Frontier);
+            // Coding rank 0.29 (bundled): above the Small line, below Frontier.
+            assert_eq!(caps.tier, crate::model::ModelTier::Mid);
         }
 
         #[test]

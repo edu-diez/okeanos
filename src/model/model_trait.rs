@@ -91,14 +91,32 @@ impl ModelCapabilities {
     }
 
     /// Default generation parameters: sampling follows the tier, the output budget
-    /// follows [`Self::resource_tier`] and never exceeds a declared `max_output`.
+    /// follows [`Self::output_budget`].
     pub fn default_generation_params(&self) -> GenerationParams {
         let mut params = default_generation_params(self.tier);
-        params.max_tokens = default_generation_params(self.resource_tier()).max_tokens;
-        if self.max_output > 0 {
-            params.max_tokens = params.max_tokens.map(|t| t.min(self.max_output));
-        }
+        params.max_tokens = self.output_budget();
         params
+    }
+
+    /// Output-token budget for a request. Frontier-resource models use their declared
+    /// `max_output`, bounded to half the context window so input keeps room (cut-off
+    /// recovery raises the budget per request when the free context allows). Other resource
+    /// tiers use their tier default, never above a declared `max_output`.
+    pub fn output_budget(&self) -> Option<usize> {
+        let resource = self.resource_tier();
+        if self.max_output == 0 {
+            return default_generation_params(resource).max_tokens;
+        }
+        if resource == ModelTier::Frontier {
+            let by_window = match self.max_context {
+                0 => self.max_output,
+                window => window / 2,
+            };
+            return Some(self.max_output.min(by_window));
+        }
+        default_generation_params(resource)
+            .max_tokens
+            .map(|t| t.min(self.max_output))
     }
 
     /// Lower the declared tier to `tier` (never raises). The edit format follows

@@ -18,6 +18,23 @@ pub struct ModelClassification {
     pub detected_context: Option<usize>, // Context window if known
 }
 
+/// Confidence below which a tier is a guess. The interactive session offers the tier
+/// picker for such models.
+pub const LOW_CONFIDENCE: f32 = 0.5;
+
+/// Confidence of a catalog tier backed by a coding rank (benchmark evidence).
+const RANKED_CONFIDENCE: f32 = 0.9;
+
+/// Confidence of a tier from price, window or id only (no benchmark evidence).
+const HEURISTIC_CONFIDENCE: f32 = 0.3;
+
+impl ModelClassification {
+    /// Whether the tier is a guess that the user should confirm or override.
+    pub fn is_low_confidence(&self) -> bool {
+        self.confidence < LOW_CONFIDENCE
+    }
+}
+
 /// Regex patterns for parameter count detection (e.g., "7b", "70B", "3.5b").
 static PARAM_REGEX: Lazy<Regex> =
     Lazy::new(|| Regex::new(r"(?i)(\d+(?:\.\d+)?)\s*[bB](?:[^a-z]|$)").unwrap());
@@ -33,10 +50,15 @@ static CONTEXT_REGEX: Lazy<Regex> =
 pub fn classify_model(name: &str) -> ModelClassification {
     // 1. Catalog: tier derived from capabilities (context, tools, price)
     if let Some(entry) = crate::model::catalog::lookup(name) {
+        let (confidence, basis) = if entry.coding_percentile.is_some() {
+            (RANKED_CONFIDENCE, "coding rank")
+        } else {
+            (HEURISTIC_CONFIDENCE, "price and window only")
+        };
         return ModelClassification {
             tier: entry.tier(),
-            confidence: 0.95,
-            reason: format!("Catalog match: {}", entry.id),
+            confidence,
+            reason: format!("Catalog match: {} ({basis})", entry.id),
             detected_params: None,
             detected_context: Some(entry.context),
         };
@@ -225,9 +247,10 @@ pub async fn discover_and_classify(model_name: &str, api_key: Option<&str>) -> M
         && let Some(models) = cache.get()
         && let Some(discovered) = models.iter().find(|m| m.id == model_name)
     {
+        // The listing carries no benchmarks, so its tier is a size/window heuristic.
         return ModelClassification {
             tier: discovered.tier,
-            confidence: 0.95,
+            confidence: HEURISTIC_CONFIDENCE,
             reason: format!("Found in OpenRouter cache: {}", discovered.name),
             detected_params: extract_params_from_discovered(discovered),
             detected_context: Some(discovered.context_length),
@@ -246,7 +269,7 @@ pub async fn discover_and_classify(model_name: &str, api_key: Option<&str>) -> M
                 if let Some(discovered) = models.iter().find(|m| m.id == model_name) {
                     return ModelClassification {
                         tier: discovered.tier,
-                        confidence: 0.95,
+                        confidence: HEURISTIC_CONFIDENCE,
                         reason: format!("Discovered from OpenRouter: {}", discovered.name),
                         detected_params: extract_params_from_discovered(discovered),
                         detected_context: Some(discovered.context_length),
@@ -284,13 +307,39 @@ mod tests {
     #[test]
     fn test_catalog_models_use_catalog_tier() {
         let result = classify_model("gpt-4o");
-        assert_eq!(result.tier, ModelTier::Frontier);
-        assert_eq!(result.confidence, 0.95);
         assert_eq!(result.detected_context, Some(128_000));
+        // Confidence follows the evidence behind the tier, not the match alone.
+        let ranked = crate::model::catalog::coding_percentile("gpt-4o").is_some();
+        let expected = if ranked {
+            RANKED_CONFIDENCE
+        } else {
+            HEURISTIC_CONFIDENCE
+        };
+        assert_eq!(result.confidence, expected);
+        assert_eq!(result.is_low_confidence(), !ranked);
 
-        // Cheap but large-window: price alone no longer forces Small.
+        // Cheap and large-window, but ranked near the bottom of the coding benchmarks: the
+        // rank decides, not the low price.
         let result = classify_model("openai/gpt-4o-mini");
-        assert_eq!(result.tier, ModelTier::Mid);
+        assert_eq!(result.tier, ModelTier::Small);
+    }
+
+    #[test]
+    fn ranked_tiers_are_confident_and_price_only_tiers_are_not() {
+        let ranked = ModelClassification {
+            tier: ModelTier::Frontier,
+            confidence: RANKED_CONFIDENCE,
+            reason: String::new(),
+            detected_params: None,
+            detected_context: None,
+        };
+        assert!(!ranked.is_low_confidence());
+        let guessed = ModelClassification {
+            confidence: HEURISTIC_CONFIDENCE,
+            ..ranked.clone()
+        };
+        assert!(guessed.is_low_confidence());
+        assert!(classify_model("some-ultra").is_low_confidence());
     }
 
     #[test]

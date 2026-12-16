@@ -9,14 +9,22 @@ mod rpc_ws;
 use crate::prelude::*;
 
 pub(crate) use acp::run_acp;
-#[cfg(feature = "rpc")]
-pub(crate) use headless::handle_headless_approvals;
 pub(crate) use headless::run_headless;
+#[cfg(feature = "rpc")]
+pub(crate) use headless::{handle_headless_approvals, log_events_until};
 pub(crate) use interactive::run_interactive;
 pub(crate) use rpc::run_rpc;
 pub(crate) use rpc_ws::run_rpc_ws;
 
 pub(crate) async fn run_with_prompt(cli: &Cli, prompt: Option<String>) -> anyhow::Result<()> {
+    // `--root` names the project: relative paths, `run` commands and their redirections
+    // resolve against it, so they match what the write confinement checks.
+    if let Some(root) = &cli.root {
+        let root = std::fs::canonicalize(root)
+            .with_context(|| format!("failed to resolve --root '{}'", root.display()))?;
+        std::env::set_current_dir(&root)
+            .with_context(|| format!("failed to enter --root '{}'", root.display()))?;
+    }
     let mut config =
         Config::load_raw(cli.root.as_deref()).context("failed to load configuration")?;
     if handle_untrusted_project(cli, &config) {
