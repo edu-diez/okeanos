@@ -27,7 +27,8 @@ struct ActiveSession {
     project_root: String,
     /// Current file size in bytes (tracked for size-based rotation).
     current_size: u64,
-    /// Segment index (0 = active, incremented on rotation).
+    /// Index of the most recent rotated segment (0 before the first rotation).
+    /// The active file itself is always segment 0 on disk.
     segment_index: u32,
 }
 
@@ -84,14 +85,13 @@ impl CompressionWorker {
     }
 
     async fn compress_eligible_segments(storage_root: &Path, config: &RotationSection) {
-        if !config.compress_after_rotation.unwrap_or(true) {
-            return;
+        if config.compress_after_rotation.unwrap_or(true) {
+            Self::compress_rotated_segments(storage_root, config).await;
         }
+        Self::cleanup_old_segments(storage_root, config).await;
+    }
 
-        let max_age_days = config.max_age_days.unwrap_or(30);
-        let min_age = Duration::from_secs(max_age_days * 24 * 60 * 60);
-        let min_size = 1_048_576; // 1 MB minimum size to compress
-
+    async fn compress_rotated_segments(storage_root: &Path, config: &RotationSection) {
         let entries = match fs::read_dir(storage_root) {
             Ok(e) => e,
             Err(_) => return,
@@ -104,38 +104,9 @@ impl CompressionWorker {
                 None => continue,
             };
 
-            // Skip active segment (no segment index suffix)
-            if filename.ends_with(".jsonl") && !filename.contains(".jsonl.") {
-                continue;
-            }
-
-            // Skip already compressed files
-            if filename.ends_with(".zst") || filename.ends_with(".gz") {
-                continue;
-            }
-
-            // Check if it's a rotated segment (session-id.N.jsonl)
+            // Only uncompressed rotated segments (session-id.N.jsonl). The active
+            // segment (session-id.jsonl) and .gz/.zst files never match.
             if !Self::is_rotated_segment(filename) {
-                continue;
-            }
-
-            // Check file metadata
-            let metadata = match fs::metadata(&path) {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-
-            let size = metadata.len();
-            if size < min_size {
-                continue;
-            }
-
-            let modified = match metadata.modified() {
-                Ok(t) => t,
-                Err(_) => continue,
-            };
-
-            if modified.elapsed().unwrap_or(Duration::MAX) < min_age {
                 continue;
             }
 
@@ -152,9 +123,6 @@ impl CompressionWorker {
                 }
             }
         }
-
-        // Cleanup old segments after compression
-        Self::cleanup_old_segments(storage_root, config).await;
     }
 
     fn is_rotated_segment(filename: &str) -> bool {
@@ -241,12 +209,7 @@ impl CompressionWorker {
                 None => continue,
             };
 
-            // Skip active segment
-            if filename.ends_with(".jsonl") && !filename.contains(".jsonl.") {
-                continue;
-            }
-
-            // Extract session ID and segment index
+            // Extract session ID and segment index; the active segment has none
             if let Some((session_id, segment_idx)) = Self::parse_segment_filename(filename)
                 && segment_idx >= 1
             {
@@ -563,18 +526,29 @@ impl SessionManager {
                 source,
             })?;
 
-        // Determine new segment index
-        let new_segment_index = session.segment_index + 1;
-
-        // Create new segment filename: session-{id}.N.jsonl
+        // Next free segment name: session-{id}.N.jsonl. A rename would replace an
+        // existing segment, so skip any index already on disk, compressed or not.
         let stem = session
             .path
             .file_stem()
             .unwrap()
             .to_string_lossy()
             .to_string();
-        let new_filename = format!("{}.{}.jsonl", stem, new_segment_index);
-        let new_path = session.path.with_file_name(new_filename);
+        let mut new_segment_index = session.segment_index + 1;
+        let new_path = loop {
+            let candidate = session
+                .path
+                .with_file_name(format!("{stem}.{new_segment_index}.jsonl"));
+            let taken = ["", ".gz", ".zst"].iter().any(|ext| {
+                let mut name = candidate.as_os_str().to_owned();
+                name.push(ext);
+                Path::new(&name).exists()
+            });
+            if !taken {
+                break candidate;
+            }
+            new_segment_index += 1;
+        };
 
         // Rename current file to segment file
         fs::rename(&session.path, &new_path).map_err(|source| SessionError::WriteLog {
@@ -646,7 +620,7 @@ impl SessionManager {
         session.path = session.path.clone(); // Same path (active segment)
         session.writer = writer;
         session.current_size = header_len;
-        session.segment_index = 0;
+        session.segment_index = new_segment_index;
         session.event_count = 0;
 
         self.current_session = Some(session);
@@ -859,7 +833,7 @@ impl SessionManager {
 
         for (segment_index, segment_path) in segments {
             let (seg_header, events, warnings) = self.load_segment(&segment_path, segment_index)?;
-            if header.is_none() {
+            if header.is_none() || segment_index == 0 {
                 header = Some(seg_header);
             }
             all_events.extend(events);
@@ -902,8 +876,8 @@ impl SessionManager {
             }
         }
 
-        // Sort by segment index (oldest first)
-        segments.sort_by_key(|(idx, _)| *idx);
+        // Oldest first: rotated segments by index, then the active segment (0).
+        segments.sort_by_key(|(idx, _)| if *idx == 0 { u32::MAX } else { *idx });
         Ok(segments)
     }
 
@@ -955,7 +929,9 @@ impl SessionManager {
         for (segment_index, path) in segments {
             let (seg_header, seg_entries, seg_warnings) =
                 self.load_segment_entries(&path, segment_index)?;
-            header.get_or_insert(seg_header);
+            if header.is_none() || segment_index == 0 {
+                header = Some(seg_header);
+            }
             entries.extend(seg_entries);
             warnings.extend(seg_warnings);
         }
@@ -1070,7 +1046,7 @@ impl SessionManager {
         &self.storage_root
     }
 
-    /// Manually trigger compression of eligible segments.
+    /// Run one compression and cleanup pass now, as the background worker does.
     pub async fn trigger_compression(&self) -> Result<(), SessionError> {
         if let Some(worker) = &self.compression_worker {
             let worker = worker.lock().await;
@@ -1078,7 +1054,6 @@ impl SessionManager {
             let config = worker.config.clone();
             drop(worker);
             CompressionWorker::compress_eligible_segments(&storage_root, &config).await;
-            CompressionWorker::cleanup_old_segments(&storage_root, &config).await;
         }
         Ok(())
     }
@@ -1326,10 +1301,100 @@ mod tests {
         // Trigger compression manually
         manager.trigger_compression().await.unwrap();
 
+        // A fresh, small rotated segment is compressed; the active one is not.
+        let segments = manager.find_session_segments(&session_id).unwrap();
+        let names: Vec<String> = segments
+            .iter()
+            .map(|(_, p)| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.contains(&format!("{session_id}.1.jsonl.gz")),
+            "{names:?}"
+        );
+        assert!(names.iter().all(|n| !n.ends_with(".1.jsonl")), "{names:?}");
+        assert!(
+            names
+                .iter()
+                .any(|n| n.ends_with(".jsonl") && !n.contains(".1.")),
+            "{names:?}"
+        );
+
         // Load session should work across compressed segments
         let (header, events, warnings) = manager.load_session(&session_id).unwrap();
         assert_eq!(header.id, session_id);
-        assert!(events.len() >= 3);
+        assert_eq!(
+            message_contents(&events),
+            ["Test message 0", "Test message 1", "Test message 2"]
+        );
         assert!(warnings.is_empty());
+    }
+
+    #[tokio::test]
+    async fn repeated_rotations_keep_every_segment_in_order() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let mut manager =
+            SessionManager::new_with_config(&root, Some(create_test_config())).unwrap();
+        let id = manager.start_session(&root, &root).unwrap();
+        for i in 0..3 {
+            manager
+                .log_event(user_message(format!("Message {i}")))
+                .unwrap();
+            manager.rotate().unwrap();
+            if i == 0 {
+                manager.trigger_compression().await.unwrap();
+            }
+        }
+        manager.log_event(user_message("Message 3".into())).unwrap();
+        manager.flush().unwrap();
+
+        let indices: Vec<u32> = manager
+            .find_session_segments(&id)
+            .unwrap()
+            .iter()
+            .map(|(i, _)| *i)
+            .collect();
+        assert_eq!(indices, [1, 2, 3, 0]);
+
+        let (header, events, warnings) = manager.load_session(&id).unwrap();
+        assert_eq!(header.segment_index, 0);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            message_contents(&events),
+            ["Message 0", "Message 1", "Message 2", "Message 3"]
+        );
+    }
+
+    #[tokio::test]
+    async fn cleanup_keeps_newest_rotated_segments_without_compression() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let mut config = create_test_config();
+        config.compress_after_rotation = Some(false);
+        config.keep_rotated_segments = Some(2);
+        let mut manager = SessionManager::new_with_config(&root, Some(config)).unwrap();
+        let id = manager.start_session(&root, &root).unwrap();
+        for i in 0..4 {
+            manager
+                .log_event(user_message(format!("Message {i}")))
+                .unwrap();
+            manager.rotate().unwrap();
+        }
+
+        manager.trigger_compression().await.unwrap();
+
+        let segments = manager.find_session_segments(&id).unwrap();
+        let mut rotated: Vec<u32> = segments
+            .iter()
+            .filter(|(i, _)| *i >= 1)
+            .map(|(i, _)| *i)
+            .collect();
+        rotated.sort_unstable();
+        assert_eq!(rotated, [3, 4]);
+        assert!(
+            segments
+                .iter()
+                .all(|(_, p)| p.extension().unwrap() == "jsonl")
+        );
     }
 }

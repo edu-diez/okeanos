@@ -78,7 +78,7 @@ Where okeanos is, how work is organized, and what is next. For the full release 
 | 0.46.0 | — | TUI readability, responsive layout, and provider setup improvements; clearer `run` argument guidance |
 | 0.48.0 | M55 | Proactive clarification: model detects ambiguity and uses `ask` tool before acting (system prompt guidance, ambiguity heuristics, calibration to avoid over-asking, integration tests) |
 | 0.49.0 | M56 | Data-driven model tiers from coding benchmarks; frontier output budget and prompt; mid prompt tightened; refused calls not re-asked; `--root` working directory and shell-redirect checks; RPC/ACP exit fixes; frontier eval suite |
-| 0.50.0 | — | Dependency cleanup: unused and C crates removed (gix, zstd), gzip session segments with legacy zstd reading, reqwest 0.13 on the OS certificate verifier, ratatui 0.30, cargo-deny in CI |
+| 0.50.0 | — | Dependency cleanup: unused and C crates removed (gix, zstd), gzip session segments with legacy zstd reading, reqwest 0.13 on the OS certificate verifier, ratatui 0.30, chrono replaced by jiff, cargo-deny in CI; session rotation no longer overwrites segments and compression runs |
 
 ## Next
 

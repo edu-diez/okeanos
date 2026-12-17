@@ -687,7 +687,7 @@ pub struct RotationSection {
     pub rotate_on_compaction: Option<bool>,
     /// Maximum file size in MB before forced rotation (default: 50)
     pub max_file_size_mb: Option<u64>,
-    /// Compress rotated segments (default: true)
+    /// Compress rotated segments on the next background pass (default: true)
     pub compress_after_rotation: Option<bool>,
     /// Compression algorithm: "gzip" (default). "zstd" is deprecated and
     /// writes gzip; existing `.zst` segments are still read.

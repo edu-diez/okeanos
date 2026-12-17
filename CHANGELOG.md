@@ -16,6 +16,10 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 ### Removed
 - Unused dependencies and the no-op `simd-json` and `mock-provider` Cargo features.
 
+### Fixed
+- Session-log rotation no longer loses history: every rotation after the first renamed the active log onto `.1.jsonl`, replacing the previous rotated segment. Segments are now numbered `.1`, `.2`, `.3`… and `--resume` replays them oldest first, with the active segment last (before, its events came first).
+- Rotated segments are compressed on the next background pass. Before, the worker skipped every rotated segment and also waited until it was `max_age_days` old and at least 1 MB, so nothing was compressed. Cleanup (`keep_rotated_segments`, `max_age_days`) now also covers uncompressed segments and runs when `compress_after_rotation = false`.
+
 ## [0.49.0]
 
 ### Added
