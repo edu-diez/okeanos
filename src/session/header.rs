@@ -68,7 +68,7 @@ pub struct SessionHeader {
     /// Previous segment filename (for segment chain).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_segment: Option<String>,
-    /// Whether this segment is compressed (zstd/gzip).
+    /// Whether this segment is compressed (gzip).
     #[serde(default)]
     pub is_compressed: bool,
 }

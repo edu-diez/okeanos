@@ -954,17 +954,13 @@ impl SessionManager {
             let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("");
             match extension {
                 "zst" => {
-                    let mut decoder = ruzstd::decoding::StreamingDecoder::new(&compressed_data[..])
-                        .map_err(|e| SessionError::Decompression {
-                            message: format!("zstd decoder creation failed: {e}"),
-                        })?;
-                    let mut decompressed = Vec::new();
-                    std::io::copy(&mut decoder, &mut decompressed).map_err(|e| {
-                        SessionError::Decompression {
-                            message: format!("zstd decompression failed: {e}"),
-                        }
-                    })?;
-                    decompressed
+                    return Err(SessionError::Decompression {
+                        message: format!(
+                            "{} is zstd-compressed, which okeanos no longer reads; \
+                             decompress it with `zstd -d` and rename the result to drop the .zst suffix",
+                            path.display()
+                        ),
+                    });
                 }
                 "gz" => {
                     use flate2::read::GzDecoder;
@@ -1108,30 +1104,21 @@ mod tests {
             .collect()
     }
 
-    /// Segment written by the former C zstd encoder (level 3, long-distance
-    /// matching, windowLog 25).
-    const LEGACY_ZSTD_SESSION: &str = "session-1a27cf6f055-41649672";
-    const LEGACY_ZSTD_SEGMENT: &[u8] =
-        include_bytes!("testdata/session-1a27cf6f055-41649672.1.jsonl.zst");
-
     #[test]
-    fn legacy_zstd_segment_still_loads() {
+    fn a_zstd_segment_is_reported_not_skipped() {
         let dir = tempdir().unwrap();
         let manager = SessionManager::new(dir.path()).unwrap();
+        let id = "session-legacy-1";
         fs::write(
-            manager
-                .storage_root()
-                .join(format!("{LEGACY_ZSTD_SESSION}.1.jsonl.zst")),
-            LEGACY_ZSTD_SEGMENT,
+            manager.storage_root().join(format!("{id}.1.jsonl.zst")),
+            b"not read",
         )
         .unwrap();
 
-        let (header, events, warnings) = manager.load_session(LEGACY_ZSTD_SESSION).unwrap();
-        assert_eq!(header.id, LEGACY_ZSTD_SESSION);
-        assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
-        assert_eq!(
-            message_contents(&events),
-            ["Legacy message 0", "Legacy message 1", "Legacy message 2"]
+        let err = manager.load_session(id).unwrap_err().to_string();
+        assert!(
+            err.contains("zstd-compressed") && err.contains("zstd -d"),
+            "{err}"
         );
     }
 

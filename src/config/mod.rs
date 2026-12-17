@@ -690,7 +690,7 @@ pub struct RotationSection {
     /// Compress rotated segments on the next background pass (default: true)
     pub compress_after_rotation: Option<bool>,
     /// Compression algorithm: "gzip" (default). "zstd" is deprecated and
-    /// writes gzip; existing `.zst` segments are still read.
+    /// writes gzip.
     pub compression: Option<String>,
     /// Deprecated and ignored (zstd compression was removed).
     pub zstd_level: Option<i32>,
@@ -710,7 +710,7 @@ impl RotationSection {
         let mut warnings = Vec::new();
         if self.compression.as_deref() == Some("zstd") {
             warnings.push(
-                "rotation.compression = \"zstd\" is deprecated; rotated segments are written as gzip. Existing .zst segments are still read. Set rotation.compression = \"gzip\" to silence this warning.".to_string(),
+                "rotation.compression = \"zstd\" is deprecated; rotated segments are written as gzip. Set rotation.compression = \"gzip\" to silence this warning.".to_string(),
             );
         }
         if self.zstd_level.is_some() {

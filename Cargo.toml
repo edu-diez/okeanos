@@ -41,8 +41,6 @@ bytes = "1"
 uuid = { version = "1.8", features = ["v4", "serde"] }
 async-stream = "0.3"
 flate2 = "1.0"
-ruzstd = "0.9"
-
 # Optional dependencies (feature-flagged)
 ratatui = { version = "0.30", optional = true, default-features = false, features = ["crossterm_0_29", "layout-cache", "underline-color"] }
 crossterm = { version = "0.29", optional = true }

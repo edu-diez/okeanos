@@ -50,7 +50,7 @@ deny = [
     { crate = "aws-lc-sys", reason = "C crypto; TLS uses the ring provider" },
     { crate = "git2", reason = "git access runs the git CLI" },
     { crate = "libgit2-sys", reason = "git access runs the git CLI" },
-    { crate = "zstd-sys", reason = "session logs use gzip; legacy .zst is read with ruzstd" },
+    { crate = "zstd-sys", reason = "session logs use gzip; zstd is not used" },
     { crate = "libz-sys", reason = "flate2 uses the pure-Rust miniz_oxide backend" },
 ]
 # Known duplicates, each held back by an upstream crate. Remove an entry once its
