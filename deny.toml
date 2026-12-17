@@ -15,11 +15,7 @@ all-features = true
 
 [advisories]
 yanked = "deny"
-ignore = [
-    # Unmaintained, not vulnerable. rmcp, oauth2 and schemars depend on it too, so
-    # dropping okeanos's own use would not remove it; revisit when they move off it.
-    { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained; still required by rmcp, oauth2 and schemars" },
-]
+ignore = []
 
 [licenses]
 # okeanos is AGPL-3.0-or-later; every dependency licence must be compatible with it.

@@ -32,9 +32,9 @@ pub(crate) async fn cmd_sessions(cli: &Cli) -> anyhow::Result<()> {
     println!("{}", "-".repeat(110));
 
     for session in sessions {
-        let started = chrono::DateTime::from_timestamp_millis(session.started_at as i64)
-            .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
-            .unwrap_or_else(|| "unknown".to_string());
+        let started = jiff::Timestamp::from_millisecond(session.started_at as i64)
+            .map(|ts| ts.strftime("%Y-%m-%d %H:%M:%S").to_string())
+            .unwrap_or_else(|_| "unknown".to_string());
         let project = session
             .project_root
             .split('/')

@@ -1,8 +1,8 @@
 //! Local model cache with TTL-based expiration.
 
 use crate::model::discovery::DiscoveredModel;
-use chrono::{DateTime, Duration, Utc};
 use dirs;
+use jiff::{SignedDuration, Timestamp};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -31,14 +31,14 @@ pub enum CacheError {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachedModelEntry {
     model: DiscoveredModel,
-    cached_at: DateTime<Utc>,
+    cached_at: Timestamp,
 }
 
 /// Cache payload structure.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CachePayload {
     models: HashMap<String, CachedModelEntry>,
-    fetched_at: DateTime<Utc>,
+    fetched_at: Timestamp,
 }
 
 /// Model cache with TTL-based expiration.
@@ -75,8 +75,8 @@ impl ModelCache {
     /// Check if cache exists and is fresh.
     pub fn is_fresh(&self) -> bool {
         if let Ok(payload) = self.load_payload() {
-            let age = Utc::now() - payload.fetched_at;
-            age < Duration::hours(self.ttl_hours)
+            let age = Timestamp::now().duration_since(payload.fetched_at);
+            age < SignedDuration::from_hours(self.ttl_hours)
         } else {
             false
         }
@@ -105,7 +105,7 @@ impl ModelCache {
     /// Set models in cache with current timestamp.
     pub fn set(&self, models: Vec<DiscoveredModel>) -> Result<(), CacheError> {
         let mut entries = HashMap::new();
-        let now = Utc::now();
+        let now = Timestamp::now();
 
         for model in models {
             entries.insert(
@@ -150,9 +150,9 @@ impl ModelCache {
     }
 
     /// Get cache stats (model count, age).
-    pub fn stats(&self) -> Option<(usize, Duration)> {
+    pub fn stats(&self) -> Option<(usize, SignedDuration)> {
         let payload = self.load_payload().ok()?;
-        let age = Utc::now() - payload.fetched_at;
+        let age = Timestamp::now().duration_since(payload.fetched_at);
         Some((payload.models.len(), age))
     }
 }
@@ -306,6 +306,24 @@ mod tests {
 
         let stats = cache.stats().unwrap();
         assert_eq!(stats.0, 1);
-        assert!(stats.1 < Duration::seconds(1));
+        assert!(stats.1 < SignedDuration::from_secs(1));
+    }
+
+    #[test]
+    fn reads_a_cache_written_with_chrono_timestamps() {
+        let dir = tempdir().unwrap();
+        let cache = ModelCache {
+            cache_dir: dir.path().to_path_buf(),
+            ttl_hours: 24,
+        };
+        let fresh = Timestamp::now().strftime("%Y-%m-%dT%H:%M:%S%.6fZ");
+        let model = serde_json::to_value(create_test_model("m", ModelTier::Mid)).unwrap();
+        let json = serde_json::json!({
+            "models": { "m": { "model": model, "cached_at": "2026-12-01T10:00:00.123456789Z" } },
+            "fetched_at": fresh.to_string(),
+        });
+        fs::write(cache.cache_file(), json.to_string()).unwrap();
+
+        assert_eq!(cache.get().unwrap()[0].id, "m");
     }
 }
