@@ -6,6 +6,20 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 
 ## [Unreleased]
 
+## [0.50.0]
+
+### Changed
+- Building from source needs Rust 1.91 or newer (now declared as `rust-version`). A build with all features compiles about 395 crates instead of 530, with half as many duplicate versions; `cargo deny check` in CI keeps C crates, incompatible licences and non-crates.io sources out of the tree.
+- Rotated session-log segments are compressed as gzip (`.jsonl.gz`). zstd compression is removed because it linked C code; `rotation.compression = "zstd"`, `rotation.zstd_level` and `rotation.zstd_long_distance_matching` are still accepted but deprecated, log a warning at startup, and write gzip. A `.jsonl.zst` segment is no longer read: `--resume` stops with an error that says how to decompress it. No earlier release compressed rotated segments (see Fixed), so none should exist.
+- HTTPS certificates are verified by the operating system's verifier on Windows and macOS (the same trust store and enterprise CAs as the browser), and against the system store plus Mozilla's bundled roots on Linux. Before, okeanos checked the system and bundled root lists itself. Model providers, `web_fetch`, the model catalog and MCP servers now share one HTTP stack (reqwest 0.13).
+
+### Removed
+- Unused dependencies and the no-op `simd-json` and `mock-provider` Cargo features.
+
+### Fixed
+- Session-log rotation no longer loses history: every rotation after the first renamed the active log onto `.1.jsonl`, replacing the previous rotated segment. Segments are now numbered `.1`, `.2`, `.3`… and `--resume` replays them oldest first, with the active segment last (before, its events came first).
+- Rotated segments are compressed on the next background pass. Before, the worker skipped every rotated segment and also waited until it was `max_age_days` old and at least 1 MB, so nothing was compressed. Cleanup (`keep_rotated_segments`, `max_age_days`) now also covers uncompressed segments and runs when `compress_after_rotation = false`.
+
 ## [0.49.0]
 
 ### Added

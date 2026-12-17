@@ -817,7 +817,7 @@ mod tests {
 
     #[test]
     fn test_openrouter_model_new() {
-        let client = reqwest::Client::new();
+        let client = crate::model::http::test_client();
         let model = OpenRouterModel::new(
             client,
             "https://openrouter.ai/api/v1",
@@ -987,7 +987,7 @@ mod tests {
 
     #[test]
     fn test_estimate_cost_with_pricing() {
-        let client = reqwest::Client::new();
+        let client = crate::model::http::test_client();
         let pricing = Some(ModelPricing {
             input_per_million: 2.50,
             output_per_million: 10.00,
@@ -1013,7 +1013,7 @@ mod tests {
 
     #[test]
     fn test_estimate_cost_without_pricing() {
-        let client = reqwest::Client::new();
+        let client = crate::model::http::test_client();
         let model = OpenRouterModel::new(
             client,
             "https://openrouter.ai/api/v1",
@@ -1033,7 +1033,7 @@ mod tests {
 
     #[test]
     fn test_build_request_without_tools() {
-        let client = reqwest::Client::new();
+        let client = crate::model::http::test_client();
         let model = OpenRouterModel::new(
             client,
             "https://openrouter.ai/api/v1",
@@ -1065,7 +1065,7 @@ mod tests {
 
     #[test]
     fn test_build_request_with_tools() {
-        let client = reqwest::Client::new();
+        let client = crate::model::http::test_client();
         let model = OpenRouterModel::new(
             client,
             "https://openrouter.ai/api/v1",
@@ -1097,7 +1097,7 @@ mod tests {
         let mut caps = test_capabilities();
         caps.thinking = true;
         let model = OpenRouterModel::new(
-            reqwest::Client::new(),
+            crate::model::http::test_client(),
             "https://openrouter.ai/api/v1",
             "key",
             "deepseek/deepseek-r1",
@@ -1130,7 +1130,7 @@ mod tests {
             ..Default::default()
         };
         let generic = OpenRouterModel::new(
-            reqwest::Client::new(),
+            crate::model::http::test_client(),
             "https://gateway.test/v1",
             "key",
             "m",
@@ -1143,7 +1143,7 @@ mod tests {
         );
 
         let templated = OpenRouterModel::new(
-            reqwest::Client::new(),
+            crate::model::http::test_client(),
             "https://gateway.test/v1",
             "key",
             "m",
@@ -1161,7 +1161,7 @@ mod tests {
 
     #[test]
     fn test_from_discovered() {
-        let client = reqwest::Client::new();
+        let client = crate::model::http::test_client();
         let discovered = crate::model::discovery::DiscoveredModel {
             id: "openrouter/gpt-4o".to_string(),
             name: "GPT-4o".to_string(),

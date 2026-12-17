@@ -20,10 +20,9 @@ use crate::ui::layout::LayoutRects;
 
 pub use crate::ui::theme::{Theme, ThemeManager, ThemeVariant};
 use anyhow::Result;
-use atty;
 use crossterm::event::{self, Event as CrosstermEvent, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::{Terminal, backend::CrosstermBackend};
-use std::io;
+use std::io::{self, IsTerminal};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
@@ -142,7 +141,7 @@ impl TerminalApp {
 
         // Enable raw mode and alternate screen
         // Check if stdout is a TTY first for better error message
-        if !atty::is(atty::Stream::Stdout) {
+        if !io::stdout().is_terminal() {
             return Err(anyhow::anyhow!(
                 "stdout is not a TTY (is it redirected?). Interactive TUI requires a real terminal."
             ));

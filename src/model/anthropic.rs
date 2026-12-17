@@ -1215,7 +1215,7 @@ mod tests {
     #[test]
     fn test_request_body_marks_cache_breakpoints() {
         let model = AnthropicModel::new(
-            reqwest::Client::new(),
+            crate::model::http::test_client(),
             "https://api.anthropic.com",
             "k",
             "claude",
@@ -1246,7 +1246,7 @@ mod tests {
     #[test]
     fn test_compaction_body_and_summary_parsing() {
         let model = AnthropicModel::new(
-            reqwest::Client::new(),
+            crate::model::http::test_client(),
             "https://api.anthropic.com",
             "k",
             "claude",
@@ -1307,7 +1307,7 @@ mod tests {
 
     #[test]
     fn test_anthropic_model_new() {
-        let client = reqwest::Client::new();
+        let client = crate::model::http::test_client();
         let model = AnthropicModel::new(
             client,
             "https://api.anthropic.com",
@@ -1460,7 +1460,7 @@ mod tests {
 
     #[test]
     fn test_estimate_cost_with_pricing() {
-        let client = reqwest::Client::new();
+        let client = crate::model::http::test_client();
         let pricing = Some(ModelPricing {
             input_per_million: 3.00,
             output_per_million: 15.00,
@@ -1486,7 +1486,7 @@ mod tests {
 
     #[test]
     fn test_estimate_cost_without_pricing() {
-        let client = reqwest::Client::new();
+        let client = crate::model::http::test_client();
         let model = AnthropicModel::new(
             client,
             "https://api.anthropic.com",
@@ -1707,7 +1707,7 @@ mod tests {
     #[test]
     fn test_thinking_request_constraints_and_auth() {
         let model = AnthropicModel::new(
-            reqwest::Client::new(),
+            crate::model::http::test_client(),
             DEFAULT_BASE_URL,
             "k",
             "claude",

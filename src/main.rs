@@ -18,6 +18,9 @@ async fn main() -> anyhow::Result<()> {
 async fn real_main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
+    // Before any HTTP client exists, including the OTLP exporter's.
+    okeanos::model::http::ensure_crypto_provider();
+
     // Initialize tracing based on verbosity
     init_tracing(&cli)?;
 

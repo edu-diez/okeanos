@@ -1,7 +1,7 @@
-//! Git snapshots using gix (pure Rust).
+//! Git snapshots using the `git` CLI.
 //!
-//! Provides snapshot functionality using the gix crate for pure-Rust
-//! git operations without shelling out to the git CLI. No C dependencies.
+//! Snapshot operations run `git` as a child process, so no git library
+//! (and no C dependency) is linked.
 
 use crate::events::Event;
 use std::path::{Path, PathBuf};

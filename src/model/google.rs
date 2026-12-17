@@ -1093,7 +1093,7 @@ mod tests {
 
     #[test]
     fn test_google_model_new() {
-        let client = reqwest::Client::new();
+        let client = crate::model::http::test_client();
         let model = GoogleModel::new(
             client,
             "https://generativelanguage.googleapis.com",
@@ -1229,7 +1229,7 @@ mod tests {
 
     #[test]
     fn test_estimate_cost_with_pricing() {
-        let client = reqwest::Client::new();
+        let client = crate::model::http::test_client();
         let pricing = Some(ModelPricing {
             input_per_million: 1.25,
             output_per_million: 5.00,
@@ -1255,7 +1255,7 @@ mod tests {
 
     #[test]
     fn test_estimate_cost_without_pricing() {
-        let client = reqwest::Client::new();
+        let client = crate::model::http::test_client();
         let model = GoogleModel::new(
             client,
             "https://generativelanguage.googleapis.com",
@@ -1470,7 +1470,7 @@ mod tests {
         let mut caps = test_capabilities();
         caps.thinking = true;
         let model = GoogleModel::new(
-            reqwest::Client::new(),
+            crate::model::http::test_client(),
             DEFAULT_BASE_URL,
             "k",
             "gemini-2.5-pro",

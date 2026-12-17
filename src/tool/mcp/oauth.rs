@@ -216,8 +216,7 @@ pub async fn login(cfg: &McpServerConfig, announce: impl FnOnce(&str)) -> Result
     let path = store_path(cfg)
         .ok_or_else(|| McpError::AuthFailed("no user data directory available".to_string()))?;
 
-    // rmcp's reqwest has no bundled TLS provider.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::model::http::ensure_crypto_provider();
 
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
     let redirect = format!(

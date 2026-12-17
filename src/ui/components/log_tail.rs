@@ -82,7 +82,7 @@ impl LogTailPanel {
     fn add_log(&mut self, log: Log) {
         let entry = LogEntry {
             log,
-            time: chrono::Local::now().format("%H:%M:%S").to_string(),
+            time: jiff::ZonedDateTime::now().strftime("%H:%M:%S").to_string(),
         };
 
         self.logs.push_back(entry);
@@ -237,7 +237,7 @@ impl LogTailPanel {
             .highlight_symbol("► ")
             .highlight_spacing(ratatui::widgets::HighlightSpacing::Always);
 
-        let mut state = self.list_state.clone();
+        let mut state = self.list_state;
         ratatui::widgets::StatefulWidget::render(list, area, buf, &mut state);
         self.hits.record(content, state.offset(), heights);
         self.list_state = state;

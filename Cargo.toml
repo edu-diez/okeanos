@@ -2,9 +2,9 @@
 name = "okeanos"
 description = "Autonomous coding agent harness"
 license = "AGPL-3.0-or-later"
-version = "0.49.0"
+version = "0.50.0"
 edition = "2024"
-resolver = "2"
+rust-version = "1.91"
 
 [[bin]]
 name = "okeanos"
@@ -16,12 +16,13 @@ required-features = ["config-file"]
 clap = { version = "4.5", features = ["derive"] }
 clap_complete = "4.5"
 tokio = { version = "1.43", features = ["rt", "macros", "time", "signal", "process", "io-std", "io-util", "sync", "net"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "rustls-tls-native-roots", "json", "stream", "socks"] }
-thiserror = "1.0"
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "json", "query", "stream", "socks"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+thiserror = "2.0"
 anyhow = "1.0"
 serde_json = "1.0"
 serde = { version = "1.0", features = ["derive"] }
-toml = { version = "0.8", optional = true }
+toml = { version = "1", optional = true }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
 opentelemetry = { version = "0.33", optional = true }
@@ -32,45 +33,35 @@ async-trait = "0.1"
 futures = "0.3"
 regex = "1.10"
 ignore = "0.4"
-once_cell = "1.19"
-dirs = "5.0"
+dirs = "6.0"
 shellexpand = "3.0"
-chrono = { version = "0.4", features = ["serde"] }
-rand = "0.8"
+jiff = { version = "1", features = ["serde"] }
+getrandom = "0.4"
 bytes = "1"
 uuid = { version = "1.8", features = ["v4", "serde"] }
-atty = "0.2"
 async-stream = "0.3"
-zstd = "0.13"
-fd-lock = "3.0"
 flate2 = "1.0"
-gix = { version = "0.71", features = ["dirwalk", "gix-worktree-stream"] }
-
-
-
 # Optional dependencies (feature-flagged)
-ratatui = { version = "0.28", optional = true }
-crossterm = { version = "0.28", optional = true }
-tempfile = { version = "3.15", optional = true }
-jsonrpsee = { version = "0.24", optional = true, features = ["ws-client", "http-client", "server"] }
-futures-util = { version = "0.3", optional = true }
-http = { version = "1.2", optional = true }
-rmcp = { version = "3.11", optional = true, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest-tls-no-provider", "schemars", "auth"] }
-reqwest13 = { package = "reqwest", version = "0.13", optional = true, default-features = false }
-rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std"] }
-pulldown-cmark = { version = "0.12", optional = true }
-syntect = { version = "5.0", optional = true, default-features = false, features = ["default-fancy"] }
+ratatui = { version = "0.30", optional = true, default-features = false, features = ["crossterm_0_29", "layout-cache", "underline-color"] }
+crossterm = { version = "0.29", optional = true }
+jsonrpsee = { version = "0.26", optional = true, features = ["server"] }
+rmcp = { version = "3.15", optional = true, features = ["client", "transport-child-process", "transport-streamable-http-client-reqwest", "reqwest-tls-no-provider", "schemars", "auth"] }
+pulldown-cmark = { version = "0.12", optional = true, default-features = false }
+syntect = { version = "5.0", optional = true, default-features = false, features = ["parsing", "default-syntaxes", "default-themes", "regex-fancy"] }
 sha2 = "0.11.2"
 arboard = { version = "3.7.0", default-features = false, features = ["image-data"], optional = true }
 base64 = { version = "0.23", optional = true }
-unicode-width = { version = "0.1", optional = true }
+unicode-width = { version = "0.2", optional = true }
 similar = "3.2.1"
 
 [target.'cfg(unix)'.dependencies]
-nix = { version = "0.28", features = ["signal", "process"] }
+nix = { version = "0.32", features = ["signal", "process"] }
+
+[target.'cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))'.dependencies]
+webpki-root-certs = "1"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_IO", "Win32_System_JobObjects", "Win32_System_Threading"] }
 
 [dev-dependencies]
 tempfile = "3.15"
@@ -79,11 +70,9 @@ tempfile = "3.15"
 default = ["tui", "config-file", "markdown"]
 tui = ["ratatui", "crossterm", "arboard", "unicode-width", "toml", "base64"] # toml: theme files
 config-file = ["toml"]
-rpc = ["jsonrpsee", "http", "futures-util"]
-mcp = ["rmcp", "rustls", "reqwest13"]
-mock-provider = []
+rpc = ["jsonrpsee"]
+mcp = ["rmcp"]
 otel = ["opentelemetry", "opentelemetry_sdk", "opentelemetry-otlp", "tracing-opentelemetry"]
-simd-json = []
 markdown = ["pulldown-cmark", "syntect", "tui"]
 
 [workspace]

@@ -68,7 +68,7 @@ pub struct SessionHeader {
     /// Previous segment filename (for segment chain).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_segment: Option<String>,
-    /// Whether this segment is compressed (zstd/gzip).
+    /// Whether this segment is compressed (gzip).
     #[serde(default)]
     pub is_compressed: bool,
 }
@@ -100,7 +100,7 @@ pub fn generate_session_id() -> String {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis();
-    let random: u32 = rand::random();
+    let random = getrandom::u32().unwrap_or_else(|_| std::process::id());
     format!("session-{:x}-{:x}", timestamp, random)
 }
 

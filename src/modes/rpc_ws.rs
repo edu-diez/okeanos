@@ -888,8 +888,7 @@ pub(crate) async fn run_rpc_ws(
     // Build and start JSON-RPC server over WebSocket with custom config
     let ws_addr = cli.rpc_ws.as_deref().unwrap_or("127.0.0.1:0");
 
-    // Build server using ServerBuilder methods directly
-    let mut server_builder = ServerBuilder::default()
+    let mut server_config = ServerConfig::builder()
         .ws_only()
         .max_connections(100)
         .max_subscriptions_per_connection(1024)
@@ -901,12 +900,12 @@ pub(crate) async fn run_rpc_ws(
             .ping_interval(Duration::from_secs(cli.ws_ping_interval_sec))
             .inactive_limit(Duration::from_secs(cli.ws_inactive_timeout_sec))
             .max_failures(cli.ws_ping_max_failures as usize);
-        server_builder = server_builder.enable_ws_ping(ping_config);
+        server_config = server_config.enable_ws_ping(ping_config);
     } else {
-        server_builder = server_builder.disable_ws_ping();
+        server_config = server_config.disable_ws_ping();
     }
 
-    let server = server_builder
+    let server = ServerBuilder::with_config(server_config.build())
         .build(ws_addr)
         .await
         .context("failed to build WebSocket RPC server")?;

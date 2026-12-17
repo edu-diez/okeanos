@@ -12,8 +12,8 @@ Rules for AI-assisted work on okeanos. Read [docs/architecture.md](docs/architec
 ## Code standards
 
 - **Rust 2024 edition.**
-- **Dependencies:** the harness `lib` never depends on `ui`, `headless` or `cli`. No C dependencies in the primary tree (no `git2`, OpenSSL, tree-sitter); `reqwest` uses rustls and git access uses `gix`. Keep the tree pure Rust so musl static builds work. Update the dependency rules in architecture.md when adding a dependency.
-- **Feature flags:** `tui` and `config-file` (default); `rpc`, `mcp`, `otel`, `markdown`, `simd-json`; `mock-provider` is test-only.
+- **Dependencies:** the harness `lib` never depends on `ui`, `headless` or `cli`. No C dependencies in the primary tree (no `git2`, OpenSSL, tree-sitter); `reqwest` uses rustls and git access runs the `git` CLI (no git library is linked). Keep the tree pure Rust so musl static builds work. Update the dependency rules in architecture.md when adding a dependency.
+- **Feature flags:** `tui`, `config-file` and `markdown` (default); `rpc`, `mcp`, `otel`.
 - **Errors:** `thiserror` for library error types; `anyhow` with `.context()` in the binary and ReAct loop. Errors must be clear and actionable; never truncate silently, especially at the context cap.
 - **Types over strings:** `Model`, `Tool`, `Policy` and `ApprovalDecision` are traits or enums. Use the mock provider in tests; unit tests never touch the network.
 - **Secrets:** never put API keys in committed config. Use `{env:VAR}` or `{file:path}`. Config loading fails closed when a required secret is missing.

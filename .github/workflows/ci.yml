@@ -33,6 +33,25 @@ jobs:
       - name: Run clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
 
+  # Policy in deny.toml. New RustSec advisories appear without any change here, so that
+  # job reports but does not block; bans (C crates), licences and sources do.
+  deny:
+    name: cargo-deny (${{ matrix.checks }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        checks:
+          - advisories
+          - bans licenses sources
+    continue-on-error: ${{ matrix.checks == 'advisories' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command: check ${{ matrix.checks }}
+
   test:
     name: Test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -117,7 +136,7 @@ jobs:
 
   build-matrix:
     name: Build ${{ matrix.os }} (${{ matrix.target }})
-    needs: [check, test]
+    needs: [check, deny, test]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false

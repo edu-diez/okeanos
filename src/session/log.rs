@@ -27,7 +27,8 @@ struct ActiveSession {
     project_root: String,
     /// Current file size in bytes (tracked for size-based rotation).
     current_size: u64,
-    /// Segment index (0 = active, incremented on rotation).
+    /// Index of the most recent rotated segment (0 before the first rotation).
+    /// The active file itself is always segment 0 on disk.
     segment_index: u32,
 }
 
@@ -84,14 +85,13 @@ impl CompressionWorker {
     }
 
     async fn compress_eligible_segments(storage_root: &Path, config: &RotationSection) {
-        if !config.compress_after_rotation.unwrap_or(true) {
-            return;
+        if config.compress_after_rotation.unwrap_or(true) {
+            Self::compress_rotated_segments(storage_root, config).await;
         }
+        Self::cleanup_old_segments(storage_root, config).await;
+    }
 
-        let max_age_days = config.max_age_days.unwrap_or(30);
-        let min_age = Duration::from_secs(max_age_days * 24 * 60 * 60);
-        let min_size = 1_048_576; // 1 MB minimum size to compress
-
+    async fn compress_rotated_segments(storage_root: &Path, config: &RotationSection) {
         let entries = match fs::read_dir(storage_root) {
             Ok(e) => e,
             Err(_) => return,
@@ -104,59 +104,25 @@ impl CompressionWorker {
                 None => continue,
             };
 
-            // Skip active segment (no segment index suffix)
-            if filename.ends_with(".jsonl") && !filename.contains(".jsonl.") {
-                continue;
-            }
-
-            // Skip already compressed files
-            if filename.ends_with(".zst") || filename.ends_with(".gz") {
-                continue;
-            }
-
-            // Check if it's a rotated segment (session-id.N.jsonl)
+            // Only uncompressed rotated segments (session-id.N.jsonl). The active
+            // segment (session-id.jsonl) and .gz/.zst files never match.
             if !Self::is_rotated_segment(filename) {
-                continue;
-            }
-
-            // Check file metadata
-            let metadata = match fs::metadata(&path) {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-
-            let size = metadata.len();
-            if size < min_size {
-                continue;
-            }
-
-            let modified = match metadata.modified() {
-                Ok(t) => t,
-                Err(_) => continue,
-            };
-
-            if modified.elapsed().unwrap_or(Duration::MAX) < min_age {
                 continue;
             }
 
             // Try to acquire exclusive lock to prevent concurrent access
             if let Ok(file) = File::open(&path) {
-                use fd_lock::RwLock;
-                let mut lock = RwLock::new(file);
-                if lock.try_write().is_err() {
+                if file.try_lock().is_err() {
                     // File is locked by another process (active writer), skip
                     continue;
                 }
                 // We have the lock, compress now
-                drop(lock);
+                drop(file);
                 if let Err(e) = Self::compress_segment(&path, config).await {
                     eprintln!("Failed to compress segment {}: {}", path.display(), e);
                 }
             }
         }
-
-        // Cleanup old segments after compression
-        Self::cleanup_old_segments(storage_root, config).await;
     }
 
     fn is_rotated_segment(filename: &str) -> bool {
@@ -181,62 +147,30 @@ impl CompressionWorker {
             source,
         })?;
 
-        let compression = config.compression.as_deref().unwrap_or("zstd");
-        let compressed_data = match compression {
-            "zstd" => {
-                let level = config.zstd_level.unwrap_or(3);
-                let mut encoder = zstd::stream::Encoder::new(Vec::new(), level).map_err(|e| {
-                    SessionError::Compression {
-                        message: format!("zstd encoder creation failed: {e}"),
-                    }
+        // New segments are always gzip; "zstd" is a deprecated alias (see
+        // `RotationSection::deprecation_warnings`). Existing `.zst` segments
+        // remain readable.
+        let compression = config.compression.as_deref().unwrap_or("gzip");
+        if !matches!(compression, "gzip" | "zstd") {
+            return Err(SessionError::Compression {
+                message: format!("unknown compression algorithm: {compression}"),
+            });
+        }
+        let compressed_data = {
+            use flate2::Compression;
+            use flate2::write::GzEncoder;
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+            encoder
+                .write_all(&data)
+                .map_err(|e| SessionError::Compression {
+                    message: format!("gzip write failed: {e}"),
                 })?;
-                if config.zstd_long_distance_matching.unwrap_or(true) {
-                    encoder.long_distance_matching(true).map_err(|e| {
-                        SessionError::Compression {
-                            message: format!("zstd long distance matching failed: {e}"),
-                        }
-                    })?;
-                    // Use a 32 MiB window (windowLog 25) for repeated content
-                    encoder
-                        .window_log(25)
-                        .map_err(|e| SessionError::Compression {
-                            message: format!("zstd window log failed: {e}"),
-                        })?;
-                }
-                encoder
-                    .write_all(&data)
-                    .map_err(|e| SessionError::Compression {
-                        message: format!("zstd write failed: {e}"),
-                    })?;
-                encoder.finish().map_err(|e| SessionError::Compression {
-                    message: format!("zstd finish failed: {e}"),
-                })?
-            }
-            "gzip" => {
-                use flate2::Compression;
-                use flate2::write::GzEncoder;
-                let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-                encoder
-                    .write_all(&data)
-                    .map_err(|e| SessionError::Compression {
-                        message: format!("gzip write failed: {e}"),
-                    })?;
-                encoder.finish().map_err(|e| SessionError::Compression {
-                    message: format!("gzip finish failed: {e}"),
-                })?
-            }
-            _ => {
-                return Err(SessionError::Compression {
-                    message: format!("unknown compression algorithm: {compression}"),
-                });
-            }
+            encoder.finish().map_err(|e| SessionError::Compression {
+                message: format!("gzip finish failed: {e}"),
+            })?
         };
 
-        let compressed_path = if compression == "gzip" {
-            path.with_extension("jsonl.gz")
-        } else {
-            path.with_extension("jsonl.zst")
-        };
+        let compressed_path = path.with_extension("jsonl.gz");
 
         crate::tool::builtin::fsio::atomic_write(&compressed_path, &compressed_data).map_err(
             |source| SessionError::WriteLog {
@@ -275,12 +209,7 @@ impl CompressionWorker {
                 None => continue,
             };
 
-            // Skip active segment
-            if filename.ends_with(".jsonl") && !filename.contains(".jsonl.") {
-                continue;
-            }
-
-            // Extract session ID and segment index
+            // Extract session ID and segment index; the active segment has none
             if let Some((session_id, segment_idx)) = Self::parse_segment_filename(filename)
                 && segment_idx >= 1
             {
@@ -411,8 +340,11 @@ impl SessionManager {
             .map(|c| c.enabled.unwrap_or(true))
             .unwrap_or(false)
         {
-            let worker =
-                CompressionWorker::new(manager.storage_root.clone(), rotation_config.unwrap());
+            let rotation_config = rotation_config.unwrap();
+            for warning in rotation_config.deprecation_warnings() {
+                tracing::warn!("{warning}");
+            }
+            let worker = CompressionWorker::new(manager.storage_root.clone(), rotation_config);
             manager.compression_worker = Some(Arc::new(Mutex::new(worker)));
         }
 
@@ -594,18 +526,29 @@ impl SessionManager {
                 source,
             })?;
 
-        // Determine new segment index
-        let new_segment_index = session.segment_index + 1;
-
-        // Create new segment filename: session-{id}.N.jsonl
+        // Next free segment name: session-{id}.N.jsonl. A rename would replace an
+        // existing segment, so skip any index already on disk, compressed or not.
         let stem = session
             .path
             .file_stem()
             .unwrap()
             .to_string_lossy()
             .to_string();
-        let new_filename = format!("{}.{}.jsonl", stem, new_segment_index);
-        let new_path = session.path.with_file_name(new_filename);
+        let mut new_segment_index = session.segment_index + 1;
+        let new_path = loop {
+            let candidate = session
+                .path
+                .with_file_name(format!("{stem}.{new_segment_index}.jsonl"));
+            let taken = ["", ".gz", ".zst"].iter().any(|ext| {
+                let mut name = candidate.as_os_str().to_owned();
+                name.push(ext);
+                Path::new(&name).exists()
+            });
+            if !taken {
+                break candidate;
+            }
+            new_segment_index += 1;
+        };
 
         // Rename current file to segment file
         fs::rename(&session.path, &new_path).map_err(|source| SessionError::WriteLog {
@@ -677,7 +620,7 @@ impl SessionManager {
         session.path = session.path.clone(); // Same path (active segment)
         session.writer = writer;
         session.current_size = header_len;
-        session.segment_index = 0;
+        session.segment_index = new_segment_index;
         session.event_count = 0;
 
         self.current_session = Some(session);
@@ -890,7 +833,7 @@ impl SessionManager {
 
         for (segment_index, segment_path) in segments {
             let (seg_header, events, warnings) = self.load_segment(&segment_path, segment_index)?;
-            if header.is_none() {
+            if header.is_none() || segment_index == 0 {
                 header = Some(seg_header);
             }
             all_events.extend(events);
@@ -933,8 +876,8 @@ impl SessionManager {
             }
         }
 
-        // Sort by segment index (oldest first)
-        segments.sort_by_key(|(idx, _)| *idx);
+        // Oldest first: rotated segments by index, then the active segment (0).
+        segments.sort_by_key(|(idx, _)| if *idx == 0 { u32::MAX } else { *idx });
         Ok(segments)
     }
 
@@ -986,7 +929,9 @@ impl SessionManager {
         for (segment_index, path) in segments {
             let (seg_header, seg_entries, seg_warnings) =
                 self.load_segment_entries(&path, segment_index)?;
-            header.get_or_insert(seg_header);
+            if header.is_none() || segment_index == 0 {
+                header = Some(seg_header);
+            }
             entries.extend(seg_entries);
             warnings.extend(seg_warnings);
         }
@@ -1001,50 +946,45 @@ impl SessionManager {
         let is_compressed = path.extension().and_then(|s| s.to_str()) == Some("zst")
             || path.extension().and_then(|s| s.to_str()) == Some("gz");
 
-        let data =
-            if is_compressed {
-                let compressed_data = fs::read(path).map_err(|source| SessionError::ReadLog {
-                    path: path.to_path_buf(),
-                    source,
-                })?;
-                let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("");
-                match extension {
-                    "zst" => {
-                        let mut decoder = zstd::stream::Decoder::new(&compressed_data[..])
-                            .map_err(|e| SessionError::Decompression {
-                                message: format!("zstd decoder creation failed: {e}"),
-                            })?;
-                        let mut decompressed = Vec::new();
-                        std::io::copy(&mut decoder, &mut decompressed).map_err(|e| {
-                            SessionError::Decompression {
-                                message: format!("zstd decompression failed: {e}"),
-                            }
-                        })?;
-                        decompressed
-                    }
-                    "gz" => {
-                        use flate2::read::GzDecoder;
-                        let mut decoder = GzDecoder::new(&compressed_data[..]);
-                        let mut decompressed = Vec::new();
-                        std::io::copy(&mut decoder, &mut decompressed).map_err(|e| {
-                            SessionError::Decompression {
-                                message: format!("gzip decompression failed: {e}"),
-                            }
-                        })?;
-                        decompressed
-                    }
-                    _ => {
-                        return Err(SessionError::Decompression {
-                            message: format!("unknown compression format: {extension}"),
-                        });
-                    }
+        let data = if is_compressed {
+            let compressed_data = fs::read(path).map_err(|source| SessionError::ReadLog {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+            match extension {
+                "zst" => {
+                    return Err(SessionError::Decompression {
+                        message: format!(
+                            "{} is zstd-compressed, which okeanos no longer reads; \
+                             decompress it with `zstd -d` and rename the result to drop the .zst suffix",
+                            path.display()
+                        ),
+                    });
                 }
-            } else {
-                fs::read(path).map_err(|source| SessionError::ReadLog {
-                    path: path.to_path_buf(),
-                    source,
-                })?
-            };
+                "gz" => {
+                    use flate2::read::GzDecoder;
+                    let mut decoder = GzDecoder::new(&compressed_data[..]);
+                    let mut decompressed = Vec::new();
+                    std::io::copy(&mut decoder, &mut decompressed).map_err(|e| {
+                        SessionError::Decompression {
+                            message: format!("gzip decompression failed: {e}"),
+                        }
+                    })?;
+                    decompressed
+                }
+                _ => {
+                    return Err(SessionError::Decompression {
+                        message: format!("unknown compression format: {extension}"),
+                    });
+                }
+            }
+        } else {
+            fs::read(path).map_err(|source| SessionError::ReadLog {
+                path: path.to_path_buf(),
+                source,
+            })?
+        };
 
         let content = String::from_utf8(data).map_err(|e| SessionError::ParseEvent {
             source: serde_json::Error::io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)),
@@ -1102,7 +1042,7 @@ impl SessionManager {
         &self.storage_root
     }
 
-    /// Manually trigger compression of eligible segments.
+    /// Run one compression and cleanup pass now, as the background worker does.
     pub async fn trigger_compression(&self) -> Result<(), SessionError> {
         if let Some(worker) = &self.compression_worker {
             let worker = worker.lock().await;
@@ -1110,7 +1050,6 @@ impl SessionManager {
             let config = worker.config.clone();
             drop(worker);
             CompressionWorker::compress_eligible_segments(&storage_root, &config).await;
-            CompressionWorker::cleanup_old_segments(&storage_root, &config).await;
         }
         Ok(())
     }
@@ -1134,12 +1073,89 @@ mod tests {
             rotate_on_compaction: Some(true),
             max_file_size_mb: Some(1), // 1 MB for testing
             compress_after_rotation: Some(true),
-            compression: Some("zstd".to_string()),
-            zstd_level: Some(3),
-            zstd_long_distance_matching: Some(true),
+            compression: Some("gzip".to_string()),
+            zstd_level: None,
+            zstd_long_distance_matching: None,
             max_age_days: Some(30),
             keep_rotated_segments: Some(5),
             background_worker_interval_sec: Some(1800),
+        }
+    }
+
+    fn user_message(content: String) -> Event {
+        Event::Message(Message {
+            role: MessageRole::User,
+            content,
+            tool_calls: None,
+            tool_call_id: None,
+            ts: 0,
+            thinking: None,
+            extras: Default::default(),
+        })
+    }
+
+    fn message_contents(events: &[Event]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Message(m) => Some(m.content.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_zstd_segment_is_reported_not_skipped() {
+        let dir = tempdir().unwrap();
+        let manager = SessionManager::new(dir.path()).unwrap();
+        let id = "session-legacy-1";
+        fs::write(
+            manager.storage_root().join(format!("{id}.1.jsonl.zst")),
+            b"not read",
+        )
+        .unwrap();
+
+        let err = manager.load_session(id).unwrap_err().to_string();
+        assert!(
+            err.contains("zstd-compressed") && err.contains("zstd -d"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn rotated_segments_are_compressed_as_gzip_and_reload() {
+        for compression in [None, Some("gzip"), Some("zstd")] {
+            let dir = tempdir().unwrap();
+            let root = dir.path().to_path_buf();
+            let mut config = create_test_config();
+            config.compression = compression.map(str::to_string);
+            let mut manager = SessionManager::new_with_config(&root, Some(config.clone())).unwrap();
+            let id = manager.start_session(&root, &root).unwrap();
+            for i in 0..3 {
+                manager
+                    .log_event(user_message(format!("Message {i}")))
+                    .unwrap();
+            }
+            manager.rotate().unwrap();
+
+            let segments = manager.find_session_segments(&id).unwrap();
+            let (_, rotated) = segments.iter().find(|(i, _)| *i == 1).unwrap();
+            let compressed = CompressionWorker::compress_segment(rotated, &config)
+                .await
+                .unwrap();
+            assert!(
+                compressed.to_string_lossy().ends_with(".1.jsonl.gz"),
+                "{compression:?} wrote {}",
+                compressed.display()
+            );
+            assert!(!rotated.exists());
+
+            let (_, events, warnings) = manager.load_session(&id).unwrap();
+            assert!(warnings.is_empty());
+            assert_eq!(
+                message_contents(&events),
+                ["Message 0", "Message 1", "Message 2"]
+            );
         }
     }
 
@@ -1272,10 +1288,100 @@ mod tests {
         // Trigger compression manually
         manager.trigger_compression().await.unwrap();
 
+        // A fresh, small rotated segment is compressed; the active one is not.
+        let segments = manager.find_session_segments(&session_id).unwrap();
+        let names: Vec<String> = segments
+            .iter()
+            .map(|(_, p)| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.contains(&format!("{session_id}.1.jsonl.gz")),
+            "{names:?}"
+        );
+        assert!(names.iter().all(|n| !n.ends_with(".1.jsonl")), "{names:?}");
+        assert!(
+            names
+                .iter()
+                .any(|n| n.ends_with(".jsonl") && !n.contains(".1.")),
+            "{names:?}"
+        );
+
         // Load session should work across compressed segments
         let (header, events, warnings) = manager.load_session(&session_id).unwrap();
         assert_eq!(header.id, session_id);
-        assert!(events.len() >= 3);
+        assert_eq!(
+            message_contents(&events),
+            ["Test message 0", "Test message 1", "Test message 2"]
+        );
         assert!(warnings.is_empty());
+    }
+
+    #[tokio::test]
+    async fn repeated_rotations_keep_every_segment_in_order() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let mut manager =
+            SessionManager::new_with_config(&root, Some(create_test_config())).unwrap();
+        let id = manager.start_session(&root, &root).unwrap();
+        for i in 0..3 {
+            manager
+                .log_event(user_message(format!("Message {i}")))
+                .unwrap();
+            manager.rotate().unwrap();
+            if i == 0 {
+                manager.trigger_compression().await.unwrap();
+            }
+        }
+        manager.log_event(user_message("Message 3".into())).unwrap();
+        manager.flush().unwrap();
+
+        let indices: Vec<u32> = manager
+            .find_session_segments(&id)
+            .unwrap()
+            .iter()
+            .map(|(i, _)| *i)
+            .collect();
+        assert_eq!(indices, [1, 2, 3, 0]);
+
+        let (header, events, warnings) = manager.load_session(&id).unwrap();
+        assert_eq!(header.segment_index, 0);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(
+            message_contents(&events),
+            ["Message 0", "Message 1", "Message 2", "Message 3"]
+        );
+    }
+
+    #[tokio::test]
+    async fn cleanup_keeps_newest_rotated_segments_without_compression() {
+        let dir = tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let mut config = create_test_config();
+        config.compress_after_rotation = Some(false);
+        config.keep_rotated_segments = Some(2);
+        let mut manager = SessionManager::new_with_config(&root, Some(config)).unwrap();
+        let id = manager.start_session(&root, &root).unwrap();
+        for i in 0..4 {
+            manager
+                .log_event(user_message(format!("Message {i}")))
+                .unwrap();
+            manager.rotate().unwrap();
+        }
+
+        manager.trigger_compression().await.unwrap();
+
+        let segments = manager.find_session_segments(&id).unwrap();
+        let mut rotated: Vec<u32> = segments
+            .iter()
+            .filter(|(i, _)| *i >= 1)
+            .map(|(i, _)| *i)
+            .collect();
+        rotated.sort_unstable();
+        assert_eq!(rotated, [3, 4]);
+        assert!(
+            segments
+                .iter()
+                .all(|(_, p)| p.extension().unwrap() == "jsonl")
+        );
     }
 }

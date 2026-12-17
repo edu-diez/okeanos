@@ -5,8 +5,8 @@
 //! names are listed here; provider listings and config supply everything else.
 
 use crate::model::{ModelCache, ModelTier, discovery};
-use once_cell::sync::Lazy;
 use regex::Regex;
+use std::sync::LazyLock;
 
 /// Model classification result with confidence and reasoning.
 #[derive(Debug, Clone)]
@@ -36,12 +36,12 @@ impl ModelClassification {
 }
 
 /// Regex patterns for parameter count detection (e.g., "7b", "70B", "3.5b").
-static PARAM_REGEX: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)(\d+(?:\.\d+)?)\s*[bB](?:[^a-z]|$)").unwrap());
+static PARAM_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(\d+(?:\.\d+)?)\s*[bB](?:[^a-z]|$)").unwrap());
 
 /// Regex for context window hints (e.g., "32k", "128k", "200k").
-static CONTEXT_REGEX: Lazy<Regex> =
-    Lazy::new(|| Regex::new(r"(?i)(\d+(?:\.\d+)?)\s*[kK](?:[^a-z]|$)").unwrap());
+static CONTEXT_REGEX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)(\d+(?:\.\d+)?)\s*[kK](?:[^a-z]|$)").unwrap());
 
 /// Classify a model by name into a tier.
 ///
