@@ -64,12 +64,13 @@ pub fn render_rows(
     limit: Option<usize>,
 ) -> DiffRows {
     let muted = theme.style(SemanticRole::CanvasMuted);
+    let rail = theme.style(SemanticRole::Faint);
     let indent_w = unicode_width::UnicodeWidthStr::width(indent);
     let mut lines: Vec<Line<'static>> = Vec::new();
 
     let plain = |text: String, role: SemanticRole, lines: &mut Vec<Line<'static>>| {
         let line = Line::from(vec![
-            Span::raw(indent.to_string()),
+            Span::styled(indent.to_string(), rail),
             Span::styled(clean(&text), theme.style(role)),
         ]);
         lines.extend(wrap_line(line, width, 1, indent_w));
@@ -107,7 +108,7 @@ pub fn render_rows(
                     _ => (theme.style(role), theme.style(role)),
                 };
                 let line = Line::from(vec![
-                    Span::raw(indent.to_string()),
+                    Span::styled(indent.to_string(), rail),
                     Span::styled(format!("{number} "), muted),
                     Span::styled(sign, sign_style),
                     Span::styled(clean(&l.text), text_style),
@@ -134,7 +135,7 @@ pub fn render_rows(
 /// The "… N more" row that replaces the rows beyond a limit.
 pub fn more_row(theme: &Theme, hidden: usize, indent: &str) -> Line<'static> {
     Line::from(vec![
-        Span::raw(indent.to_string()),
+        Span::styled(indent.to_string(), theme.style(SemanticRole::Faint)),
         Span::styled(
             format!("… {hidden} more lines · click or Enter to show all"),
             theme.style(SemanticRole::CanvasMuted),

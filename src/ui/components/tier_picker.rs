@@ -1,6 +1,7 @@
 //! Model tier picker overlay for `/tier`: set the model tier (small/mid/frontier) for the
 //! current model. This persists to the config file.
 
+use super::overlay::{self, Tone};
 use super::rect_contains;
 use crate::model::ModelTier;
 use crate::ui::theme::{SemanticRole, Theme};
@@ -9,7 +10,7 @@ use ratatui::{
     layout::{Alignment, Rect as RRect},
     style::Modifier,
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph, Widget},
+    widgets::{Paragraph, Widget},
 };
 use std::cell::Cell;
 use std::sync::Arc;
@@ -178,11 +179,11 @@ impl TierPicker {
             }
             return;
         }
-        let inner = panel.inner(ratatui::layout::Margin::new(1, 1));
+        let (top, _, shown) = self.rows.get();
         match mouse.kind {
             MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
-                if mouse.row >= inner.y && mouse.row < inner.y + inner.height {
-                    let idx = self.first_visible + (mouse.row - inner.y) as usize;
+                if mouse.row >= top && ((mouse.row - top) as usize) < shown {
+                    let idx = self.first_visible + (mouse.row - top) as usize;
                     if idx < self.tiers.len() {
                         self.selected = idx;
                         self.accept();
@@ -203,38 +204,31 @@ impl TierPicker {
         if !self.visible {
             return;
         }
-        let width = area.width.min(54);
-        let height = (self.tiers.len().clamp(1, 10) as u16 + 4).min(area.height.saturating_sub(1));
-        let panel = RRect::new(
-            area.x + (area.width.saturating_sub(width)) / 2,
-            area.y + (area.height.saturating_sub(height)) / 2,
-            width,
-            height,
-        );
+        let height = self.tiers.len().clamp(1, 10) as u16 + overlay::chrome_height();
+        let panel = overlay::centered(area, 60, 58, 64, height.min(area.height.saturating_sub(1)));
         self.panel.set(panel);
-        Clear.render(panel, buf);
         let title = if self.suggested.is_some() {
             format!(
-                " Model tier: {} (no benchmark data, please confirm) ",
+                "Model tier: {} (no benchmark data, please confirm)",
                 self.model
             )
         } else {
-            format!(" Model tier: {} ", self.model)
+            format!("Model tier: {}", self.model)
         };
-        let block = Block::default()
-            .title(title)
-            .title_style(self.theme.title_style())
-            .borders(Borders::ALL)
-            .border_style(self.theme.style(SemanticRole::Tool))
-            .style(
-                self.theme
-                    .style_bg(SemanticRole::CanvasFg, SemanticRole::CanvasBg),
-            );
-        let inner = block.inner(panel);
-        block.render(panel, buf);
-        let visible_count = inner.height.saturating_sub(1) as usize;
-        self.rows
-            .set((inner.height, self.first_visible, visible_count));
+        let inner = overlay::modal_frame(
+            buf,
+            panel,
+            &title,
+            Some("↑/↓ choose · Enter save · Esc cancel"),
+            Tone::Normal,
+            &self.theme,
+        );
+        let visible_count = inner.height as usize;
+        self.rows.set((
+            inner.y,
+            self.first_visible,
+            visible_count.min(self.tiers.len().saturating_sub(self.first_visible)),
+        ));
         let mut lines: Vec<Line<'static>> = self
             .tiers
             .iter()
@@ -252,21 +246,26 @@ impl TierPicker {
                     Some(ModelTier::Frontier) => "frontier (128k+ context, full capabilities)",
                 };
                 let mut style = self.theme.style(SemanticRole::CanvasFg);
-                if is_selected {
-                    style = style.add_modifier(Modifier::REVERSED);
-                }
-                if is_current && !is_selected {
+                if is_current {
                     style = style.add_modifier(Modifier::BOLD);
                 }
                 let is_suggested = self.suggested.is_some() && *tier == self.suggested;
-                let prefix = if is_suggested {
-                    "◆ "
+                let (prefix, role) = if is_suggested {
+                    ("◆ ", SemanticRole::Warn)
                 } else if is_current {
-                    "● "
+                    ("● ", SemanticRole::Accent)
                 } else {
-                    "○ "
+                    ("○ ", SemanticRole::CanvasMuted)
                 };
-                Line::from(vec![Span::styled(format!("{prefix}{label}"), style)])
+                overlay::selected_row(
+                    vec![
+                        Span::styled(prefix, self.theme.style(role)),
+                        Span::styled(label, style),
+                    ],
+                    inner.width as usize,
+                    is_selected,
+                    &self.theme,
+                )
             })
             .collect();
         if lines.is_empty() {

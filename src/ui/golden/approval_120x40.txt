@@ -1,0 +1,40 @@
+ ◆ okeanos                                                                                     interactive ●  ≡ sidebar
+
+  ▌ Where is the session log written?
+
+  ● Let me check the session module.
+    │ ╭ Approve tool call? ──────────────────────────────────────────────────────────────────────────────────────╮
+▎   Se│                                                                                                          │
+      │  Tool edit src/main.rs +2 −1                                                                             │
+    Ea│  @@ -1,3 +1,4 @@                                                                                         │
+      │   1   fn main() {                                                                                        │
+    • │   2 -     println!("hello");                                                                             │
+    • │   2 +     println!("hello, okeanos");                                                                    │
+      │   3 +     run();                                                                                         │
+      │   4   }                                                                                                  │ust
+      │                                                                                                          │
+      │                                                                                                          │
+      │                                                                                                          │
+      │                                                                                                          │
+      │                                                                                                          │
+      │                                                                                                          │
+      │                                                                                                          │
+      │                                                                                                          │
+      │                                                                                                          │
+      │                                                                                                          │
+      │                                                                                                          │
+      │                                                                                                          │
+      │                                                                                                          │
+      │                                                                                                          │
+      │                                                                                                          │
+      │                                                                                                          │
+      │                                                                                                          │
+      │                                                                                                          │
+      │                                                                   [ Allow ]  [ Deny ]  [ Allow always ]  │
+      │                                                                                                          │
+      ╰───────────────────────────────────────────────────────────────────── Enter allow · Esc deny · ←/→ choose ╯
+
+╭ okeanos · ⎇ main ────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ ›  Describe what you want to do…                                                                                     │
+╰──────────────────────────────────────────────── Enter: send · Shift+Enter: newline · Ctrl+P: commands · Ctrl+Q: exit ╯
+ demo-model    tier mid    ~18.4K (14%) ▰▱▱▱▱   ~$0.01

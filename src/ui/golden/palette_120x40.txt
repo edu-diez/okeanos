@@ -1,0 +1,40 @@
+ ◆ okeanos                                                                                     interactive ●  ≡ sidebar
+
+  ▌ Where is the session log written?
+
+  ● Let me check the session module.
+    │ ▶ ✓ read src/session.rs · 12ms
+▎   Session log
+
+    Each event is appended as one JSONL line:
+
+    • Message and ToolCall events
+    • todo and plan ╭ Commands ────────────────────────────────────────────────────────────────────╮
+                    │                                                                              │
+                    │  › Type to filter commands                                                   │             rust
+      session.append│                                                                              │
+                    │  ▸ /help         Show help                                                   │
+                    │    /undo         Undo last action                                            │
+                    │    /redo         Redo last undone action                                     │
+                    │    /permissions  Choose this session's permission mode                       │
+                    │    /sidebar      Show or hide the sidebar                                    │
+                    │    /todos        Show/hide todo panel                                        │
+                    │    /logs         Show/hide log panel                                         │
+                    │    /compact      Compact context (summarize history)                         │
+                    │    /context      Show context usage breakdown                                │
+                    │    /mcp          Show enabled MCP servers and available tools                │
+                    │    /rotate       Rotate session log (start new segment)                      │
+                    │                                                                              │
+                    ╰────────────────────────────────────────── ↑/↓ choose · Enter run · Esc close ╯
+
+
+
+
+
+
+
+
+╭ okeanos · ⎇ main ────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ ›  Describe what you want to do…                                                                                     │
+╰──────────────────────────────────────────────── Enter: send · Shift+Enter: newline · Ctrl+P: commands · Ctrl+Q: exit ╯
+ demo-model    tier mid    ~18.4K (14%) ▰▱▱▱▱   ~$0.01

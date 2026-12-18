@@ -7,10 +7,11 @@
 
 use crate::model::ImagePart;
 use crate::ui::components::command_palette::CommandAction;
+use crate::ui::project::ProjectInfo;
 use crate::ui::theme::{SemanticRole, Theme};
 use ratatui::{
     buffer::Buffer,
-    layout::{Constraint, Direction, Layout, Rect as RRect},
+    layout::Rect as RRect,
     style::{Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph, Widget},
@@ -44,11 +45,13 @@ fn byte_at(line: &str, col: usize) -> usize {
 }
 
 /// Braille frames of the "working" indicator, advanced every [`SPINNER_MS`].
-const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+use super::SPINNER;
 const SPINNER_MS: u128 = 100;
 
 /// Most text rows the composer shows before it scrolls.
 const MAX_ROWS: usize = 10;
+/// Width of the ` › ` prompt column at the start of the composer's text rows.
+const PROMPT_W: u16 = 3;
 
 /// Most prompts that can wait for the running turn to end.
 pub const MAX_QUEUED: usize = 5;
@@ -179,6 +182,8 @@ pub struct InputComposer {
     pending_images: Vec<(usize, ImagePart)>,
     /// Next image marker number to assign.
     next_image_marker: usize,
+    /// Folder and branch shown in the top border; nothing when the name is empty.
+    project: ProjectInfo,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -222,7 +227,43 @@ impl InputComposer {
             show_key_hints: true,
             pending_images: Vec::new(),
             next_image_marker: 1,
+            project: ProjectInfo::default(),
         }
+    }
+
+    /// The folder and branch to show in the top border.
+    pub fn set_project(&mut self, project: ProjectInfo) {
+        self.project = project;
+    }
+
+    /// ` name · ⎇ branch ` within `room` cells: the branch is cut first, then dropped, then
+    /// the name is cut. `None` when not even a short name fits.
+    fn project_title(&self, room: usize) -> Option<Line<'static>> {
+        use unicode_width::UnicodeWidthStr;
+        const BRANCH_SEP: &str = " · ⎇ ";
+        let name = self.project.name.as_str();
+        if name.is_empty() || room < 4 {
+            return None;
+        }
+        let fg = self.theme.style(SemanticRole::CanvasFg);
+        let muted = self.theme.style(SemanticRole::CanvasMuted);
+        // One blank cell either side of the title.
+        let text_room = room - 2;
+        let mut spans = vec![Span::raw(" ")];
+        let with_branch = self.project.branch.as_deref().and_then(|branch| {
+            let branch_room = text_room.checked_sub(name.width() + BRANCH_SEP.width())?;
+            (branch_room >= branch.width().min(4)).then(|| super::ellipsize(branch, branch_room))
+        });
+        match with_branch {
+            Some(branch) => {
+                spans.push(Span::styled(name.to_string(), fg));
+                spans.push(Span::styled(BRANCH_SEP, muted));
+                spans.push(Span::styled(branch, muted));
+            }
+            None => spans.push(Span::styled(super::ellipsize(name, text_room), fg)),
+        }
+        spans.push(Span::raw(" "));
+        Some(Line::from(spans))
     }
 
     /// Set the theme (for runtime theme switching).
@@ -335,10 +376,11 @@ impl InputComposer {
         self.visible
     }
 
-    /// Set the full width of the composer; text wraps inside its borders, leaving a cell
-    /// for the cursor at the end of a row.
+    /// Set the full width of the composer; text wraps inside its borders, after the prompt
+    /// glyph and before the right padding, leaving a cell for the cursor at the end of a row.
     pub fn set_max_width(&mut self, width: u16) {
-        self.wrap_width = (width as usize).saturating_sub(3).max(1);
+        let text = width.saturating_sub(2 + PROMPT_W + 1);
+        self.wrap_width = (text as usize).saturating_sub(1).max(1);
     }
 
     /// Update animation tick (for cursor blink).
@@ -1021,10 +1063,10 @@ impl InputComposer {
         self.clear();
     }
 
-    /// Get the height needed for the composer: 1-10 text rows (wrapped), a key-hint row
-    /// and borders.
+    /// Get the height needed for the composer: 1-10 text rows (wrapped) and its borders,
+    /// the bottom one carrying the key hints.
     pub fn required_height(&self) -> u16 {
-        self.visual_rows().len().clamp(1, MAX_ROWS) as u16 + 1 + 2
+        self.visual_rows().len().clamp(1, MAX_ROWS) as u16 + 2
     }
 
     /// Build the styled spans of one visual row (chars `row.start..row.end` of its line).
@@ -1034,7 +1076,7 @@ impl InputComposer {
     fn line_spans(&self, row: &VisualRow, line: &str) -> Vec<Span<'static>> {
         let idx = row.line;
         let base = self.theme.style(SemanticRole::CanvasFg);
-        let selected = base.bg(self.theme.color(SemanticRole::CanvasBorder));
+        let selected = base.bg(self.theme.color(SemanticRole::Selection));
         let cursor_modifier = if self.reduced_motion {
             Modifier::REVERSED
         } else {
@@ -1145,49 +1187,64 @@ impl InputComposer {
             return;
         }
 
-        let title = if self.has_pending_images() {
-            format!(
-                " Input ({} image{}) ",
-                self.pending_images.len(),
-                if self.pending_images.len() == 1 {
-                    ""
-                } else {
-                    "s"
-                }
-            )
-        } else {
-            " Input ".to_string()
-        };
-
-        let block = Block::default()
-            .title(title)
-            .title_style(self.theme.title_style())
+        let muted = self.theme.style(SemanticRole::CanvasMuted);
+        let mut block = Block::default()
             .borders(Borders::ALL)
+            .border_set(self.theme.border_set())
             .border_style(if self.busy {
                 self.theme.style(SemanticRole::Warn)
             } else {
                 self.theme.style(SemanticRole::CanvasBorder)
             })
-            .style(self.theme.style(SemanticRole::CanvasBg));
+            .style(
+                self.theme
+                    .style_bg(SemanticRole::CanvasFg, SemanticRole::Surface),
+            );
+        let mut images_width = 0;
+        if self.has_pending_images() {
+            let count = self.pending_images.len();
+            let plural = if count == 1 { "" } else { "s" };
+            let label = Line::from(Span::styled(format!(" {count} image{plural} "), muted));
+            images_width = label.width() + 1;
+            block = block.title(label.right_aligned());
+        }
+        // Keep the corners and one rule cell before the image count.
+        let room = (area.width as usize).saturating_sub(2 + images_width);
+        if let Some(title) = self.project_title(room) {
+            block = block.title(title.left_aligned());
+        }
+        let hints = if self.show_key_hints {
+            self.hint_text()
+        } else {
+            String::new()
+        };
+        if !hints.is_empty() {
+            let style = if matches!(self.status, ComposerStatus::Error(_)) {
+                self.theme.style(SemanticRole::Error)
+            } else {
+                muted
+            };
+            block = block.title_bottom(Line::from(Span::styled(hints, style)).right_aligned());
+        }
 
         let inner = block.inner(area);
         block.render(area, buf);
 
-        // Layout: input text + hints at bottom-right
-        let layout = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Min(1),
-                Constraint::Length(1), // hints
-            ])
-            .split(inner);
+        // The prompt glyph's column, then the text, then one cell of padding.
+        let prompt = RRect::new(inner.x, inner.y, PROMPT_W.min(inner.width), inner.height);
+        let text_area = RRect::new(
+            prompt.right(),
+            inner.y,
+            inner.width.saturating_sub(PROMPT_W + 1),
+            inner.height,
+        );
         self.area = area;
-        self.text_area = layout[0];
-        self.wrap_width = (layout[0].width as usize).saturating_sub(1).max(1);
+        self.text_area = text_area;
+        self.wrap_width = (text_area.width as usize).saturating_sub(1).max(1);
 
         // Scroll just enough to keep the cursor row on screen.
         let rows = self.visual_rows();
-        let height = (layout[0].height as usize).max(1);
+        let height = (text_area.height as usize).max(1);
         let cursor_at = self.cursor_row(&rows);
         self.scroll = self
             .scroll
@@ -1216,27 +1273,12 @@ impl InputComposer {
             ));
         }
 
-        // Build key hints
-        let hints = if self.show_key_hints {
-            self.hint_text()
-        } else {
-            String::new()
-        };
-
-        if inner.height > 1 {
-            Paragraph::new(display_lines)
-                .style(self.theme.style(SemanticRole::CanvasBg))
-                .render(layout[0], buf);
-
-            if !hints.is_empty() {
-                let hints_line = Line::from(vec![Span::styled(
-                    hints,
-                    self.theme.style(SemanticRole::CanvasMuted),
-                )]);
-                Paragraph::new(hints_line)
-                    .alignment(ratatui::layout::Alignment::Right)
-                    .render(layout[1], buf);
+        if inner.height > 0 {
+            if self.scroll == 0 {
+                Line::from(Span::styled(" › ", self.theme.style(SemanticRole::Accent)))
+                    .render(prompt, buf);
             }
+            Paragraph::new(display_lines).render(text_area, buf);
         }
     }
 }
@@ -1471,7 +1513,7 @@ mod tests {
             let mut buf = Buffer::empty(area);
             composer.render(area, &mut buf);
             assert!(row_text(&buf, 1).contains("draft the next prompt"));
-            let hint = row_text(&buf, area.height - 2);
+            let hint = row_text(&buf, area.height - 1);
             assert!(
                 hint.contains("Working…") && hint.contains("1 queued"),
                 "{hint}"
@@ -1644,7 +1686,10 @@ mod tests {
         assert_eq!(rx.try_recv().unwrap().text, "/undo the last change");
     }
 
-    /// Composer rendered at (0,0,40,H) with `text`; the text area starts at (1,1).
+    /// First text column: the left border, then the ` › ` prompt column.
+    const X: u16 = 1 + PROMPT_W;
+
+    /// Composer rendered at (0,0,40,H) with `text`; the text area starts at (X,1).
     fn rendered(text: &str) -> (InputComposer, Buffer) {
         let mut composer = InputComposer::new(test_theme());
         composer.set_max_width(40);
@@ -1653,6 +1698,46 @@ mod tests {
         let mut buf = Buffer::empty(area);
         composer.render(area, &mut buf);
         (composer, buf)
+    }
+
+    #[test]
+    fn top_border_names_the_project_and_cuts_the_branch_first() {
+        let top_row = |composer: &mut InputComposer, width: u16| {
+            let area = RRect::new(0, 0, width, composer.required_height());
+            let mut buf = Buffer::empty(area);
+            composer.render(area, &mut buf);
+            crate::ui::components::test_util::buffer_text(&buf)
+                .lines()
+                .next()
+                .unwrap()
+                .to_string()
+        };
+        let mut composer = InputComposer::new(test_theme());
+        assert_eq!(top_row(&mut composer, 30), format!("╭{}╮", "─".repeat(28)));
+
+        composer.set_project(ProjectInfo {
+            name: "okeanos".into(),
+            branch: Some("chore/dependency-cleanup".into()),
+        });
+        let row = top_row(&mut composer, 50);
+        assert!(
+            row.starts_with("╭ okeanos · ⎇ chore/dependency-cleanup ─"),
+            "{row}"
+        );
+        assert!(row.ends_with("─╮"), "{row}");
+        let row = top_row(&mut composer, 28);
+        assert_eq!(row, "╭ okeanos · ⎇ chore/depen… ╮");
+        let row = top_row(&mut composer, 16);
+        assert!(row.starts_with("╭ okeanos ─"), "{row}");
+        let row = top_row(&mut composer, 8);
+        assert_eq!(row, "╭ oke… ╮");
+
+        composer.paste_image(crate::model::ImagePart {
+            media_type: "image/png".into(),
+            data: String::new(),
+        });
+        let row = top_row(&mut composer, 44);
+        assert_eq!(row, "╭ okeanos · ⎇ chore/dependency-… ─ 1 image ╮");
     }
 
     #[test]
@@ -1673,18 +1758,22 @@ mod tests {
     #[test]
     fn long_text_wraps_instead_of_running_off_the_box() {
         let mut composer = InputComposer::new(test_theme());
-        composer.set_max_width(22); // 20 text cells, 19 before the cursor cell
+        composer.set_max_width(26); // 20 text cells, 19 before the cursor cell
         composer.paste("one two three four five six seven eight nine ten");
         let height = composer.required_height();
-        assert!(height > 4, "grows with the wrapped rows: {height}");
-        let area = RRect::new(0, 0, 22, height);
+        assert!(height > 3, "grows with the wrapped rows: {height}");
+        let area = RRect::new(0, 0, 26, height);
         let mut buf = Buffer::empty(area);
         composer.render(area, &mut buf);
-        let screen: Vec<String> = (1..height - 2).map(|y| row_text(&buf, y)).collect();
-        assert!(screen.iter().all(|r| r.chars().count() == 22));
+        let screen: Vec<String> = (1..height - 1).map(|y| row_text(&buf, y)).collect();
+        assert!(screen.iter().all(|r| r.chars().count() == 26));
+        assert!(screen[0].starts_with("│ › "), "{screen:#?}");
         let joined: String = screen
             .iter()
-            .map(|r| r.trim_matches(|c| c == '│' || c == ' ').to_string())
+            .map(|r| {
+                r.trim_matches(|c| c == '│' || c == '›' || c == ' ')
+                    .to_string()
+            })
             .collect::<Vec<_>>()
             .join(" ");
         assert!(joined.contains("nine ten"), "{screen:#?}");
@@ -1729,11 +1818,11 @@ mod tests {
     fn clicking_a_wrapped_row_places_the_cursor_in_that_row() {
         use crate::ui::components::test_util::click;
         let mut composer = InputComposer::new(test_theme());
-        composer.set_max_width(13);
+        composer.set_max_width(17);
         composer.paste("aaaa bbbb cccc dddd"); // wraps at 10 cells: "aaaa bbbb " / "cccc dddd"
-        let area = RRect::new(0, 0, 13, composer.required_height());
+        let area = RRect::new(0, 0, 17, composer.required_height());
         composer.render(area, &mut Buffer::empty(area));
-        composer.handle_mouse(click(1 + 2, 2)); // third char of the second row
+        composer.handle_mouse(click(X + 2, 2)); // third char of the second row
         assert_eq!((composer.cursor_line, composer.cursor_col), (0, 12));
     }
 
@@ -1743,11 +1832,11 @@ mod tests {
         composer.set_max_width(12);
         composer.paste(&(0..30).map(|i| format!("w{i} ")).collect::<String>());
         let height = composer.required_height();
-        assert_eq!(height, MAX_ROWS as u16 + 3);
+        assert_eq!(height, MAX_ROWS as u16 + 2);
         let area = RRect::new(0, 0, 12, height);
         let mut buf = Buffer::empty(area);
         composer.render(area, &mut buf);
-        let text: String = (1..height - 2).map(|y| row_text(&buf, y)).collect();
+        let text: String = (1..height - 1).map(|y| row_text(&buf, y)).collect();
         assert!(text.contains("w29"), "the cursor's rows are shown: {text}");
         assert!(!text.contains("w0 "), "the start scrolled off: {text}");
     }
@@ -1761,7 +1850,7 @@ mod tests {
             let area = RRect::new(0, 0, 80, c.required_height());
             let mut buf = Buffer::empty(area);
             c.render(area, &mut buf);
-            row_text(&buf, area.height - 2)
+            row_text(&buf, area.height - 1)
         };
         let hint = render(&mut composer);
         assert!(hint.contains("Working… 0s · Esc to cancel"), "{hint}");
@@ -1820,11 +1909,11 @@ mod tests {
         let (mut composer, _) = rendered("one\nwide 世界 x");
         // Row 2 is the second line; "wide " is 5 cells, "世" spans cells 5-6.
         assert_eq!(
-            composer.handle_mouse(click(1 + 6, 2)),
+            composer.handle_mouse(click(X + 6, 2)),
             ComposerMouse::Handled
         );
         assert_eq!((composer.cursor_line, composer.cursor_col), (1, 5));
-        composer.handle_mouse(click(1 + 8, 2));
+        composer.handle_mouse(click(X + 8, 2));
         assert_eq!((composer.cursor_line, composer.cursor_col), (1, 6));
         // Past the end of the line goes to its end.
         composer.handle_mouse(click(30, 1));
@@ -1835,7 +1924,7 @@ mod tests {
     fn test_drag_selects_and_typing_replaces() {
         let (mut composer, _) = rendered("hello world");
         // Drag from "w" (col 6) back to "e" (col 1).
-        drag(&mut composer, (1 + 6, 1), (1 + 1, 1));
+        drag(&mut composer, (X + 6, 1), (X + 1, 1));
         assert_eq!(composer.selected_text().as_deref(), Some("ello "));
         composer.insert_text("X");
         assert_eq!(composer.get_input(), "hXworld");
@@ -1846,7 +1935,7 @@ mod tests {
     fn test_drag_can_leave_composer_and_spans_lines() {
         let (mut composer, _) = rendered("abc\ndef");
         // Release far below and to the right of the composer: clamps to the end of the text.
-        drag(&mut composer, (1 + 1, 1), (200, 50));
+        drag(&mut composer, (X + 1, 1), (200, 50));
         assert_eq!(composer.selected_text().as_deref(), Some("bc\ndef"));
         composer.handle_backspace();
         assert_eq!(composer.get_input(), "a");
@@ -1877,7 +1966,7 @@ mod tests {
 
         assert_eq!(right(&mut composer), ComposerMouse::Paste);
 
-        drag(&mut composer, (1, 1), (1 + 5, 1));
+        drag(&mut composer, (X, 1), (X + 5, 1));
         assert_eq!(
             right(&mut composer),
             ComposerMouse::Copy("hello".to_string())
@@ -1893,7 +1982,10 @@ mod tests {
         assert_eq!(composer.handle_mouse(click(3, 20)), ComposerMouse::Ignored);
 
         composer.set_busy(true);
-        assert_eq!(composer.handle_mouse(click(3, 1)), ComposerMouse::Handled);
+        assert_eq!(
+            composer.handle_mouse(click(X + 2, 1)),
+            ComposerMouse::Handled
+        );
         assert_eq!(composer.cursor_col, 2, "editable while a turn runs");
     }
 
@@ -1911,14 +2003,13 @@ mod tests {
     #[test]
     fn test_selection_is_highlighted() {
         let (mut composer, _) = rendered("hello");
-        drag(&mut composer, (1, 1), (1 + 3, 1));
+        drag(&mut composer, (X, 1), (X + 3, 1));
         let area = RRect::new(0, 0, 40, composer.required_height());
         let mut buf = Buffer::empty(area);
         composer.render(area, &mut buf);
-        let highlighted =
-            |x: u16| buf[(x, 1)].bg == composer.theme.color(SemanticRole::CanvasBorder);
-        assert!(highlighted(1) && highlighted(3));
-        assert!(!highlighted(5));
+        let highlighted = |x: u16| buf[(x, 1)].bg == composer.theme.color(SemanticRole::Selection);
+        assert!(highlighted(X) && highlighted(X + 2));
+        assert!(!highlighted(X + 4));
     }
 
     #[test]

@@ -1,18 +1,18 @@
 //! Todo panel component — ordered list with checkboxes per tui-design.md §5.5.
 //!
-//! Each row shows checkbox glyph ([ ] / [x]), short title, status chip.
+//! Each row shows checkbox glyph ([ ] / [x]) and the title, cut with `…` when too long.
 //! Add via `/todo`; completing toggles the row.
 //! Completed items fade to `muted`.
 
-use super::{ListHits, WHEEL_LINES, move_selection, wrap_text};
+use super::{ListHits, WHEEL_LINES, ellipsize, move_selection, wrap_text};
 use crate::events::{Event, Todo};
 use crate::ui::theme::{SemanticRole, Theme};
 use ratatui::{
     buffer::Buffer,
     layout::{Alignment, Rect as RRect},
-    style::{Modifier, Style},
+    style::Modifier,
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Widget},
+    widgets::{List, ListItem, ListState, Paragraph, Widget},
 };
 use std::collections::HashSet;
 use std::sync::Arc;
@@ -170,36 +170,22 @@ impl TodoPanel {
             return;
         }
 
-        let block = Block::default()
-            .title(" Todos ")
-            .title_style(self.theme.title_style())
-            .borders(Borders::ALL)
-            .padding(ratatui::widgets::Padding::horizontal(1))
-            .border_style(self.theme.style(SemanticRole::CanvasBorder))
-            .style(
-                self.theme
-                    .style_bg(SemanticRole::CanvasFg, SemanticRole::CanvasBg),
-            );
+        let content = super::section(buf, area, "Todos", &self.theme);
 
-        let content = block.inner(area);
-        // Leave room for the highlight symbol and indent when wrapping full titles.
-        let wrap_width = content.width.saturating_sub(6) as usize;
-
+        let selected = self.list_state.selected();
         let items: Vec<ListItem> = self
             .todos
             .iter()
             .enumerate()
-            .map(|(idx, todo)| self.render_todo(idx, todo, wrap_width))
+            .map(|(idx, todo)| {
+                self.render_todo(todo, selected == Some(idx), content.width as usize)
+            })
             .collect();
         let heights: Vec<usize> = items.iter().map(ListItem::height).collect();
 
-        let list = List::new(items)
-            .block(block)
-            .highlight_style(Style::default().bg(self.theme.color(SemanticRole::CanvasBorder)))
-            .highlight_symbol("► ");
-
+        let list = List::new(items);
         let mut state = self.list_state;
-        ratatui::widgets::StatefulWidget::render(list, area, buf, &mut state);
+        ratatui::widgets::StatefulWidget::render(list, content, buf, &mut state);
         self.hits.record(content, state.offset(), heights);
         self.list_state = state;
     }
@@ -212,7 +198,7 @@ impl TodoPanel {
         let pending = total - done;
 
         let line = Line::from(vec![
-            Span::styled(" Todos ", self.theme.style(SemanticRole::Tool)),
+            Span::styled(" Todos", self.theme.style(SemanticRole::CanvasMuted)),
             Span::raw(": "),
             Span::styled(done.to_string(), self.theme.style(SemanticRole::Ok)),
             Span::raw("/"),
@@ -224,13 +210,18 @@ impl TodoPanel {
         ]);
 
         Paragraph::new(line)
-            .style(self.theme.style(SemanticRole::CanvasBg))
+            .style(
+                self.theme
+                    .style_bg(SemanticRole::CanvasFg, SemanticRole::CanvasBg),
+            )
             .alignment(Alignment::Left)
             .render(area, buf);
     }
 
-    /// Render a single todo item.
-    fn render_todo(&self, _idx: usize, todo: &Todo, wrap_width: usize) -> ListItem<'_> {
+    /// Render a single todo item; `width` is the row width, and full titles wrap under
+    /// the checkbox.
+    fn render_todo(&self, todo: &Todo, selected: bool, width: usize) -> ListItem<'_> {
+        let wrap_width = width.saturating_sub(6);
         let checkbox = if todo.done { "[x]" } else { "[ ]" };
         let checkbox_style = if todo.done {
             self.theme.style(SemanticRole::Ok)
@@ -246,35 +237,29 @@ impl TodoPanel {
             self.theme.style(SemanticRole::CanvasFg)
         };
 
-        let status_chip = if todo.done {
-            Span::styled(" done ", self.chip_style(SemanticRole::Ok))
-        } else {
-            Span::styled(" pending ", self.chip_style(SemanticRole::Pending))
-        };
-
-        let mut lines = vec![Line::from(vec![
-            Span::styled(checkbox, checkbox_style),
-            Span::raw(" "),
-            Span::styled(todo.title.clone(), title_style),
-            Span::raw(" "),
-            status_chip,
-        ])];
+        let title_width =
+            width.saturating_sub(super::overlay::UNSELECTED.len() + checkbox.len() + 1);
+        let mut lines = vec![super::overlay::selected_row(
+            vec![
+                Span::styled(checkbox, checkbox_style),
+                Span::raw(" "),
+                Span::styled(ellipsize(&todo.title, title_width), title_style),
+            ],
+            width,
+            selected,
+            &self.theme,
+        )];
 
         if self.detailed.contains(&todo.id) {
             for text in wrap_text(&todo.title, wrap_width) {
                 lines.push(Line::from(vec![
-                    Span::raw("    "),
+                    Span::raw("      "),
                     Span::styled(text, self.theme.style(SemanticRole::CanvasFg)),
                 ]));
             }
         }
 
         ListItem::new(lines)
-    }
-
-    /// Get chip style for a semantic role.
-    fn chip_style(&self, role: SemanticRole) -> Style {
-        self.theme.style(role)
     }
 
     /// Get todo count.

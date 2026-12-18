@@ -873,6 +873,7 @@ async fn pump_ui(
         okeanos::ui::TerminalApp::render_ui(
             frame,
             layout,
+            &mut tui_app.header,
             &mut tui_app.conversation,
             &mut tui_app.todo_panel,
             &mut tui_app.fleet_view,

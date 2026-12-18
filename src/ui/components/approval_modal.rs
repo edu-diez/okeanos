@@ -6,14 +6,15 @@
 //! High-contrast focus ring.
 
 use super::diff_view;
+use super::overlay::{self, Tone};
 use crate::events::{ApprovalDecision, ApprovalRequest, FileDiff};
 use crate::ui::theme::{SemanticRole, Theme};
 use ratatui::{
     buffer::Buffer,
     layout::{Alignment, Constraint, Direction, Layout, Rect as RRect},
-    style::{Modifier, Style},
+    style::Modifier,
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph, Widget},
+    widgets::{Paragraph, Widget},
 };
 use std::cell::Cell;
 use std::sync::Arc;
@@ -34,7 +35,7 @@ pub struct ApprovalModal {
     max_scroll: Cell<usize>,
 }
 
-const BUTTON_LABELS: [&str; 3] = [" Allow ", " Deny ", " Allow Always "];
+const BUTTON_LABELS: [&str; 3] = ["[ Allow ]", "[ Deny ]", "[ Allow always ]"];
 const BUTTON_GAP: u16 = 2;
 /// Rows moved by `PgUp`/`PgDn` when the diff area size isn't known yet.
 const PAGE_ROWS: usize = 8;
@@ -208,43 +209,22 @@ impl ApprovalModal {
             None => return,
         };
 
-        // Clear the background area
-        Clear.render(area, buf);
-
         // Modal dimensions: a diff gets a taller, wider modal so it is readable.
         let diff = request.diff.as_ref();
-        let (modal_width, modal_height) = if diff.is_some() {
-            let w = (area.width as f32 * 0.9).clamp(50.0, 110.0) as u16;
+        let modal_area = if diff.is_some() {
             let h = (u32::from(area.height) * 3 / 4).clamp(12, 32) as u16;
-            (w, h)
+            overlay::centered(area, 90, 50, 110, h)
         } else {
-            ((area.width as f32 * 0.8).clamp(50.0, 80.0) as u16, 12u16)
+            overlay::centered(area, 80, 50, 80, 12)
         };
-
-        let modal_area = centered_rect(modal_width, modal_height, area);
-
-        // Modal background
-        let block = Block::default()
-            .title(" Approve Tool Call? ")
-            .borders(Borders::ALL)
-            .border_style(
-                self.theme
-                    .style(SemanticRole::Error)
-                    .add_modifier(Modifier::BOLD),
-            )
-            .style(
-                self.theme
-                    .style_bg(SemanticRole::CanvasFg, SemanticRole::CanvasBg),
-            );
-
-        let inner = RRect {
-            x: modal_area.x + 1,
-            y: modal_area.y + 1,
-            width: modal_area.width.saturating_sub(2),
-            height: modal_area.height.saturating_sub(2),
-        };
-
-        block.render(modal_area, buf);
+        let inner = overlay::modal_frame(
+            buf,
+            modal_area,
+            "Approve tool call?",
+            Some("Enter allow · Esc deny · ←/→ choose"),
+            Tone::Warn,
+            &self.theme,
+        );
 
         // Content layout
         let content_layout = Layout::default()
@@ -268,8 +248,13 @@ impl ApprovalModal {
 
         // Tool name
         let mut tool_name = vec![
-            Span::styled("Tool: ", self.theme.style(SemanticRole::CanvasMuted)),
-            Span::styled(&request.tool, self.chip_style(SemanticRole::Tool)),
+            Span::styled("Tool ", self.theme.style(SemanticRole::CanvasMuted)),
+            Span::styled(
+                &request.tool,
+                self.theme
+                    .style(SemanticRole::Tool)
+                    .add_modifier(Modifier::BOLD),
+            ),
         ];
         if let Some(diff) = diff {
             tool_name.push(Span::raw(" "));
@@ -292,7 +277,7 @@ impl ApprovalModal {
 
             let args_lines = vec![
                 Line::from(vec![Span::styled(
-                    "Args: ",
+                    "Args",
                     self.theme.style(SemanticRole::CanvasMuted),
                 )]),
                 Line::from(vec![Span::styled(
@@ -309,7 +294,7 @@ impl ApprovalModal {
         let total: u16 = BUTTON_LABELS.iter().map(|l| l.len() as u16).sum::<u16>()
             + BUTTON_GAP * (BUTTON_LABELS.len() as u16 - 1);
         let row = content_layout[3];
-        let mut x = row.x + row.width.saturating_sub(total) / 2;
+        let mut x = row.x + row.width.saturating_sub(total);
         let mut rects = [RRect::default(); 3];
         for (rect, label) in rects.iter_mut().zip(BUTTON_LABELS) {
             let w = label.len() as u16;
@@ -318,7 +303,7 @@ impl ApprovalModal {
         }
         self.button_rects.set(rects);
         Paragraph::new(buttons)
-            .alignment(Alignment::Center)
+            .alignment(Alignment::Right)
             .render(content_layout[3], buf);
     }
 
@@ -357,76 +342,27 @@ impl ApprovalModal {
         .render(hint_row, buf);
     }
 
-    /// Render the three action buttons.
+    /// Render the three actions: the focused one as a solid accent pill, the others as
+    /// bracketed text in their semantic color.
     fn render_buttons(&self) -> Line<'_> {
-        let buttons = [
-            (" Allow ", ApprovalDecision::Allow),
-            (" Deny ", ApprovalDecision::Deny),
-            (" Allow Always ", ApprovalDecision::AllowAlways),
-        ];
-
+        let roles = [SemanticRole::Ok, SemanticRole::Error, SemanticRole::Warn];
+        let gap = " ".repeat(BUTTON_GAP as usize);
         let mut spans = Vec::new();
-
-        for (i, (label, _)) in buttons.iter().enumerate() {
-            let is_focused = i == self.focused_button;
-
-            let style = if is_focused {
+        for (i, (label, role)) in BUTTON_LABELS.iter().zip(roles).enumerate() {
+            if i > 0 {
+                spans.push(Span::raw(gap.clone()));
+            }
+            let style = if i == self.focused_button {
                 self.theme
-                    .style_bg(SemanticRole::CanvasBg, SemanticRole::Tool)
-                    .add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
-            } else if i == 1 {
-                // Deny button gets error styling
-                self.theme
-                    .style_bg(SemanticRole::CanvasBg, SemanticRole::Error)
-                    .add_modifier(Modifier::BOLD)
-            } else if i == 2 {
-                // Allow Always gets warn styling
-                self.theme
-                    .style_bg(SemanticRole::CanvasBg, SemanticRole::Warn)
+                    .style_bg(SemanticRole::CanvasBg, SemanticRole::Accent)
                     .add_modifier(Modifier::BOLD)
             } else {
-                // Allow gets ok styling
-                self.theme
-                    .style_bg(SemanticRole::CanvasBg, SemanticRole::Ok)
-                    .add_modifier(Modifier::BOLD)
+                self.theme.style(role)
             };
-
-            spans.push(Span::styled(label.to_string(), style));
-            spans.push(Span::raw("  "));
+            spans.push(Span::styled(*label, style));
         }
-
-        // Remove trailing spaces
-        if let Some(last) = spans.last_mut()
-            && last.content.as_ref().trim().is_empty()
-        {
-            spans.pop();
-        }
-
         Line::from(spans)
     }
-
-    /// Get chip style for a semantic role.
-    fn chip_style(&self, role: SemanticRole) -> Style {
-        let (fg, bg) = match role {
-            SemanticRole::Tool => (SemanticRole::CanvasBg, SemanticRole::Tool),
-            SemanticRole::Ok => (SemanticRole::CanvasBg, SemanticRole::Ok),
-            SemanticRole::Error => (SemanticRole::CanvasBg, SemanticRole::Error),
-            SemanticRole::Warn => (SemanticRole::CanvasBg, SemanticRole::Warn),
-            SemanticRole::Pending => (SemanticRole::CanvasBg, SemanticRole::Pending),
-            _ => (SemanticRole::CanvasFg, SemanticRole::CanvasBg),
-        };
-        Style::default()
-            .fg(self.theme.color(fg))
-            .bg(self.theme.color(bg))
-            .add_modifier(Modifier::BOLD)
-    }
-}
-
-/// Helper to create a centered rect.
-fn centered_rect(width: u16, height: u16, r: RRect) -> RRect {
-    let x = r.x.saturating_add((r.width.saturating_sub(width)) / 2);
-    let y = r.y.saturating_add((r.height.saturating_sub(height)) / 2);
-    RRect::new(x, y, width.min(r.width), height.min(r.height))
 }
 
 impl Default for ApprovalModal {

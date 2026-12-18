@@ -4,6 +4,7 @@
 //! Step 1: Provider kind → Step 2: Base URL → Step 3: API key → optional SOCKS5 proxy →
 //! Step 5: Model → Step 6: Confirm & write. Writes the user config on save.
 
+use super::overlay::{self, Tone};
 use crate::events::ConfigModalAction;
 use crate::ui::theme::{SemanticRole, Theme};
 use ratatui::{
@@ -11,7 +12,7 @@ use ratatui::{
     layout::{Alignment, Rect as RRect},
     style::Modifier,
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph, Widget},
+    widgets::{Paragraph, Widget},
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -924,34 +925,16 @@ impl ConfigModal {
             return;
         }
 
-        Clear.render(area, buf);
-
-        let panel_width = (area.width as f32 * 0.7).clamp(50.0, 100.0) as u16;
-        let panel_height = 20u16;
-
-        let panel_area = centered_rect(panel_width, panel_height, area);
-
-        let block = Block::default()
-            .title(format!(" {} ", self.step_title()))
-            .borders(Borders::ALL)
-            .border_style(
-                self.theme
-                    .style(SemanticRole::Tool)
-                    .add_modifier(Modifier::BOLD),
-            )
-            .style(
-                self.theme
-                    .style_bg(SemanticRole::CanvasFg, SemanticRole::CanvasBg),
-            );
-
-        let inner = RRect {
-            x: panel_area.x + 1,
-            y: panel_area.y + 1,
-            width: panel_area.width.saturating_sub(2),
-            height: panel_area.height.saturating_sub(2),
-        };
-
-        block.render(panel_area, buf);
+        // 18 body rows plus the frame and its padding.
+        let panel_area = overlay::centered(area, 70, 50, 100, 18 + overlay::chrome_height());
+        let inner = overlay::modal_frame(
+            buf,
+            panel_area,
+            &self.step_title(),
+            None,
+            Tone::Normal,
+            &self.theme,
+        );
         self.inner_area.set(inner);
 
         let mut lines: Vec<Line> = Vec::new();
@@ -980,11 +963,9 @@ impl ConfigModal {
             ConfigStep::Confirm => self.render_confirm_step(&mut lines),
         }
 
-        let paragraph = Paragraph::new(lines)
+        Paragraph::new(lines)
             .alignment(Alignment::Left)
-            .style(self.theme.style(SemanticRole::CanvasBg));
-
-        paragraph.render(inner, buf);
+            .render(inner, buf);
     }
 
     fn render_provider_step(&self, lines: &mut Vec<Line>) {
@@ -997,20 +978,18 @@ impl ConfigModal {
         lines.push(Line::from(""));
 
         let providers = ProviderKind::all();
+        let width = self.inner_area.get().width as usize;
         for (idx, provider) in providers.iter().enumerate() {
             let selected = idx == self.provider_selected;
-            let marker = if selected { "▸ " } else { "  " };
-            let style = if selected {
-                self.theme
-                    .style(SemanticRole::Tool)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                self.theme.style(SemanticRole::CanvasFg)
-            };
-            lines.push(Line::from(vec![
-                Span::styled(marker, style),
-                Span::styled(provider.label(), style),
-            ]));
+            lines.push(overlay::selected_row(
+                vec![Span::styled(
+                    provider.label(),
+                    self.theme.style(SemanticRole::CanvasFg),
+                )],
+                width,
+                selected,
+                &self.theme,
+            ));
         }
         lines.push(Line::from(""));
         lines.push(Line::from(vec![Span::styled(
@@ -1202,19 +1181,17 @@ impl ConfigModal {
                 let offset = self
                     .model_highlight
                     .map_or(0, |h| h.saturating_sub(max_rows - 1));
+                let width = self.inner_area.get().width as usize;
                 for (pos, &i) in matches.iter().enumerate().skip(offset).take(max_rows) {
-                    let selected = self.model_highlight == Some(pos);
-                    let style = if selected {
-                        self.theme
-                            .style(SemanticRole::Tool)
-                            .add_modifier(Modifier::BOLD)
-                    } else {
-                        self.theme.style(SemanticRole::CanvasFg)
-                    };
-                    list_rows.push(Line::from(vec![Span::styled(
-                        format!("{}{}", if selected { "▸ " } else { "  " }, labels[i]),
-                        style,
-                    )]));
+                    list_rows.push(overlay::selected_row(
+                        vec![Span::styled(
+                            labels[i].clone(),
+                            self.theme.style(SemanticRole::CanvasFg),
+                        )],
+                        width,
+                        self.model_highlight == Some(pos),
+                        &self.theme,
+                    ));
                 }
                 let hidden = matches.len().saturating_sub(offset + max_rows);
                 if hidden > 0 {
@@ -1579,13 +1556,6 @@ impl Default for ConfigModal {
     fn default() -> Self {
         Self::new(crate::ui::theme::Theme::default_dark())
     }
-}
-
-/// Helper to create a centered rect.
-fn centered_rect(width: u16, height: u16, r: RRect) -> RRect {
-    let x = r.x.saturating_add((r.width.saturating_sub(width)) / 2);
-    let y = r.y.saturating_add((r.height.saturating_sub(height)) / 2);
-    RRect::new(x, y, width.min(r.width), height.min(r.height))
 }
 
 #[cfg(test)]

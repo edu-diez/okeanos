@@ -6,6 +6,7 @@
 //! without options). `Esc` or `Ctrl+C` dismisses the question. Several open questions
 //! (concurrent sub-agents) queue: the oldest shows first.
 
+use super::overlay::{self, Tone};
 use crate::events::{Answer, Question};
 use crate::ui::theme::{SemanticRole, Theme};
 use ratatui::{
@@ -13,7 +14,7 @@ use ratatui::{
     layout::Rect as RRect,
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph, Widget},
+    widgets::{Paragraph, Widget},
 };
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
@@ -314,13 +315,13 @@ impl QuestionCard {
         let width = ((u32::from(area.width) * 4 / 5) as u16)
             .clamp(50, 90)
             .min(area.width);
-        let inner_w = usize::from(width.saturating_sub(4)).max(1);
-        // Borders plus a spare row above and below the card.
+        let inner_w = usize::from(width.saturating_sub(overlay::chrome_width(&self.theme))).max(1);
+        // A spare row above and below the card.
         let avail_h = usize::from(area.height.saturating_sub(2)).max(5);
 
         let hint = self.hint();
         let mut question_lines: Vec<String> = super::wrap_text(&question.question, inner_w);
-        let fixed = 2 /* borders */ + 1 /* gap */ + 1 /* hint */;
+        let fixed = usize::from(overlay::chrome_height()) + 1 /* gap */;
         let body = |lines: &Vec<String>, rows: usize| lines.len() + rows;
         let content = if self.typing {
             self.text_rows(question, inner_w)
@@ -348,25 +349,11 @@ impl QuestionCard {
         let card = RRect::new(x, y, width, height);
         self.card_rect.set(card);
 
-        Clear.render(card, buf);
         let title = match self.queued() {
-            0 => " Question ".to_string(),
-            n => format!(" Question · {n} more waiting "),
+            0 => "Question".to_string(),
+            n => format!("Question · {n} more waiting"),
         };
-        let block = Block::default()
-            .title(title)
-            .borders(Borders::ALL)
-            .border_style(
-                self.theme
-                    .style(SemanticRole::Tool)
-                    .add_modifier(Modifier::BOLD),
-            )
-            .style(
-                self.theme
-                    .style_bg(SemanticRole::CanvasFg, SemanticRole::CanvasBg),
-            );
-        let inner = block.inner(card);
-        block.render(card, buf);
+        let inner = overlay::modal_frame(buf, card, &title, Some(&hint), Tone::Normal, &self.theme);
 
         let mut lines: Vec<Line> = question_lines
             .into_iter()
@@ -383,24 +370,7 @@ impl QuestionCard {
             lines.push(line);
         }
         *self.row_rects.borrow_mut() = rects;
-        Paragraph::new(lines).render(
-            RRect {
-                height: inner.height.saturating_sub(1),
-                ..inner
-            },
-            buf,
-        );
-        let hint_row = RRect::new(
-            inner.x,
-            inner.y + inner.height.saturating_sub(1),
-            inner.width,
-            1,
-        );
-        Paragraph::new(Line::from(Span::styled(
-            hint,
-            self.theme.style(SemanticRole::CanvasMuted),
-        )))
-        .render(hint_row, buf);
+        Paragraph::new(lines).render(inner, buf);
     }
 
     fn hint(&self) -> String {
@@ -436,27 +406,23 @@ impl QuestionCard {
             );
         for (i, (label, description)) in labels.enumerate() {
             let selected = i == self.selected;
-            let marker = if selected { "▸" } else { " " };
-            let head = format!("{marker} {}. ", i + 1);
-            let label = fit(label, width.saturating_sub(head.width()));
-            let style = if selected {
-                self.theme
-                    .style_bg(SemanticRole::CanvasBg, SemanticRole::Tool)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                self.theme.style(SemanticRole::CanvasFg)
-            };
+            let head = format!("{}. ", i + 1);
+            let head_w = overlay::MARKER.width() + head.width();
+            let label = fit(label, width.saturating_sub(head_w));
+            let style = self.theme.style(SemanticRole::CanvasFg);
             rows.push((
-                Line::from(vec![
-                    Span::styled(head.clone(), style),
-                    Span::styled(label, style),
-                ]),
+                overlay::selected_row(
+                    vec![Span::styled(head, style), Span::styled(label, style)],
+                    width,
+                    selected,
+                    &self.theme,
+                ),
                 Some(i),
             ));
             if let Some(description) = description
                 && (all_descriptions || selected)
             {
-                let indent = " ".repeat(head.width());
+                let indent = " ".repeat(head_w);
                 let text = fit(description, width.saturating_sub(indent.len()));
                 rows.push((
                     Line::from(vec![
@@ -499,7 +465,7 @@ impl QuestionCard {
             ),
             (
                 Line::from(vec![
-                    Span::styled("▏", self.theme.style(SemanticRole::Tool)),
+                    Span::styled("› ", self.theme.style(SemanticRole::Accent)),
                     Span::styled(before, plain),
                     Span::styled(under, cursor),
                     Span::styled(after, plain),

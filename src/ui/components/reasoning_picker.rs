@@ -1,13 +1,13 @@
 //! Session-local reasoning-level picker used by `/thinking`.
 
+use super::overlay::{self, Tone};
 use super::rect_contains;
 use crate::ui::theme::{SemanticRole, Theme};
 use ratatui::{
     buffer::Buffer,
     layout::{Alignment, Rect as RRect},
-    style::Modifier,
-    text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph, Widget},
+    text::Span,
+    widgets::{Paragraph, Widget},
 };
 use std::cell::Cell;
 use std::sync::Arc;
@@ -149,45 +149,32 @@ impl ReasoningPicker {
         if !self.visible {
             return;
         }
-        let width = area.width.min(60).min(area.width.max(30));
         let visible_count = self.levels.len().min(10);
-        let height = (visible_count as u16 + 4).min(area.height);
-        let panel = RRect::new(
-            area.x + area.width.saturating_sub(width) / 2,
-            area.y + area.height.saturating_sub(height) / 2,
-            width,
-            height,
+        let panel = overlay::centered(
+            area,
+            40,
+            30,
+            60,
+            visible_count as u16 + overlay::chrome_height(),
         );
-        Clear.render(panel, buf);
-        Block::default()
-            .title(format!(" Thinking · {} ", self.model))
-            .borders(Borders::ALL)
-            .border_style(
-                self.theme
-                    .style(SemanticRole::Tool)
-                    .add_modifier(Modifier::BOLD),
-            )
-            .style(
-                self.theme
-                    .style_bg(SemanticRole::CanvasFg, SemanticRole::CanvasBg),
-            )
-            .render(panel, buf);
+        let inner = overlay::modal_frame(
+            buf,
+            panel,
+            &format!("Thinking · {}", self.model),
+            Some("↑/↓ choose · Enter set · Esc cancel"),
+            Tone::Normal,
+            &self.theme,
+        );
         self.panel.set(panel);
 
-        let inner = RRect::new(
-            panel.x + 1,
-            panel.y + 1,
-            panel.width.saturating_sub(2),
-            panel.height.saturating_sub(2),
-        );
-        let rows_count = inner.height.saturating_sub(1) as usize;
+        let rows_count = inner.height as usize;
         let start = self
             .first_visible
             .min(self.levels.len().saturating_sub(rows_count));
         let end = (start + rows_count).min(self.levels.len());
         self.rows.set((inner.y, start, end.saturating_sub(start)));
         let muted = self.theme.style(SemanticRole::CanvasMuted);
-        let mut lines = self.levels[start..end]
+        let lines = self.levels[start..end]
             .iter()
             .enumerate()
             .map(|(offset, level)| {
@@ -195,28 +182,18 @@ impl ReasoningPicker {
                 let name = level.as_deref().unwrap_or("default (model decides)");
                 let current = level.as_deref() == self.current.as_deref()
                     || (level.is_none() && self.current.is_none());
-                let marker = if index == self.selected { "▸ " } else { "  " };
                 let suffix = if current { " (current)" } else { "" };
-                let line = Line::from(vec![
-                    Span::raw(marker),
-                    Span::raw(name.to_string()),
-                    Span::styled(suffix.to_string(), muted),
-                ]);
-                if index == self.selected {
-                    line.style(
-                        self.theme
-                            .style(SemanticRole::Tool)
-                            .add_modifier(Modifier::REVERSED),
-                    )
-                } else {
-                    line
-                }
+                overlay::selected_row(
+                    vec![
+                        Span::raw(name.to_string()),
+                        Span::styled(suffix.to_string(), muted),
+                    ],
+                    inner.width as usize,
+                    index == self.selected,
+                    &self.theme,
+                )
             })
             .collect::<Vec<_>>();
-        if inner.height > 0 {
-            let hint = Line::from(Span::styled("↑/↓ choose · Enter set · Esc cancel", muted));
-            lines.push(hint);
-        }
         Paragraph::new(lines)
             .alignment(Alignment::Left)
             .render(inner, buf);

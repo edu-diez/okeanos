@@ -23,9 +23,7 @@ use ratatui::{
     layout::Rect as RRect,
     style::{Modifier, Style},
     text::{Line, Span},
-    widgets::{
-        Block, Borders, Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget, Widget,
-    },
+    widgets::{Scrollbar, ScrollbarOrientation, ScrollbarState, StatefulWidget, Widget},
 };
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -134,7 +132,7 @@ impl std::str::FromStr for ShowThinking {
 }
 
 /// Typing indicator animation frames.
-const TYPING_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const TYPING_FRAMES: &[&str] = super::SPINNER;
 
 /// Braille spinner frames for streaming.
 const SPINNER_FRAMES: &[&str] = &["⠁", "⠂", "⠄", "⠂"];
@@ -381,13 +379,26 @@ impl ConversationPane {
     /// (`queued`, `steering`) and the text.
     fn waiting_rows(&self, label: &str, text: &str, width: usize) -> Vec<Line<'static>> {
         let muted = self.theme.style(SemanticRole::CanvasMuted);
-        let chip = muted;
         let line = Line::from(vec![
-            Span::styled(" user ", chip),
+            Span::styled("▌", muted),
             Span::raw(" "),
             Span::styled(format!("{label} · {}", diff_view::clean(text)), muted),
         ]);
         wrap_block(vec![line], width, true)
+    }
+
+    /// A user message: every row led by the accent bar, on the surface tint.
+    fn user_body(&self, lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>> {
+        let bar = self.theme.style(SemanticRole::Accent);
+        let tint = Style::default().bg(self.theme.color(SemanticRole::Surface));
+        wrap_block(lines, width, false)
+            .into_iter()
+            .map(|line| {
+                let mut spans = vec![Span::styled("▌ ", bar)];
+                spans.extend(line.spans);
+                Line::from(spans).style(tint)
+            })
+            .collect()
     }
 
     /// Set how thinking blocks are shown (`Hidden` renders nothing, also for blocks already built).
@@ -1285,8 +1296,8 @@ impl ConversationPane {
 
     /// Render the conversation pane.
     pub fn render(&mut self, area: RRect, buf: &mut Buffer) {
-        // Borders (2) + horizontal padding (2) + the selection marker's column (2).
-        let wrap_width = (area.width as usize).saturating_sub(6).max(1);
+        // Gutter and its gap (2) + the scrollbar column (1) + one spare cell.
+        let wrap_width = (area.width as usize).saturating_sub(4).max(1);
 
         // Find cross-message groups of completed read-only calls (sorted by `start`).
         self.cross_groups = self.find_cross_groups();
@@ -1380,19 +1391,13 @@ impl ConversationPane {
             })
             .collect();
 
-        // The block is drawn at `area` itself, so every pane's frame is flush with its region.
-        let block = Block::default()
-            .title(" Conversation ")
-            .title_style(self.theme.title_style())
-            .borders(Borders::ALL)
-            .padding(ratatui::widgets::Padding::horizontal(1))
-            .border_style(self.theme.style(SemanticRole::CanvasBorder))
-            .style(
-                self.theme
-                    .style_bg(SemanticRole::CanvasFg, SemanticRole::CanvasBg),
-            );
-        let content = block.inner(area);
-        block.render(area, buf);
+        // No frame: the gutter is column 0 and the scrollbar keeps the last column.
+        buf.set_style(
+            area,
+            self.theme
+                .style_bg(SemanticRole::CanvasFg, SemanticRole::CanvasBg),
+        );
+        let content = RRect::new(area.x, area.y, area.width.saturating_sub(1), area.height);
 
         // Where the view sits, in rows of all messages stacked: following the stream, or
         // where the user left it, moved only to bring the selection into view.
@@ -1436,7 +1441,8 @@ impl ConversationPane {
         let canvas = self
             .theme
             .style_bg(SemanticRole::CanvasFg, SemanticRole::CanvasBg);
-        let highlight = Style::default().bg(self.theme.color(SemanticRole::CanvasBorder));
+        let highlight = Style::default().bg(self.theme.color(SemanticRole::Selection));
+        let marker = self.theme.style(SemanticRole::Accent);
         let text_x = content.x + 2;
         let text_width = content.width.saturating_sub(2);
         for (i, lines) in items.iter().enumerate() {
@@ -1447,6 +1453,8 @@ impl ConversationPane {
             if top >= scroll + view {
                 break;
             }
+            // The marker goes on the first row with content, past the role-change spacer.
+            let marker_row = lines.iter().position(|l| l.width() > 0).unwrap_or(0);
             for line_no in 0..height {
                 let row = top + line_no;
                 if row < scroll || row >= scroll + view {
@@ -1455,8 +1463,8 @@ impl ConversationPane {
                 let y = content.y + (row - scroll) as u16;
                 let row_area = RRect::new(content.x, y, content.width, 1);
                 buf.set_style(row_area, canvas);
-                if selected == Some(i) && line_no == 0 {
-                    buf.set_string(content.x, y, "► ", canvas);
+                if selected == Some(i) && line_no == marker_row {
+                    buf.set_string(content.x, y, "▎", marker);
                 }
                 if let Some(line) = lines.get(line_no) {
                     line.clone()
@@ -1484,20 +1492,20 @@ impl ConversationPane {
         self.render_jump_to_latest(content, buf);
     }
 
-    /// A scrollbar on the right border while the content is taller than the pane.
+    /// A thin scrollbar in the pane's last column while the content is taller than the pane.
     fn render_scrollbar(&mut self, area: RRect, buf: &mut Buffer) {
         self.scrollbar_hit = RRect::default();
         let max = self.max_scroll();
-        if max == 0 || area.height <= 2 {
+        if max == 0 || area.height == 0 || area.width == 0 {
             return;
         }
-        let track = RRect::new(area.x, area.y + 1, area.width, area.height - 2);
+        let track = area;
         let bar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
             .begin_symbol(None)
             .end_symbol(None)
             .track_symbol(Some("│"))
-            .thumb_symbol("█")
-            .track_style(self.theme.style(SemanticRole::CanvasBorder))
+            .thumb_symbol("▐")
+            .track_style(self.theme.style(SemanticRole::Faint))
             .thumb_style(self.theme.style(SemanticRole::CanvasMuted));
         // With `max + 1` positions and a viewport of `view_rows`, the thumb reaches both ends.
         let mut state = ScrollbarState::new(max + 1)
@@ -1523,7 +1531,13 @@ impl ConversationPane {
             content.x + content.width - w,
             content.y + content.height - 1,
         );
-        buf.set_string(x, y, label, self.chip_style(SemanticRole::Tool));
+        buf.set_string(
+            x,
+            y,
+            label,
+            self.theme
+                .style_bg(SemanticRole::Accent, SemanticRole::Surface),
+        );
         self.jump_hit = RRect::new(x, y, w, 1);
     }
 
@@ -1543,20 +1557,11 @@ impl ConversationPane {
         let mut headers = Vec::new();
 
         let body_width = width.saturating_sub(2).max(1);
+        // A role change gets a spacer row; the role glyph then leads its first row.
         if show_header {
-            let (label, role) = match msg.message.role {
-                MessageRole::User => ("[user]", SemanticRole::User),
-                MessageRole::Assistant => ("[assistant]", SemanticRole::Assistant),
-                MessageRole::Tool => ("[tool]", SemanticRole::Tool),
-                MessageRole::System => ("[system]", SemanticRole::System),
-            };
-            lines.extend(super::wrap_line(
-                Line::from(Span::styled(label, self.chip_style(role))),
-                width,
-                0,
-                0,
-            ));
+            lines.push(Line::default());
         }
+        let first_row = lines.len();
 
         match msg.message.role {
             MessageRole::User => {
@@ -1571,7 +1576,7 @@ impl ConversationPane {
                     msg.message.content.clone(),
                     self.theme.style(SemanticRole::User),
                 ));
-                lines.extend(message_body(vec![Line::from(spans)], body_width));
+                lines.extend(self.user_body(vec![Line::from(spans)], body_width));
             }
             MessageRole::Assistant => {
                 let thinking = self.thinking_rows(msg, body_width);
@@ -1649,6 +1654,18 @@ impl ConversationPane {
             ));
         }
 
+        if show_header {
+            let glyph = match msg.message.role {
+                MessageRole::User => None,
+                MessageRole::Assistant => Some(("●", SemanticRole::Assistant)),
+                MessageRole::Tool => Some(("◇", SemanticRole::Tool)),
+                MessageRole::System => Some(("◇", SemanticRole::System)),
+            };
+            if let Some((glyph, role)) = glyph {
+                lead_with(&mut lines, first_row, glyph, self.theme.style(role));
+            }
+        }
+
         // Truncate if too many lines (unless the user asked for whole diffs)
         if lines.len() > MAX_MESSAGE_LINES && !msg.tool_calls.iter().any(|tc| tc.show_all) {
             lines.truncate(MAX_MESSAGE_LINES);
@@ -1702,7 +1719,7 @@ impl ConversationPane {
             status.push_str(&format!(" · {failed} failed"));
         }
         Line::from(vec![
-            Span::raw("  │ "),
+            self.rail("  │ "),
             Span::styled(
                 if open { "▼ " } else { "▶ " },
                 self.theme.style(SemanticRole::CanvasMuted),
@@ -1714,6 +1731,11 @@ impl ConversationPane {
             ),
             Span::styled(status, self.theme.style(role)),
         ])
+    }
+
+    /// The `│` rail that tool, thinking and live rows hang from, drawn faint.
+    fn rail(&self, indent: &'static str) -> Span<'static> {
+        Span::styled(indent, self.theme.style(SemanticRole::Faint))
     }
 
     /// Row for a cross-message group of read-only calls.
@@ -1735,7 +1757,7 @@ impl ConversationPane {
             String::new()
         };
         Line::from(vec![
-            Span::raw("  │ "),
+            self.rail("  │ "),
             Span::styled(
                 if open { "▼ " } else { "▶ " },
                 self.theme.style(SemanticRole::CanvasMuted),
@@ -1761,24 +1783,25 @@ impl ConversationPane {
         let mut headers = Vec::new();
 
         if show_header {
-            lines.extend(super::wrap_line(
-                Line::from(Span::styled(
-                    "[assistant]",
-                    self.chip_style(SemanticRole::Assistant),
-                )),
-                width,
-                0,
-                0,
-            ));
+            lines.push(Line::default());
         }
 
         // Group header row
         headers.push((lines.len(), HeaderKind::CrossGroup, 0));
+        let first_row = lines.len();
         lines.extend(wrap_block(
             vec![self.cross_group_row(group, open)],
             width,
             false,
         ));
+        if show_header {
+            lead_with(
+                &mut lines,
+                first_row,
+                "●",
+                self.theme.style(SemanticRole::Assistant),
+            );
+        }
 
         if !open {
             return (lines, headers);
@@ -1912,7 +1935,7 @@ impl ConversationPane {
                 .lines()
                 .map(|l| {
                     Line::from(vec![
-                        Span::raw(THINKING_INDENT),
+                        self.rail(THINKING_INDENT),
                         Span::styled(diff_view::clean(l), style),
                     ])
                 })
@@ -1924,7 +1947,7 @@ impl ConversationPane {
                 body.insert(
                     0,
                     Line::from(vec![
-                        Span::raw(THINKING_INDENT),
+                        self.rail(THINKING_INDENT),
                         Span::styled(format!("… {skipped} earlier lines"), style),
                     ]),
                 );
@@ -1958,7 +1981,7 @@ impl ConversationPane {
         let expand_glyph = if expanded { "▼" } else { "▶" };
 
         let mut header = vec![
-            Span::raw(indent),
+            self.rail(indent),
             Span::styled(expand_glyph, muted),
             Span::raw(" "),
             Span::styled(status_glyph, self.theme.style(status_role)),
@@ -2001,7 +2024,7 @@ impl ConversationPane {
         }
         let detail = |text: &str, style: Style| {
             Line::from(vec![
-                Span::raw(indent),
+                self.rail(indent),
                 Span::raw("  "),
                 Span::styled(diff_view::clean(text), style),
             ])
@@ -2040,7 +2063,7 @@ impl ConversationPane {
             .iter()
             .map(|line| {
                 Line::from(vec![
-                    Span::raw("  │   "),
+                    self.rail("  │   "),
                     Span::styled(
                         diff_view::clean(line),
                         self.theme.style(SemanticRole::CanvasMuted),
@@ -2079,7 +2102,7 @@ impl ConversationPane {
         let expand_glyph = if expanded { "▼" } else { "▶" };
 
         lines.push(Line::from(vec![
-            Span::raw(indent),
+            self.rail(indent),
             Span::styled(expand_glyph, self.theme.style(SemanticRole::CanvasMuted)),
             Span::raw(" "),
             Span::styled(status_glyph, self.theme.style(status_role)),
@@ -2101,14 +2124,14 @@ impl ConversationPane {
             // Show output
             for line in tr.result.output.lines().take(30) {
                 lines.push(Line::from(vec![
-                    Span::raw(indent),
+                    self.rail(indent),
                     Span::raw("  "),
                     Span::styled(line.to_string(), self.theme.style(SemanticRole::System)),
                 ]));
             }
             if tr.result.output.lines().count() > 30 {
                 lines.push(Line::from(vec![
-                    Span::raw(indent),
+                    self.rail(indent),
                     Span::raw("  "),
                     Span::styled(
                         "... (truncated)",
@@ -2439,6 +2462,38 @@ fn wrap_block<'a>(lines: Vec<Line<'a>>, width: usize, chip: bool) -> Vec<Line<'a
         .collect()
 }
 
+/// Put `glyph` in place of the two-cell indent of row `row`, if that row has one. The
+/// indent may be split over several spans by wrapping.
+fn lead_with(lines: &mut [Line<'_>], row: usize, glyph: &'static str, style: Style) {
+    let Some(line) = lines.get_mut(row) else {
+        return;
+    };
+    let lead: String = line
+        .spans
+        .iter()
+        .flat_map(|s| s.content.chars())
+        .take(2)
+        .collect();
+    if lead != "  " {
+        return;
+    }
+    let mut cut = 2;
+    for span in line.spans.iter_mut() {
+        let take = span.content.chars().take(cut).count();
+        *span = Span::styled(
+            span.content.chars().skip(take).collect::<String>(),
+            span.style,
+        );
+        cut -= take;
+        if cut == 0 {
+            break;
+        }
+    }
+    line.spans.retain(|s| !s.content.is_empty());
+    line.spans
+        .insert(0, Span::styled(format!("{glyph} "), style));
+}
+
 fn message_body(lines: Vec<Line<'static>>, width: usize) -> Vec<Line<'static>> {
     wrap_block(lines, width, false)
         .into_iter()
@@ -2540,9 +2595,10 @@ mod tests {
                 let area = RRect::new(0, 0, w, h);
                 let mut buf = Buffer::empty(area);
                 pane.render(area, &mut buf);
-                let frame: Vec<String> = (1..h - 1)
+                // Text starts at column 2, after the selection gutter.
+                let frame: Vec<String> = (0..h)
                     .map(|y| {
-                        (4..w - 2)
+                        (2..w - 1)
                             .map(|x| buf[(x, y)].symbol())
                             .collect::<String>()
                             .trim_end()
@@ -2552,10 +2608,10 @@ mod tests {
                 assert_eq!(
                     &frame[..18],
                     [
-                        "[user]",
-                        "  Explain Model.",
-                        "[assistant]",
-                        "  ## Summary",
+                        "",
+                        "▌ Explain Model.",
+                        "",
+                        "● Summary",
                         "",
                         "  Use Model and tools.",
                         "",
@@ -2575,22 +2631,23 @@ mod tests {
                 );
                 let sources = "Sources: One (https://one.example), Two (https://two.example).";
                 assert_eq!(frame[18].trim(), sources);
-                assert_eq!(buf[(4, 1)].fg, pane.theme.color(SemanticRole::User));
-                assert_eq!(buf[(4, 3)].fg, pane.theme.color(SemanticRole::Assistant));
+                let theme = &pane.theme;
+                assert_eq!(buf[(2, 1)].fg, theme.color(SemanticRole::Accent));
+                assert_eq!(buf[(4, 1)].fg, theme.color(SemanticRole::User));
+                assert_eq!(buf[(4, 1)].bg, theme.color(SemanticRole::Surface));
+                assert_eq!(buf[(2, 3)].fg, theme.color(SemanticRole::Assistant));
+                assert_eq!(buf[(0, 3)].symbol(), "▎", "the marker skips the spacer row");
                 assert_ne!(
-                    buf[(4, 3)].bg,
-                    buf[(10, 6)].bg,
+                    buf[(4, 5)].bg,
+                    buf[(8, 5)].bg,
                     "code has a distinct background"
                 );
-                assert!(buf[(20, 6)].modifier.contains(Modifier::BOLD));
+                assert!(buf[(18, 5)].modifier.contains(Modifier::BOLD));
 
-                pane.update_hover(20, 19);
+                pane.update_hover(20, 18);
                 pane.render(area, &mut buf);
-                assert!((4..w - 2).all(|x| !buf[(x, 19)].modifier.contains(Modifier::UNDERLINED)));
-                assert_eq!(
-                    buf[(4, 19)].bg,
-                    pane.theme.color(SemanticRole::CanvasBorder)
-                );
+                assert!((2..w - 1).all(|x| !buf[(x, 18)].modifier.contains(Modifier::UNDERLINED)));
+                assert_eq!(buf[(4, 18)].bg, pane.theme.color(SemanticRole::Selection));
             }
         }
     }
@@ -2839,18 +2896,17 @@ mod tests {
         let area = RRect::new(0, 0, 80, 20);
         pane.render(area, &mut Buffer::empty(area));
 
-        // Message content occupies the first row(s); the header is recorded per message.
+        // A spacer row, then the message text; the tool header is recorded per message.
         let (header_line, _, _) = pane.headers[0][0];
-        let first_row = 1;
-        pane.handle_mouse(click(10, first_row));
+        pane.handle_mouse(click(10, 1));
         assert!(!pane.messages[0].tool_calls[0].expanded);
         assert!(!pane.auto_scroll);
 
-        pane.handle_mouse(click(10, first_row + header_line as u16));
+        pane.handle_mouse(click(10, header_line as u16));
         assert!(pane.messages[0].tool_calls[0].expanded);
     }
 
-    /// A pane of `n` two-row user messages (header and body).
+    /// A pane of `n` two-row user messages (spacer and body).
     fn pane_of_messages(n: usize) -> ConversationPane {
         let mut pane = ConversationPane::new(test_theme());
         for i in 0..n {
@@ -2872,18 +2928,18 @@ mod tests {
         use crate::ui::components::test_util::mouse;
         use crossterm::event::MouseEventKind;
         let mut pane = pane_of_messages(40);
-        let area = RRect::new(0, 0, 80, 12); // 10 rows of content
+        let area = RRect::new(0, 0, 80, 12); // 12 rows of content
         pane.render(area, &mut Buffer::empty(area));
-        assert_eq!(pane.scroll, 70);
+        assert_eq!(pane.scroll, 68);
 
         pane.handle_mouse(mouse(MouseEventKind::ScrollUp, 10, 5));
         assert!(!pane.auto_scroll);
-        assert_eq!(pane.scroll, 67, "three rows a notch");
+        assert_eq!(pane.scroll, 65, "three rows a notch");
         pane.render(area, &mut Buffer::empty(area));
-        assert_eq!(pane.scroll, 67, "the view stays where the user left it");
+        assert_eq!(pane.scroll, 65, "the view stays where the user left it");
 
         pane.handle_mouse(mouse(MouseEventKind::ScrollUp, 10, 5));
-        assert_eq!(pane.scroll, 64);
+        assert_eq!(pane.scroll, 62);
         pane.handle_mouse(mouse(MouseEventKind::ScrollDown, 10, 5));
         assert!(!pane.auto_scroll);
         // Scrolling down to the end follows the stream again.
@@ -2915,20 +2971,20 @@ mod tests {
         }
         pane.toggle_group(0, 0);
         let area = RRect::new(0, 0, 80, 12);
-        let top_row = |pane: &mut ConversationPane| {
+        let row_at = |pane: &mut ConversationPane, y: u16| {
             let mut buf = Buffer::empty(area);
             pane.render(area, &mut buf);
             (0..area.width)
-                .map(|x| buf[(x, 1)].symbol().to_string())
+                .map(|x| buf[(x, y)].symbol().to_string())
                 .collect::<String>()
         };
         assert_eq!(pane.messages.len(), 1);
         pane.scroll_to_top();
-        assert!(top_row(&mut pane).contains("[assistant]"));
+        assert!(row_at(&mut pane, 1).contains("● Working"));
 
         pane.handle_mouse(mouse(MouseEventKind::ScrollDown, 10, 5));
         assert_eq!(pane.scroll, 3);
-        let row = top_row(&mut pane);
+        let row = row_at(&mut pane, 0);
         assert!(row.contains("f0.rs"), "rows 0-2 scrolled off: {row}");
         assert_eq!(pane.selected(), Some(0));
     }
@@ -2941,25 +2997,26 @@ mod tests {
         let area = RRect::new(0, 0, 40, 12);
         let mut buf = Buffer::empty(area);
         pane.render(area, &mut buf);
-        let column: String = (1..11).map(|y| buf[(39, y)].symbol().to_string()).collect();
+        let column: String = (0..12).map(|y| buf[(39, y)].symbol().to_string()).collect();
         assert!(
-            column.contains('█'),
-            "thumb on the right border: {column:?}"
+            column.contains('▐') && column.contains('│'),
+            "thin thumb on a track in the last column: {column:?}"
         );
         assert_eq!(
             column.chars().last(),
-            Some('█'),
+            Some('▐'),
             "at the end: thumb at the bottom"
         );
+        assert_eq!(buf[(39, 0)].fg, pane.theme.color(SemanticRole::Faint));
 
         // Grab the track at the top: the view jumps to the start, and dragging down follows.
-        assert!(pane.handle_mouse(click(39, 1)));
+        assert!(pane.handle_mouse(click(39, 0)));
         assert!(pane.captures_mouse());
         assert_eq!(pane.scroll, 0);
-        pane.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 39, 10));
-        assert_eq!(pane.scroll, 70);
+        pane.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 39, 11));
+        assert_eq!(pane.scroll, 68);
         assert!(pane.auto_scroll);
-        pane.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 39, 10));
+        pane.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), 39, 11));
         assert!(!pane.captures_mouse());
 
         // Everything fits: no scrollbar.
@@ -2975,9 +3032,9 @@ mod tests {
         let area = RRect::new(0, 0, 80, 12);
         pane.render(area, &mut Buffer::empty(area));
         pane.scroll_page_up(10);
-        assert_eq!(pane.scroll, 61, "a page minus one row of overlap");
+        assert_eq!(pane.scroll, 59, "a page minus one row of overlap");
         pane.scroll_page_down(10);
-        assert_eq!(pane.scroll, 70);
+        assert_eq!(pane.scroll, 68);
         assert!(pane.auto_scroll);
     }
 
@@ -3118,7 +3175,7 @@ mod tests {
             .find(|(_, kind, _)| *kind == HeaderKind::Group)
             .copied()
             .unwrap();
-        assert!(pane.handle_mouse(click(8, line as u16 + 1)));
+        assert!(pane.handle_mouse(click(8, line as u16)));
         let text = screen_text(&mut pane, 18);
         assert!(text.contains("▼ ✗ Explored"), "{text}");
         assert!(text.contains("search failed"), "{text}");
@@ -3181,10 +3238,7 @@ mod tests {
         pane.update_hover(20, 2);
         pane.render(area, &mut buf);
         assert_eq!(buf[(20, 1)].bg, canvas);
-        assert_eq!(
-            buf[(20, 2)].bg,
-            pane.theme.color(SemanticRole::CanvasBorder)
-        );
+        assert_eq!(buf[(20, 2)].bg, pane.theme.color(SemanticRole::Selection));
         assert!(!buf[(20, 2)].modifier.contains(Modifier::BOLD));
         pane.update_hover(20, 24);
         pane.render(area, &mut buf);
@@ -3579,11 +3633,10 @@ mod tests {
 
             for (w, h) in [(80, 24), (120, 40)] {
                 let shown = text(&mut pane, w, h);
-                assert_eq!(shown.matches("[assistant]").count(), 1, "{shown}");
+                assert_eq!(shown.matches('●').count(), 1, "{shown}");
                 let at = |needle| shown.find(needle).unwrap_or_else(|| panic!("{shown}"));
                 assert!(
-                    at("[assistant]") < at("thinking · 2 words")
-                        && at("thinking · 2 words") < at("✗ run check")
+                    at("● ▶ thinking · 2 words") < at("✗ run check")
                         && at("✗ run check") < at("Context nearly full")
                         && at("Context nearly full") < at("thinking · 3 words")
                         && at("thinking · 3 words") < at("The check failed.")
@@ -3604,10 +3657,10 @@ mod tests {
             pane.handle_event(&user("What next?"));
             pane.handle_event(&Event::Message(answer(None, "Inspect the output.")));
             let shown = text(&mut pane, 80, 24);
-            assert_eq!(shown.matches("[assistant]").count(), 2, "{shown}");
+            assert_eq!(shown.matches('●').count(), 2, "{shown}");
             assert!(
                 shown
-                    .rsplit_once("[assistant]")
+                    .rsplit_once('●')
                     .unwrap()
                     .1
                     .contains("Inspect the output.")
@@ -3621,7 +3674,7 @@ mod tests {
             let hidden = Event::Message(answer(Some("hidden thought"), ""));
             pane.handle_event(&hidden);
             pane.handle_event(&Event::Message(answer(None, "")));
-            assert!(!text(&mut pane, 80, 24).contains("[assistant]"));
+            assert!(!text(&mut pane, 80, 24).contains('●'));
             assert_eq!(pane.total_rows, 0);
 
             running_call(
@@ -3634,7 +3687,8 @@ mod tests {
                 .iter()
                 .position(|row| row.contains("run pwd"))
                 .unwrap();
-            assert_eq!(tool_row, 2, "the first visible item is the header");
+            assert_eq!(tool_row, 1, "the first visible item, after the spacer");
+            assert!(screen(&mut pane, 80, 24)[1].contains("● │ ▶"));
             assert!(pane.handle_mouse(click(10, tool_row as u16)));
             assert!(pane.messages[1].tool_calls[0].expanded);
 
@@ -3647,9 +3701,8 @@ mod tests {
                 Event::Message(answer(None, "More text.")),
             ]);
             let rows = screen(&mut resumed, 80, 24);
-            assert!(rows[1].contains("[assistant]"));
-            assert!(rows[2].contains("First visible text."));
-            assert!(rows[3].contains("More text."));
+            assert!(rows[1].contains("● First visible text."), "{rows:?}");
+            assert!(rows[2].contains("More text."), "{rows:?}");
             resumed.scroll_up();
             assert_eq!(resumed.selected(), Some(1), "skip hidden history entries");
         }
@@ -3661,10 +3714,9 @@ mod tests {
                 let rows = screen(&mut pane, w, h);
                 let head = rows
                     .iter()
-                    .position(|r| r.contains("assistant"))
-                    .expect("chip row");
-                assert!(rows[head + 1].contains("▶ thinking · 10 words"), "{rows:?}");
-                assert!(rows[head + 2].contains("Use the cheaper one."), "{rows:?}");
+                    .position(|r| r.contains("● ▶ thinking · 10 words"))
+                    .expect("thinking row led by the role glyph");
+                assert!(rows[head + 1].contains("Use the cheaper one."), "{rows:?}");
                 assert!(!rows.join("\n").contains("compare"));
             }
         }
@@ -3714,7 +3766,7 @@ mod tests {
             assert_eq!(pane.len(), 1);
             let shown = text(&mut pane, 80, 10);
             assert!(!shown.contains("thinking") && !shown.contains("compare"));
-            assert!(shown.contains("assistant") && shown.contains("Use the cheaper one."));
+            assert!(shown.contains("● Use the cheaper one."), "{shown}");
             pane.toggle_selected();
             assert_eq!(pane.messages[0].thinking_open, None);
         }
@@ -3778,8 +3830,9 @@ mod tests {
             let mut only = ConversationPane::new(Theme::default_dark());
             only.handle_event(&Event::Message(answer(Some("hm"), "")));
             let rows = screen(&mut only, 60, 8);
-            let header = rows.iter().position(|r| r.contains("[assistant]")).unwrap();
-            assert!(rows[header + 1].contains("▶ thinking"));
+            let header = rows.iter().position(|r| r.contains("● ▶ thinking"));
+            assert!(header.is_some(), "{rows:?}");
+            assert!(!rows.iter().any(|r| r.trim() == "●"), "no empty answer row");
         }
 
         #[test]
@@ -4167,7 +4220,7 @@ mod tests {
                     .find(needle)
                     .unwrap_or_else(|| panic!("{needle}: {shown}"))
             };
-            assert!(at("user") < at("⟳ Retry 1/3") && at("⟳ Retry 1/3") < at("⇄ Compacted"));
+            assert!(at("▌ go") < at("⟳ Retry 1/3") && at("⟳ Retry 1/3") < at("⇄ Compacted"));
             assert!(
                 at("⇄ Compacted") < at("✗ model_error")
                     && at("✗ model_error") < at("■ Turn cancelled")
@@ -4730,8 +4783,8 @@ mod tests {
 
             let text = screen_text(&mut pane, 100, 20);
             assert!(
-                text.contains("[assistant]"),
-                "missing assistant header: {text}"
+                text.contains("● │ ▶ ✓ Explored"),
+                "missing assistant glyph: {text}"
             );
             assert!(
                 text.contains("▶ ✓ Explored · 1 read, 1 grep"),

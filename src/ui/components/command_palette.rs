@@ -2,17 +2,22 @@
 //!
 //! Lists built-in commands and hosts the session permission-mode picker.
 
+use super::overlay::{self, Tone};
 use crate::harness::PermissionMode;
 use crate::ui::theme::{SemanticRole, Theme};
 use ratatui::{
     buffer::Buffer,
-    layout::{Alignment, Constraint, Direction, Layout, Rect as RRect},
-    style::{Modifier, Style},
+    layout::{Alignment, Rect as RRect},
+    style::Modifier,
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Widget},
+    widgets::{List, ListItem, ListState, Paragraph, Widget},
 };
 use std::cell::Cell;
 use std::sync::Arc;
+use unicode_width::UnicodeWidthStr;
+
+/// Command rows shown before the list scrolls.
+const MAX_LIST_ROWS: usize = 11;
 
 /// Command palette action.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -379,114 +384,81 @@ impl CommandPalette {
         }
 
         let picking_permissions = self.is_selecting_permissions();
-        // Palette dimensions
-        let palette_width = (area.width as f32 * 0.8).clamp(50.0, 80.0) as u16;
-        let palette_height = if picking_permissions {
-            self.filtered.len() as u16 + 3
+        // The query row and a blank row sit above the command list; the permission list
+        // has neither.
+        let header_rows = if picking_permissions { 0 } else { 2 };
+        let list_rows = if picking_permissions {
+            self.filtered.len()
         } else {
-            (self.filtered.len() as u16 + 3).min(15) + 4
-        };
-
-        let palette_area = centered_rect(palette_width, palette_height, area);
-        Clear.render(
-            if picking_permissions {
-                palette_area
-            } else {
-                area
-            },
-            buf,
+            self.filtered.len().clamp(1, MAX_LIST_ROWS)
+        } as u16;
+        let palette_area = overlay::centered(
+            area,
+            80,
+            50,
+            80,
+            list_rows + header_rows + overlay::chrome_height(),
         );
-
-        // Background block
-        let block = Block::default()
-            .title(if picking_permissions {
-                " Permission mode "
-            } else {
-                " Commands "
-            })
-            .borders(Borders::ALL)
-            .border_style(
-                self.theme
-                    .style(SemanticRole::Tool)
-                    .add_modifier(Modifier::BOLD),
-            )
-            .style(
-                self.theme
-                    .style_bg(SemanticRole::CanvasFg, SemanticRole::CanvasBg),
-            );
-
-        let inner = RRect {
-            x: palette_area.x + 1,
-            y: palette_area.y + 1,
-            width: palette_area.width.saturating_sub(2),
-            height: palette_area.height.saturating_sub(2),
+        let (title, hint) = if picking_permissions {
+            ("Permission mode", "↑/↓ choose · Enter set · Esc cancel")
+        } else {
+            ("Commands", "↑/↓ choose · Enter run · Esc close")
         };
-
-        block.render(palette_area, buf);
+        let inner = overlay::modal_frame(
+            buf,
+            palette_area,
+            title,
+            Some(hint),
+            Tone::Normal,
+            &self.theme,
+        );
         self.panel_area.set(palette_area);
 
-        // Layout: query input + list
-        let layout = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(1), // Query line
-                Constraint::Min(1),    // List
-            ])
-            .split(inner);
-
-        // Query input line
-        let query_line = if picking_permissions {
-            Line::from(Span::styled(
-                "↑/↓ choose · Enter set · Esc cancel",
-                self.theme.style(SemanticRole::CanvasMuted),
-            ))
-        } else {
-            Line::from(vec![
-                Span::styled(
-                    "> ",
-                    self.theme
-                        .style(SemanticRole::Tool)
-                        .add_modifier(Modifier::BOLD),
-                ),
+        let list_area = RRect::new(
+            inner.x,
+            inner.y + header_rows.min(inner.height),
+            inner.width,
+            inner.height.saturating_sub(header_rows),
+        );
+        if !picking_permissions {
+            let query_line = Line::from(vec![
+                Span::styled("› ", self.theme.style(SemanticRole::Accent)),
                 Span::styled(&self.query, self.theme.style(SemanticRole::CanvasFg)),
-                if self.filtered.is_empty() {
-                    Span::styled(" (no matches)", self.theme.style(SemanticRole::CanvasMuted))
+                if self.query.is_empty() {
+                    Span::styled(
+                        "Type to filter commands",
+                        self.theme.style(SemanticRole::CanvasMuted),
+                    )
                 } else {
                     Span::raw("")
                 },
-            ])
-        };
-        Paragraph::new(query_line)
-            .alignment(Alignment::Left)
-            .render(layout[0], buf);
+            ]);
+            Paragraph::new(query_line)
+                .alignment(Alignment::Left)
+                .render(RRect::new(inner.x, inner.y, inner.width, 1), buf);
+        }
 
         // Command list
         if !self.filtered.is_empty() {
+            let width = list_area.width as usize;
+            let name_column = self
+                .filtered
+                .iter()
+                .map(|action| self.command_label(action).width())
+                .max()
+                .unwrap_or(0)
+                .min(width / 2);
             let items: Vec<ListItem> = self
                 .filtered
                 .iter()
                 .enumerate()
                 .map(|(idx, action)| {
                     let is_selected = self.list_state.selected() == Some(idx);
-                    self.render_command_item(action, is_selected)
+                    self.render_command_item(action, is_selected, width, name_column)
                 })
                 .collect();
 
-            let list = List::new(items)
-                .highlight_style(
-                    Style::default()
-                        .bg(self.theme.color(SemanticRole::CanvasBorder))
-                        .add_modifier(Modifier::BOLD),
-                )
-                .highlight_symbol("► ");
-
-            let list_area = RRect {
-                x: layout[1].x,
-                y: layout[1].y,
-                width: layout[1].width,
-                height: layout[1].height,
-            };
-
+            let list = List::new(items);
             let mut state = self.list_state;
             ratatui::widgets::StatefulWidget::render(list, list_area, buf, &mut state);
             self.list_area.set(list_area);
@@ -503,15 +475,34 @@ impl CommandPalette {
                 Span::styled("'", self.theme.style(SemanticRole::CanvasMuted)),
             ]);
             Paragraph::new(line)
-                .alignment(Alignment::Center)
-                .render(layout[1], buf);
+                .alignment(Alignment::Left)
+                .render(list_area, buf);
         }
     }
 
-    /// Render a single command item.
-    fn render_command_item(&self, action: &CommandAction, is_selected: bool) -> ListItem<'_> {
+    /// The command name, marked `(current)` for the active permission mode.
+    fn command_label(&self, action: &CommandAction) -> String {
+        let current = self
+            .current_permission
+            .is_some_and(|mode| *action == CommandAction::SetPermissionMode(mode));
+        if current {
+            format!("{} (current)", action.command())
+        } else {
+            action.command().to_string()
+        }
+    }
+
+    /// Render a single command item, its description starting at `name_column` + 2.
+    fn render_command_item(
+        &self,
+        action: &CommandAction,
+        is_selected: bool,
+        width: usize,
+        name_column: usize,
+    ) -> ListItem<'_> {
         let cmd = action.command().to_string();
         let desc = action.description().to_string();
+        let gap = 2 + name_column.saturating_sub(self.command_label(action).width());
 
         let cmd_style = if *action == CommandAction::SetPermissionMode(PermissionMode::Yolo) {
             self.theme.style(SemanticRole::Error)
@@ -520,27 +511,26 @@ impl CommandPalette {
                 .style(SemanticRole::CanvasFg)
                 .add_modifier(Modifier::BOLD)
         } else {
-            self.theme.style(SemanticRole::Tool)
+            self.theme.style(SemanticRole::CanvasFg)
         };
         let desc_style = self.theme.style(SemanticRole::CanvasMuted);
         let current = self
             .current_permission
             .is_some_and(|mode| *action == CommandAction::SetPermissionMode(mode));
-        let line = Line::from(vec![
-            Span::styled(cmd, cmd_style),
-            Span::styled(if current { " (current)  " } else { "  " }, desc_style),
-            Span::styled(desc, desc_style),
-        ]);
+        let line = overlay::selected_row(
+            vec![
+                Span::styled(cmd, cmd_style),
+                Span::styled(if current { " (current)" } else { "" }, desc_style),
+                Span::raw(" ".repeat(gap)),
+                Span::styled(desc, desc_style),
+            ],
+            width,
+            is_selected,
+            &self.theme,
+        );
 
         ListItem::new(line)
     }
-}
-
-/// Helper to create a centered rect.
-fn centered_rect(width: u16, height: u16, r: RRect) -> RRect {
-    let x = r.x.saturating_add((r.width.saturating_sub(width)) / 2);
-    let y = r.y.saturating_add((r.height.saturating_sub(height)) / 2);
-    RRect::new(x, y, width.min(r.width), height.min(r.height))
 }
 
 impl Default for CommandPalette {
@@ -622,9 +612,10 @@ mod tests {
             let mut buffer = Buffer::empty(area);
             palette.render(area, &mut buffer);
             let output: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
-            assert!(output.contains("default  Ask before privileged tools"));
-            assert!(output.contains("accept-edits  Auto-approve file writes"));
-            assert!(output.contains("plan  Read-only"));
+            // Descriptions line up after the longest label, `yolo (current)`.
+            assert!(output.contains("default         Ask before privileged tools"));
+            assert!(output.contains("accept-edits    Auto-approve file writes"));
+            assert!(output.contains("plan            Read-only"));
             assert!(output.contains("yolo (current)  Auto-approve except for ask/deny rules"));
 
             let list = palette.list_area.get();

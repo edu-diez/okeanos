@@ -10,7 +10,7 @@ use ratatui::{
     layout::Rect as RRect,
     style::Style,
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, ListState, Scrollbar, ScrollbarOrientation},
+    widgets::{List, ListItem, ListState, Scrollbar, ScrollbarOrientation},
 };
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -80,10 +80,13 @@ impl LogTailPanel {
 
     /// Add a log entry.
     fn add_log(&mut self, log: Log) {
-        let entry = LogEntry {
-            log,
-            time: jiff::ZonedDateTime::now().strftime("%H:%M:%S").to_string(),
-        };
+        let time = jiff::ZonedDateTime::now().strftime("%H:%M:%S").to_string();
+        self.add_log_at(log, time);
+    }
+
+    /// Add a log entry stamped with `time` (`HH:MM:SS`).
+    pub(crate) fn add_log_at(&mut self, log: Log, time: String) {
+        let entry = LogEntry { log, time };
 
         self.logs.push_back(entry);
         if self.logs.len() > MAX_LOG_LINES {
@@ -210,48 +213,37 @@ impl LogTailPanel {
 
     /// Render the log tail panel.
     pub fn render(&mut self, area: RRect, buf: &mut Buffer) {
-        let block = Block::default()
-            .title(self.title())
-            .title_style(self.theme.title_style())
-            .borders(Borders::ALL)
-            .padding(ratatui::widgets::Padding::horizontal(1))
-            .border_style(self.theme.style(SemanticRole::CanvasBorder))
-            .style(
-                self.theme
-                    .style_bg(SemanticRole::CanvasFg, SemanticRole::CanvasBg),
-            );
+        let content = super::section(buf, area, &self.title(), &self.theme);
+        let width = content.width as usize;
 
-        let content = block.inner(area);
-        let wrap_width = content.width.saturating_sub(2) as usize;
-
+        let selected = self.list_state.selected();
         let items: Vec<ListItem> = self
             .filtered_logs()
             .iter()
-            .map(|entry| self.render_log_entry(entry, wrap_width))
+            .enumerate()
+            .map(|(idx, entry)| self.render_log_entry(entry, width, selected == Some(idx)))
             .collect();
         let heights: Vec<usize> = items.iter().map(ListItem::height).collect();
 
-        let list = List::new(items)
-            .block(block)
-            .highlight_style(Style::default().bg(self.theme.color(SemanticRole::CanvasBorder)))
-            .highlight_symbol("► ")
-            .highlight_spacing(ratatui::widgets::HighlightSpacing::Always);
-
+        let list = List::new(items);
         let mut state = self.list_state;
-        ratatui::widgets::StatefulWidget::render(list, area, buf, &mut state);
+        ratatui::widgets::StatefulWidget::render(list, content, buf, &mut state);
         self.hits.record(content, state.offset(), heights);
         self.list_state = state;
 
-        // Scrollbar
-        if self.filtered_count() > content.height as usize {
+        // Scrollbar in the column right of the content.
+        if self.filtered_count() > content.height as usize && content.width > 0 {
+            let track = RRect::new(content.right(), content.y, 1, content.height);
             let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                .begin_symbol(Some("▲"))
-                .end_symbol(Some("▼"))
+                .begin_symbol(None)
+                .end_symbol(None)
                 .track_symbol(Some("│"))
-                .thumb_symbol("█");
+                .track_style(self.theme.style(SemanticRole::Faint))
+                .thumb_symbol("▐")
+                .thumb_style(self.theme.style(SemanticRole::CanvasMuted));
             let mut scrollbar_state = ratatui::widgets::ScrollbarState::new(self.filtered_count())
                 .position(self.list_state.selected().unwrap_or(0));
-            ratatui::widgets::StatefulWidget::render(scrollbar, area, buf, &mut scrollbar_state);
+            ratatui::widgets::StatefulWidget::render(scrollbar, track, buf, &mut scrollbar_state);
         }
     }
 
@@ -263,16 +255,17 @@ impl LogTailPanel {
             LogFilter::WarningsAndErrors => "Warn+Err",
             LogFilter::SystemOnly => "System",
         };
-        format!(" Logs [{}] ", filter_str)
+        format!("Logs [{}]", filter_str)
     }
 
-    /// Render a single log entry.
-    fn render_log_entry(&self, entry: &LogEntry, wrap_width: usize) -> ListItem<'_> {
+    /// Render a single log entry in rows of `width`, after the selection marker column.
+    fn render_log_entry(&self, entry: &LogEntry, width: usize, selected: bool) -> ListItem<'_> {
         let log = &entry.log;
+        let wrap_width = width.saturating_sub(2);
 
         let (level_glyph, level_role) = match log.level {
-            LogLevel::Trace => ("▸", SemanticRole::CanvasMuted),
-            LogLevel::Debug => ("▸", SemanticRole::CanvasMuted),
+            LogLevel::Trace => ("·", SemanticRole::CanvasMuted),
+            LogLevel::Debug => ("·", SemanticRole::CanvasMuted),
             LogLevel::Info => ("ℹ", SemanticRole::System),
             LogLevel::Warn => ("⚠", SemanticRole::Warn),
             LogLevel::Error => ("✗", SemanticRole::Error),
@@ -290,7 +283,21 @@ impl LogTailPanel {
 
         // Long messages wrap under the message text, after the glyph and time.
         let prefix = 1 + 1 + entry.time.chars().count() + 1;
-        ListItem::new(wrap_line(line, wrap_width, 4, prefix))
+        let rows = wrap_line(line, wrap_width, 4, prefix)
+            .into_iter()
+            .enumerate()
+            .map(|(i, row)| {
+                let row = super::overlay::selected_row(row.spans, width, selected, &self.theme);
+                if i == 0 || !selected {
+                    return row;
+                }
+                // Continuation rows keep the selection background without the marker.
+                let mut row = row;
+                row.spans[0] = Span::raw(super::overlay::UNSELECTED);
+                row
+            })
+            .collect::<Vec<_>>();
+        ListItem::new(rows)
     }
 
     /// Get style for log level.

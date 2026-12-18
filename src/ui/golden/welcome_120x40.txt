@@ -1,0 +1,40 @@
+ ◆ okeanos                                                                                     interactive ●  ≡ sidebar
+
+  ▌ Where is the session log written?
+
+  ● Let me check the session module.
+    │ ▶ ✓ read src/session.rs · 12ms
+▎   Session log
+
+    Each event is appended as one JSONL line:
+
+    • Message and ToolCall events
+    • todo and plan state
+                  ╭ Welcome ─────────────────────────────────────────────────────────────────────────╮
+                  │                                                                                  │           rust
+      session.appe│  ≈≈ okeanos  0.0.0                                                               │
+                  │                                                                                  │
+                  │  ○ Not configured                                                                │
+                  │                                                                                  │
+                  │  Ctrl+P       Command palette       PgUp/PgDn    Page scroll                     │
+                  │  Enter        Send prompt           Home/End     Top / bottom                    │
+                  │  Shift+Enter  New line              Tab          Cycle focus                     │
+                  │  Ctrl+C       Cancel turn / exit    f            Cycle log filter                │
+                  │  Ctrl+Q       Quit                  Space        Toggle todo                     │
+                  │  ↑/↓          Scroll conversation                                                │
+                  │                                                                                  │
+                  │  [Enter] Configure provider  ·  [Esc] Dismiss                                    │
+                  │                                                                                  │
+                  ╰──────────────────────────────────────────────────────────────────────────────────╯
+
+
+
+
+
+
+
+
+╭ okeanos · ⎇ main ────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ ›  Describe what you want to do…                                                                                     │
+╰──────────────────────────────────────────────── Enter: send · Shift+Enter: newline · Ctrl+P: commands · Ctrl+Q: exit ╯
+ demo-model    tier mid    ~18.4K (14%) ▰▱▱▱▱   ~$0.01
