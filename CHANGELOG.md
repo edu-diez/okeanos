@@ -7,6 +7,7 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 ## [Unreleased]
 
 ### Added
+- The conversation pane supports text selection: hold the left button and drag across messages (it scrolls when dragged past the top or bottom edge), then right-click to copy the selection to the clipboard. A plain click still selects a message or toggles a tool, thinking or group header.
 - `/sessions` (command palette or prompt) lists this project's earlier sessions, newest first, with their age and first prompt, and restores the one you pick into the running TUI: the conversation, todo list and panes are replaced, and a new session log starts, as with `--resume`. Your model, tools, `/undo` snapshots and cost total are kept. Messages that no longer fit the context window are left out with a warning. It is available when no turn is running. The RPC `list_sessions` result gains a `preview` field with each session's first prompt.
 
 ### Changed

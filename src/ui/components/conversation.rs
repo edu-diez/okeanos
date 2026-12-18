@@ -28,6 +28,58 @@ use ratatui::{
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use unicode_width::UnicodeWidthChar;
+
+/// Result of a mouse event sent to the conversation pane.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConversationMouse {
+    /// Not for the conversation pane (outside it, and no drag in progress).
+    Ignored,
+    /// Consumed; nothing more to do.
+    Handled,
+    /// Right click with a selection: copy this text to the clipboard.
+    Copy(String),
+}
+
+/// A position in the rendered conversation text: `(absolute_row, char_col)`.
+type TextPos = (usize, usize);
+
+/// Byte offset of char column `col` in `line` (end of line if past it).
+fn byte_at(line: &str, col: usize) -> usize {
+    line.char_indices().nth(col).map_or(line.len(), |(i, _)| i)
+}
+
+/// Char column in `line` corresponding to display column `target_x`.
+fn char_col_at(line: &str, target_x: usize) -> usize {
+    let mut x = 0usize;
+    for (i, ch) in line.chars().enumerate() {
+        let w = ch.width().unwrap_or(0);
+        if x + w > target_x {
+            return i;
+        }
+        x += w;
+    }
+    line.chars().count()
+}
+
+/// Display column width of the first `char_col` characters of `line`.
+fn display_col_of(line: &str, char_col: usize) -> usize {
+    line.chars()
+        .take(char_col)
+        .map(|ch| ch.width().unwrap_or(0))
+        .sum()
+}
+
+/// Plain text of a rendered `Line`, with trailing spaces trimmed.
+fn line_plain_text(line: &Line<'_>) -> String {
+    let mut out = String::new();
+    for span in &line.spans {
+        out.push_str(span.content.as_ref());
+    }
+    let trimmed_len = out.trim_end().len();
+    out.truncate(trimmed_len);
+    out
+}
 
 /// Maximum number of messages to keep in memory (prevent unbounded growth).
 const MAX_MESSAGES: usize = 1000;
@@ -270,6 +322,16 @@ pub struct ConversationPane {
     /// The scrollbar column from the last render (empty when everything fits).
     scrollbar_hit: RRect,
     dragging_scrollbar: bool,
+    /// Plain text of each rendered row from the last render, used for mouse text selection.
+    rendered_rows: Vec<String>,
+    /// The text column region (excluding gutter and scrollbar) from the last render.
+    text_area: RRect,
+    /// Active text selection as `(anchor, focus)` in `(rendered_row, char_col)`.
+    text_selection: Option<(TextPos, TextPos)>,
+    /// True while dragging a left-button text selection.
+    dragging_selection: bool,
+    /// Initial `Down(Left)` coordinates for a pending click (fires header toggle on `Up` if not dragged).
+    pending_click: Option<(u16, u16)>,
     headers: Vec<Vec<HeaderLine>>,
     /// Diffs by tool call id that arrived before the call's row.
     pending_diffs: std::collections::HashMap<String, FileDiff>,
@@ -333,6 +395,11 @@ impl ConversationPane {
             jump_hit: RRect::default(),
             scrollbar_hit: RRect::default(),
             dragging_scrollbar: false,
+            rendered_rows: Vec::new(),
+            text_area: RRect::default(),
+            text_selection: None,
+            dragging_selection: false,
+            pending_click: None,
             headers: Vec::new(),
             pending_diffs: std::collections::HashMap::new(),
             live_output: std::collections::HashMap::new(),
@@ -1176,6 +1243,141 @@ impl ConversationPane {
         self.hits.clear();
         self.jump_hit = RRect::default();
         self.scrollbar_hit = RRect::default();
+        self.text_area = RRect::default();
+    }
+
+    /// Active text selection as an ordered `(start, end)` range; `None` if empty.
+    fn selection_range(&self) -> Option<(TextPos, TextPos)> {
+        let (a, b) = self.text_selection?;
+        if a == b {
+            None
+        } else if a < b {
+            Some((a, b))
+        } else {
+            Some((b, a))
+        }
+    }
+
+    /// Currently selected text, or `None` when there is no non-empty selection.
+    pub fn selected_text(&self) -> Option<String> {
+        let ((start_row, start_col), (end_row, end_col)) = self.selection_range()?;
+        if self.rendered_rows.is_empty() {
+            return None;
+        }
+        let max_row = self.rendered_rows.len() - 1;
+        let start_row = start_row.min(max_row);
+        let end_row = end_row.min(max_row);
+        if start_row == end_row {
+            let line = &self.rendered_rows[start_row];
+            let a = byte_at(line, start_col);
+            let b = byte_at(line, end_col);
+            let slice = &line[a.min(b)..a.max(b)];
+            return (!slice.is_empty()).then(|| slice.to_string());
+        }
+        let mut out = String::new();
+        let first = &self.rendered_rows[start_row];
+        out.push_str(&first[byte_at(first, start_col)..]);
+        for row in &self.rendered_rows[start_row + 1..end_row] {
+            out.push('\n');
+            out.push_str(row);
+        }
+        let last = &self.rendered_rows[end_row];
+        out.push('\n');
+        out.push_str(&last[..byte_at(last, end_col)]);
+        (!out.is_empty()).then_some(out)
+    }
+
+    /// Clear any active text selection.
+    pub fn clear_selection(&mut self) {
+        self.text_selection = None;
+        self.dragging_selection = false;
+        self.pending_click = None;
+    }
+
+    /// Map a screen `(column, row)` to a `(rendered_row, char_col)` position.
+    fn position_at(&self, column: u16, row: u16) -> TextPos {
+        if self.rendered_rows.is_empty() || self.text_area.height == 0 {
+            return (0, 0);
+        }
+        let vis_row = if row < self.text_area.y {
+            0
+        } else {
+            ((row - self.text_area.y) as usize)
+                .min(self.text_area.height.saturating_sub(1) as usize)
+        };
+        let abs_row = (self.scroll + vis_row).min(self.rendered_rows.len() - 1);
+        let x = column.saturating_sub(self.text_area.x) as usize;
+        let col = char_col_at(&self.rendered_rows[abs_row], x);
+        (abs_row, col)
+    }
+
+    /// Perform a non-drag left click: select the message and toggle any clicked header.
+    fn handle_click(&mut self, column: u16, row: u16) {
+        if let Some((idx, line)) = self.hits.item_at(column, row) {
+            self.auto_scroll = false;
+            self.selected = Some(idx);
+            self.reveal_selected = false;
+            let header = self.headers.get(idx).and_then(|hs| {
+                hs.iter()
+                    .find(|(l, _, _)| *l == line as usize)
+                    .map(|&(_, kind, item)| (kind, item))
+            });
+            if let Some((kind, item)) = header {
+                match kind {
+                    HeaderKind::Thinking => {
+                        if let Some(UnitKind::Single(msg_idx)) = self.unit_kinds.get(idx)
+                            && *msg_idx != usize::MAX
+                        {
+                            self.toggle_thinking(*msg_idx);
+                        }
+                    }
+                    HeaderKind::Group => {
+                        if let Some(UnitKind::Single(msg_idx)) = self.unit_kinds.get(idx)
+                            && *msg_idx != usize::MAX
+                        {
+                            self.toggle_group(*msg_idx, item);
+                        }
+                    }
+                    HeaderKind::CrossGroup => {
+                        if let Some(UnitKind::CrossGroup(cg_idx)) = self.unit_kinds.get(idx)
+                            && let Some(group) = self.cross_groups.get(*cg_idx)
+                        {
+                            let id = group.group_id.clone();
+                            if !self.open_groups.remove(&id) {
+                                self.open_groups.insert(id);
+                            }
+                        }
+                    }
+                    HeaderKind::CrossCall(msg_idx) => {
+                        self.toggle_expand(msg_idx, true, item);
+                    }
+                    HeaderKind::CrossMoreRows(msg_idx) => {
+                        self.show_all_rows(msg_idx, item);
+                    }
+                    HeaderKind::Call => {
+                        if let Some(UnitKind::Single(msg_idx)) = self.unit_kinds.get(idx)
+                            && *msg_idx != usize::MAX
+                        {
+                            self.toggle_expand(*msg_idx, true, item);
+                        }
+                    }
+                    HeaderKind::Result => {
+                        if let Some(UnitKind::Single(msg_idx)) = self.unit_kinds.get(idx)
+                            && *msg_idx != usize::MAX
+                        {
+                            self.toggle_expand(*msg_idx, false, item);
+                        }
+                    }
+                    HeaderKind::MoreRows => {
+                        if let Some(UnitKind::Single(msg_idx)) = self.unit_kinds.get(idx)
+                            && *msg_idx != usize::MAX
+                        {
+                            self.show_all_rows(*msg_idx, item);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Scroll so the view sits where `row` is on the scrollbar track.
@@ -1195,32 +1397,63 @@ impl ConversationPane {
 
     /// Handle a mouse event. The wheel scrolls three rows a notch; the scrollbar can be
     /// clicked or dragged; a left click selects a message and, when it lands on a tool
-    /// call/result header, expands or collapses it.
-    /// Returns true if the pointer was over this pane.
-    pub fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) -> bool {
+    /// call/result header, expands or collapses it; a left drag selects text; a right click
+    /// copies the selection.
+    pub fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) -> ConversationMouse {
         use crossterm::event::{MouseButton, MouseEventKind};
         self.update_hover(mouse.column, mouse.row);
         match mouse.kind {
             MouseEventKind::Drag(MouseButton::Left) if self.dragging_scrollbar => {
                 self.scroll_to_track(mouse.row);
-                return true;
+                return ConversationMouse::Handled;
             }
             MouseEventKind::Up(MouseButton::Left) if self.dragging_scrollbar => {
                 self.dragging_scrollbar = false;
-                return true;
+                return ConversationMouse::Handled;
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.dragging_selection => {
+                if self.text_area.height > 0 {
+                    if mouse.row < self.text_area.y {
+                        self.scroll_lines(-1);
+                    } else if mouse.row >= self.text_area.y + self.text_area.height {
+                        self.scroll_lines(1);
+                    }
+                }
+                let pos = self.position_at(mouse.column, mouse.row);
+                if let Some((anchor, _)) = self.text_selection {
+                    self.text_selection = Some((anchor, pos));
+                }
+                self.auto_scroll = false;
+                return ConversationMouse::Handled;
+            }
+            MouseEventKind::Up(MouseButton::Left) if self.dragging_selection => {
+                self.dragging_selection = false;
+                let click = self.pending_click.take();
+                if self.selection_range().is_none() {
+                    self.text_selection = None;
+                    if let Some((col, row)) = click {
+                        self.handle_click(col, row);
+                    }
+                }
+                return ConversationMouse::Handled;
             }
             // A lost button release must not leave the pane holding the mouse.
-            _ => self.dragging_scrollbar = false,
+            _ => {
+                self.dragging_scrollbar = false;
+                self.dragging_selection = false;
+                self.pending_click = None;
+            }
         }
         if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left))
             && super::rect_contains(self.scrollbar_hit, mouse.column, mouse.row)
         {
+            self.text_selection = None;
             self.dragging_scrollbar = true;
             self.scroll_to_track(mouse.row);
-            return true;
+            return ConversationMouse::Handled;
         }
         if !self.hits.contains(mouse.column, mouse.row) {
-            return false;
+            return ConversationMouse::Ignored;
         }
         match mouse.kind {
             MouseEventKind::ScrollUp => self.scroll_lines(-WHEEL_ROWS),
@@ -1228,83 +1461,24 @@ impl ConversationPane {
             MouseEventKind::Down(MouseButton::Left)
                 if super::rect_contains(self.jump_hit, mouse.column, mouse.row) =>
             {
+                self.text_selection = None;
                 self.scroll_to_bottom();
             }
             MouseEventKind::Down(MouseButton::Left) => {
-                if let Some((idx, line)) = self.hits.item_at(mouse.column, mouse.row) {
-                    self.auto_scroll = false;
-                    self.selected = Some(idx);
-                    self.reveal_selected = false;
-                    let header = self.headers.get(idx).and_then(|hs| {
-                        hs.iter()
-                            .find(|(l, _, _)| *l == line as usize)
-                            .map(|&(_, kind, item)| (kind, item))
-                    });
-                    if let Some((kind, item)) = header {
-                        match kind {
-                            HeaderKind::Thinking => {
-                                // For thinking, idx is the unit index; find the message index
-                                if let Some(UnitKind::Single(msg_idx)) = self.unit_kinds.get(idx)
-                                    && *msg_idx != usize::MAX
-                                {
-                                    self.toggle_thinking(*msg_idx);
-                                }
-                            }
-                            HeaderKind::Group => {
-                                // Intra-message group: idx is unit index, item is call index
-                                if let Some(UnitKind::Single(msg_idx)) = self.unit_kinds.get(idx)
-                                    && *msg_idx != usize::MAX
-                                {
-                                    self.toggle_group(*msg_idx, item);
-                                }
-                            }
-                            HeaderKind::CrossGroup => {
-                                // Cross-message group: item is always 0 (the group header)
-                                // Toggle by the group's id
-                                if let Some(UnitKind::CrossGroup(cg_idx)) = self.unit_kinds.get(idx)
-                                    && let Some(group) = self.cross_groups.get(*cg_idx)
-                                {
-                                    let id = group.group_id.clone();
-                                    if !self.open_groups.remove(&id) {
-                                        self.open_groups.insert(id);
-                                    }
-                                }
-                            }
-                            HeaderKind::CrossCall(msg_idx) => {
-                                self.toggle_expand(msg_idx, true, item);
-                            }
-                            HeaderKind::CrossMoreRows(msg_idx) => {
-                                self.show_all_rows(msg_idx, item);
-                            }
-                            HeaderKind::Call => {
-                                if let Some(UnitKind::Single(msg_idx)) = self.unit_kinds.get(idx)
-                                    && *msg_idx != usize::MAX
-                                {
-                                    self.toggle_expand(*msg_idx, true, item);
-                                }
-                            }
-                            HeaderKind::Result => {
-                                // Results are always intra-message for now
-                                if let Some(UnitKind::Single(msg_idx)) = self.unit_kinds.get(idx)
-                                    && *msg_idx != usize::MAX
-                                {
-                                    self.toggle_expand(*msg_idx, false, item);
-                                }
-                            }
-                            HeaderKind::MoreRows => {
-                                if let Some(UnitKind::Single(msg_idx)) = self.unit_kinds.get(idx)
-                                    && *msg_idx != usize::MAX
-                                {
-                                    self.show_all_rows(*msg_idx, item);
-                                }
-                            }
-                        }
-                    }
+                let pos = self.position_at(mouse.column, mouse.row);
+                self.text_selection = Some((pos, pos));
+                self.dragging_selection = true;
+                self.pending_click = Some((mouse.column, mouse.row));
+            }
+            MouseEventKind::Down(MouseButton::Right) => {
+                if let Some(text) = self.selected_text() {
+                    self.text_selection = None;
+                    return ConversationMouse::Copy(text);
                 }
             }
             _ => {}
         }
-        true
+        ConversationMouse::Handled
     }
 
     /// Render the conversation pane.
@@ -1458,6 +1632,15 @@ impl ConversationPane {
         let marker = self.theme.style(SemanticRole::Accent);
         let text_x = content.x + 2;
         let text_width = content.width.saturating_sub(2);
+        let text_area = RRect::new(text_x, content.y, text_width, content.height);
+        let mut rendered_rows = Vec::with_capacity(total);
+        for lines in &items {
+            for line in lines {
+                rendered_rows.push(line_plain_text(line));
+            }
+        }
+        let selection = self.selection_range();
+        let suppress_hover = self.dragging_selection || selection.is_some();
         for (i, lines) in items.iter().enumerate() {
             let (top, height) = (starts[i], heights[i]);
             if top + height <= scroll {
@@ -1483,14 +1666,42 @@ impl ConversationPane {
                     line.clone()
                         .render(RRect::new(text_x, y, text_width, 1), buf);
                 }
-                if self.hover.is_some_and(|(x, hover_y)| {
-                    hover_y == y && super::rect_contains(content, x, hover_y)
-                }) {
+                if let Some(((start_row, start_col), (end_row, end_col))) = selection
+                    && row >= start_row
+                    && row <= end_row
+                    && let Some(plain) = rendered_rows.get(row)
+                {
+                    let c0 = if row == start_row { start_col } else { 0 };
+                    let c1 = if row == end_row {
+                        end_col
+                    } else {
+                        plain.chars().count()
+                    };
+                    let x0 = display_col_of(plain, c0).min(text_width as usize);
+                    let x1 = if row < end_row {
+                        (display_col_of(plain, c1).max(x0 + 1)).min(text_width as usize)
+                    } else {
+                        display_col_of(plain, c1).min(text_width as usize)
+                    };
+                    if x1 > x0 {
+                        buf.set_style(
+                            RRect::new(text_x + x0 as u16, y, (x1 - x0) as u16, 1),
+                            highlight,
+                        );
+                    }
+                }
+                if !suppress_hover
+                    && self.hover.is_some_and(|(x, hover_y)| {
+                        hover_y == y && super::rect_contains(content, x, hover_y)
+                    })
+                {
                     buf.set_style(row_area, highlight);
                 }
             }
         }
         drop(items);
+        self.text_area = text_area;
+        self.rendered_rows = rendered_rows;
         self.hits
             .record_scrolled(content, scroll, heights.iter().copied());
 
@@ -2299,9 +2510,9 @@ impl ConversationPane {
         }
     }
 
-    /// Whether a scrollbar drag is in progress, so the pane gets the mouse even outside it.
+    /// Whether a scrollbar or text-selection drag is in progress, so the pane gets the mouse even outside it.
     pub fn captures_mouse(&self) -> bool {
-        self.dragging_scrollbar
+        self.dragging_scrollbar || self.dragging_selection
     }
 }
 
@@ -2530,6 +2741,19 @@ mod tests {
     use crate::events::{Message, MessageRole, ToolCall, ToolCallStatus, ToolResult};
     use std::sync::Arc;
 
+    fn left_click(pane: &mut ConversationPane, col: u16, row: u16) -> ConversationMouse {
+        use crossterm::event::{MouseButton, MouseEventKind};
+        let down = pane.handle_mouse(crate::ui::components::test_util::click(col, row));
+        if down != ConversationMouse::Handled {
+            return down;
+        }
+        pane.handle_mouse(crate::ui::components::test_util::mouse(
+            MouseEventKind::Up(MouseButton::Left),
+            col,
+            row,
+        ))
+    }
+
     fn rows(lines: &[Line]) -> Vec<String> {
         lines
             .iter()
@@ -2708,7 +2932,6 @@ mod tests {
 
     #[test]
     fn jump_to_latest_button_shows_when_scrolled_up_and_returns_to_the_end() {
-        use crate::ui::components::test_util::click;
         let mut pane = ConversationPane::new(Theme::default_dark());
         for i in 0..30 {
             pane.handle_event(&Event::Message(Message {
@@ -2737,7 +2960,10 @@ mod tests {
             .collect();
         assert!(row.contains("Jump to latest"));
 
-        assert!(pane.handle_mouse(click(hit.x + 2, hit.y)));
+        assert_eq!(
+            left_click(&mut pane, hit.x + 2, hit.y),
+            ConversationMouse::Handled
+        );
         assert!(pane.auto_scroll);
         pane.render(area, &mut Buffer::empty(area));
         assert_eq!(pane.selected(), Some(29));
@@ -2889,7 +3115,6 @@ mod tests {
 
     #[test]
     fn test_mouse_click_expands_tool_call_header_only() {
-        use crate::ui::components::test_util::click;
         let mut pane = ConversationPane::new(test_theme());
         pane.handle_event(&crate::events::Event::Message(Message {
             role: MessageRole::Assistant,
@@ -2911,11 +3136,11 @@ mod tests {
 
         // A spacer row, then the message text; the tool header is recorded per message.
         let (header_line, _, _) = pane.headers[0][0];
-        pane.handle_mouse(click(10, 1));
+        left_click(&mut pane, 10, 1);
         assert!(!pane.messages[0].tool_calls[0].expanded);
         assert!(!pane.auto_scroll);
 
-        pane.handle_mouse(click(10, header_line as u16));
+        left_click(&mut pane, 10, header_line as u16);
         assert!(pane.messages[0].tool_calls[0].expanded);
     }
 
@@ -3023,7 +3248,7 @@ mod tests {
         assert_eq!(buf[(39, 0)].fg, pane.theme.color(SemanticRole::Faint));
 
         // Grab the track at the top: the view jumps to the start, and dragging down follows.
-        assert!(pane.handle_mouse(click(39, 0)));
+        assert_eq!(pane.handle_mouse(click(39, 0)), ConversationMouse::Handled);
         assert!(pane.captures_mouse());
         assert_eq!(pane.scroll, 0);
         pane.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), 39, 11));
@@ -3196,7 +3421,6 @@ mod tests {
 
     #[test]
     fn read_only_activity_groups_expand_and_preserve_failures_and_results() {
-        use crate::ui::components::test_util::click;
         let mut pane = assistant_pane();
         for (id, name) in [("r", "read"), ("g", "grep"), ("l", "glob")] {
             running_call(
@@ -3220,7 +3444,10 @@ mod tests {
             .find(|(_, kind, _)| *kind == HeaderKind::Group)
             .copied()
             .unwrap();
-        assert!(pane.handle_mouse(click(8, line as u16)));
+        assert_eq!(
+            left_click(&mut pane, 8, line as u16),
+            ConversationMouse::Handled
+        );
         let text = screen_text(&mut pane, 18);
         assert!(text.contains("▼ ✗ Explored"), "{text}");
         assert!(text.contains("search failed"), "{text}");
@@ -3423,8 +3650,6 @@ mod tests {
         use super::*;
         use crate::events::{ChangeKind, DiffEvent};
         use crate::tool::diff::{FileChange, Snapshot};
-        use crate::ui::components::test_util::click;
-
         fn diff_of(old: &str, new: &str) -> FileDiff {
             FileChange::new(
                 "src/lib.rs",
@@ -3565,7 +3790,10 @@ mod tests {
                 .position(|r| r.contains("… 61 more lines"))
                 .unwrap();
 
-            assert!(pane.handle_mouse(click(10, more as u16)));
+            assert_eq!(
+                left_click(&mut pane, 10, more as u16),
+                ConversationMouse::Handled
+            );
             rows = screen(&mut pane, 100, 120);
             assert!(rows.iter().any(|r| r.contains("line 99")));
             assert!(!rows.iter().any(|r| r.contains("more lines")));
@@ -3595,8 +3823,6 @@ mod tests {
     mod thinking {
         use super::*;
         use crate::events::{ModelCall, Thinking};
-        use crate::ui::components::test_util::click;
-
         const REASONING: &str = "first compare the two options then pick the cheaper one";
 
         fn think(pane: &mut ConversationPane, delta: &str) {
@@ -3696,7 +3922,10 @@ mod tests {
                 .iter()
                 .position(|row| row.contains("thinking · 3 words"))
                 .unwrap();
-            assert!(pane.handle_mouse(click(10, row as u16)));
+            assert_eq!(
+                left_click(&mut pane, 10, row as u16),
+                ConversationMouse::Handled
+            );
             assert!(text(&mut pane, 80, 24).contains("explain the failure"));
 
             pane.handle_event(&user("What next?"));
@@ -3734,7 +3963,10 @@ mod tests {
                 .unwrap();
             assert_eq!(tool_row, 1, "the first visible item, after the spacer");
             assert!(screen(&mut pane, 80, 24)[1].contains("● │ ▶"));
-            assert!(pane.handle_mouse(click(10, tool_row as u16)));
+            assert_eq!(
+                left_click(&mut pane, 10, tool_row as u16),
+                ConversationMouse::Handled
+            );
             assert!(pane.messages[1].tool_calls[0].expanded);
 
             let mut resumed = ConversationPane::new(test_theme());
@@ -3833,13 +4065,19 @@ mod tests {
                 .iter()
                 .position(|r| r.contains("▶ thinking"))
                 .unwrap();
-            assert!(pane.handle_mouse(click(10, head as u16)));
+            assert_eq!(
+                left_click(&mut pane, 10, head as u16),
+                ConversationMouse::Handled
+            );
             assert!(text(&mut pane, 80, 24).contains("compare the two options"));
             let head = screen(&mut pane, 80, 24)
                 .iter()
                 .position(|r| r.contains("▼ thinking"))
                 .unwrap();
-            assert!(pane.handle_mouse(click(10, head as u16)));
+            assert_eq!(
+                left_click(&mut pane, 10, head as u16),
+                ConversationMouse::Handled
+            );
             assert!(!text(&mut pane, 80, 24).contains("compare"));
         }
 
@@ -4567,7 +4805,6 @@ mod tests {
 
         #[test]
         fn cross_message_group_expands_on_click() {
-            use crate::ui::components::test_util::click;
             let mut pane = assistant_pane();
             // First assistant message with one read call
             running_call(&mut pane, "c1", "read", serde_json::json!({"path": "a.rs"}));
@@ -4610,7 +4847,10 @@ mod tests {
             let text = screen_text(&mut pane, 100, 20);
             // Find the line containing the cross-group header (text lines are 0-indexed from buffer top including borders)
             let abs_row = text.lines().position(|l| l.contains("Explored")).unwrap();
-            assert!(pane.handle_mouse(click(8, abs_row as u16)));
+            assert_eq!(
+                left_click(&mut pane, 8, abs_row as u16),
+                ConversationMouse::Handled
+            );
 
             let text = screen_text(&mut pane, 100, 20);
             assert!(text.contains("▼ ✓ Explored"), "{text}");
@@ -4870,6 +5110,187 @@ mod tests {
             assert!(text.matches("Explored").count() == 2, "two groups: {text}");
             assert!(text.contains("2 read"), "{text}"); // intra-group
             assert!(text.contains("1 grep, 1 glob"), "{text}"); // cross-group
+        }
+
+        fn drag_select(pane: &mut ConversationPane, from: (u16, u16), to: (u16, u16)) {
+            use crate::ui::components::test_util::mouse;
+            use crossterm::event::{MouseButton, MouseEventKind};
+            pane.handle_mouse(mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                from.0,
+                from.1,
+            ));
+            pane.handle_mouse(mouse(MouseEventKind::Drag(MouseButton::Left), to.0, to.1));
+            pane.handle_mouse(mouse(MouseEventKind::Up(MouseButton::Left), to.0, to.1));
+        }
+
+        #[test]
+        fn left_drag_selects_and_right_click_copies_single_line() {
+            use crate::ui::components::test_util::mouse;
+            use crossterm::event::{MouseButton, MouseEventKind};
+
+            let mut pane = ConversationPane::new(Theme::default_dark());
+            pane.handle_event(&Event::Message(Message {
+                role: MessageRole::Assistant,
+                content: "hello world from okeanos".to_string(),
+                tool_calls: None,
+                tool_call_id: None,
+                ts: 1,
+                thinking: None,
+                extras: Default::default(),
+            }));
+            let area = RRect::new(0, 0, 60, 10);
+            let mut buf = Buffer::empty(area);
+            pane.render(area, &mut buf);
+
+            let row = pane
+                .rendered_rows
+                .iter()
+                .position(|r| r.contains("hello world"))
+                .expect("message row");
+            let plain = &pane.rendered_rows[row];
+            let byte_start = plain.find("world").expect("world");
+            let start_col = plain[..byte_start].chars().count();
+            let end_col = start_col + "world".chars().count();
+            let x0 = pane.text_area.x + display_col_of(plain, start_col) as u16;
+            let x1 = pane.text_area.x + display_col_of(plain, end_col) as u16;
+            let y = pane.text_area.y + row as u16;
+
+            drag_select(&mut pane, (x0, y), (x1, y));
+            assert_eq!(pane.selected_text().as_deref(), Some("world"));
+
+            // Selection renders with SemanticRole::Selection background.
+            let mut buf2 = Buffer::empty(area);
+            pane.render(area, &mut buf2);
+            let sel_bg = pane.theme.color(SemanticRole::Selection);
+            assert_eq!(buf2[(x0, y)].bg, sel_bg);
+            assert_eq!(buf2[(x1 - 1, y)].bg, sel_bg);
+
+            // Right click copies and clears selection.
+            let res = pane.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Right), x0, y));
+            assert_eq!(res, ConversationMouse::Copy("world".to_string()));
+            assert_eq!(pane.selected_text(), None);
+
+            // Right click with no selection does not copy.
+            let res2 = pane.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Right), x0, y));
+            assert_eq!(res2, ConversationMouse::Handled);
+        }
+
+        #[test]
+        fn multi_line_forward_and_backward_drag_selection() {
+            use crate::ui::components::test_util::mouse;
+            use crossterm::event::{MouseButton, MouseEventKind};
+
+            let mut pane = ConversationPane::new(Theme::default_dark());
+            pane.handle_event(&Event::Message(Message {
+                role: MessageRole::Assistant,
+                content: "alpha beta\n\ngamma delta".to_string(),
+                tool_calls: None,
+                tool_call_id: None,
+                ts: 1,
+                thinking: None,
+                extras: Default::default(),
+            }));
+            let area = RRect::new(0, 0, 60, 10);
+            let mut buf = Buffer::empty(area);
+            pane.render(area, &mut buf);
+
+            let r1 = pane
+                .rendered_rows
+                .iter()
+                .position(|r| r.contains("alpha beta"))
+                .expect("row 1");
+            let r2 = pane
+                .rendered_rows
+                .iter()
+                .position(|r| r.contains("gamma delta"))
+                .expect("row 2");
+            let b1 = pane.rendered_rows[r1].find("beta").unwrap();
+            let b2 = pane.rendered_rows[r2].find("gamma").unwrap() + "gamma".len();
+            let c1 = pane.rendered_rows[r1][..b1].chars().count();
+            let c2 = pane.rendered_rows[r2][..b2].chars().count();
+            let p1 = (
+                pane.text_area.x + display_col_of(&pane.rendered_rows[r1], c1) as u16,
+                pane.text_area.y + r1 as u16,
+            );
+            let p2 = (
+                pane.text_area.x + display_col_of(&pane.rendered_rows[r2], c2) as u16,
+                pane.text_area.y + r2 as u16,
+            );
+
+            // Forward drag
+            drag_select(&mut pane, p1, p2);
+            let mut expected = String::from(&pane.rendered_rows[r1][b1..]);
+            for row in &pane.rendered_rows[r1 + 1..r2] {
+                expected.push('\n');
+                expected.push_str(row);
+            }
+            expected.push('\n');
+            expected.push_str(&pane.rendered_rows[r2][..b2]);
+            assert_eq!(pane.selected_text().as_deref(), Some(expected.as_str()));
+
+            // Backward (upward) drag selects the same text.
+            drag_select(&mut pane, p2, p1);
+            assert_eq!(
+                pane.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Right), p1.0, p1.1)),
+                ConversationMouse::Copy(expected)
+            );
+        }
+
+        #[test]
+        fn unicode_wide_chars_map_columns_accurately() {
+            let mut pane = ConversationPane::new(Theme::default_dark());
+            pane.handle_event(&Event::Message(Message {
+                role: MessageRole::Assistant,
+                content: "日本語テスト ok".to_string(),
+                tool_calls: None,
+                tool_call_id: None,
+                ts: 1,
+                thinking: None,
+                extras: Default::default(),
+            }));
+            let area = RRect::new(0, 0, 60, 10);
+            let mut buf = Buffer::empty(area);
+            pane.render(area, &mut buf);
+
+            let row = pane
+                .rendered_rows
+                .iter()
+                .position(|r| r.contains("日本語テスト"))
+                .expect("cjk row");
+            let plain = &pane.rendered_rows[row];
+            let c0 = plain.chars().position(|c| c == '日').unwrap();
+            let x0 = pane.text_area.x + display_col_of(plain, c0) as u16;
+            let x1 = pane.text_area.x + display_col_of(plain, c0 + 3) as u16;
+            let y = pane.text_area.y + row as u16;
+
+            drag_select(&mut pane, (x0, y), (x1, y));
+            assert_eq!(pane.selected_text().as_deref(), Some("日本語"));
+        }
+
+        #[test]
+        fn dragging_across_tool_header_selects_without_toggling() {
+            let mut pane = assistant_pane();
+            running_call(&mut pane, "c1", "read", serde_json::json!({"path": "a.rs"}));
+            pane.handle_event(&finished("c1", "read", true, "secret body line", 10));
+
+            let area = RRect::new(0, 0, 80, 12);
+            let mut buf = Buffer::empty(area);
+            pane.render(area, &mut buf);
+
+            let row = pane
+                .rendered_rows
+                .iter()
+                .position(|r| r.contains("read"))
+                .expect("tool header row");
+            let y = pane.text_area.y + row as u16;
+            let tx = pane.text_area.x;
+            drag_select(&mut pane, (tx + 2, y), (tx + 12, y));
+            assert!(pane.selected_text().is_some());
+
+            // Tool body should remain collapsed because it was a drag, not a click.
+            let text = screen_text(&mut pane, 80, 12);
+            assert!(!text.contains("secret body line"), "{text}");
         }
     }
 }

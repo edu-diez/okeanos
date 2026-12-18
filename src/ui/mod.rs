@@ -16,8 +16,9 @@ use crate::events::{Event, EventReceiver, EventSender, event_channel};
 use crate::ui::components::welcome_screen::WelcomeAction;
 use crate::ui::components::{
     ApprovalModal, CommandAction, CommandPalette, ComposerMouse, ConfigModal, ConfigModalResult,
-    ConversationPane, FleetView, InputComposer, LogTailPanel, ModelPicker, ModelSource,
-    QuestionCard, ReasoningPicker, SessionsPicker, StatusBar, TierPicker, TodoPanel, WelcomeScreen,
+    ConversationMouse, ConversationPane, FleetView, InputComposer, LogTailPanel, ModelPicker,
+    ModelSource, QuestionCard, ReasoningPicker, SessionsPicker, StatusBar, TierPicker, TodoPanel,
+    WelcomeScreen,
 };
 use crate::ui::layout::LayoutRects;
 
@@ -985,6 +986,17 @@ impl TerminalApp {
         }
     }
 
+    async fn copy_to_clipboard(&mut self, text: &str) {
+        let (level, message) = match self.clipboard.set_text(text) {
+            Ok(()) => (
+                crate::events::LogLevel::Info,
+                format!("Copied {} characters", text.chars().count()),
+            ),
+            Err(e) => (crate::events::LogLevel::Warn, e),
+        };
+        self.emit_log(level, message).await;
+    }
+
     /// Handle a mouse event. Routing mirrors `handle_key`: overlays capture input first;
     /// otherwise the wheel scrolls the conversation.
     pub async fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) {
@@ -1060,11 +1072,13 @@ impl TerminalApp {
             return;
         }
 
-        // A scrollbar drag keeps the mouse until the button is released, wherever it goes.
+        // A scrollbar or text-selection drag keeps the mouse until the button is released, wherever it goes.
         if self.conversation.captures_mouse()
             && matches!(mouse.kind, MouseEventKind::Drag(_) | MouseEventKind::Up(_))
         {
-            self.conversation.handle_mouse(mouse);
+            if let ConversationMouse::Copy(text) = self.conversation.handle_mouse(mouse) {
+                self.copy_to_clipboard(&text).await;
+            }
             return;
         }
 
@@ -1073,14 +1087,7 @@ impl TerminalApp {
             ComposerMouse::Ignored => {}
             ComposerMouse::Handled => return,
             ComposerMouse::Copy(text) => {
-                let (level, message) = match self.clipboard.set_text(&text) {
-                    Ok(()) => (
-                        crate::events::LogLevel::Info,
-                        format!("Copied {} characters", text.chars().count()),
-                    ),
-                    Err(e) => (crate::events::LogLevel::Warn, e),
-                };
-                self.emit_log(level, message).await;
+                self.copy_to_clipboard(&text).await;
                 return;
             }
             ComposerMouse::Paste => {
@@ -1097,9 +1104,17 @@ impl TerminalApp {
         if self.todo_panel.handle_mouse(mouse)
             || self.fleet_view.handle_mouse(mouse)
             || self.log_tail.handle_mouse(mouse)
-            || self.conversation.handle_mouse(mouse)
         {
             return;
+        }
+
+        match self.conversation.handle_mouse(mouse) {
+            ConversationMouse::Ignored => {}
+            ConversationMouse::Handled => return,
+            ConversationMouse::Copy(text) => {
+                self.copy_to_clipboard(&text).await;
+                return;
+            }
         }
 
         // Wheel elsewhere (header, composer, status bar) still scrolls the conversation.

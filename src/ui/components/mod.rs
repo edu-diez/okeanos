@@ -25,7 +25,7 @@ pub mod welcome_screen;
 pub use approval_modal::ApprovalModal;
 pub use command_palette::{CommandAction, CommandPalette};
 pub use config_modal::{ConfigModal, ConfigModalResult};
-pub use conversation::ConversationPane;
+pub use conversation::{ConversationMouse, ConversationPane};
 pub use fleet_view::FleetView;
 pub use header::Header;
 pub use input_composer::{ComposerMouse, ComposerStatus, ComposerSubmission, InputComposer};
