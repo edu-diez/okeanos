@@ -161,6 +161,27 @@ impl<M: Model + 'static> ReactLoop<M> {
         self.install_model(model, Some(&reasoning));
     }
 
+    /// Replace the conversation history with a restored session's messages (`/sessions`).
+    ///
+    /// The system prompt, tools, model, snapshots and cost total stay; what belonged to the
+    /// old conversation (a background compaction, what compactions recorded, answers kept for
+    /// clarification) is dropped. Call between turns. Returns how many messages did not fit
+    /// under the context cap and were left out. Emits a `status` event.
+    pub fn restore_history(&mut self, messages: Vec<crate::events::Message>) -> usize {
+        self.pending_compaction = None;
+        if let Some(manager) = &mut self.compaction_manager {
+            manager.forget_history();
+        }
+        self.clarification_memory.clear();
+        self.last_truncated = false;
+        let left_out = self.conversation.restore_history(messages);
+        self.sync_compaction_state();
+        self.refresh_context_snapshot();
+        let status = self.status_snapshot();
+        self.emit_event(crate::events::Event::Status(status));
+        left_out
+    }
+
     fn install_model(&mut self, model: Arc<M>, configured_reasoning: Option<&str>) -> bool {
         if let Some(tracker) = &mut self.cost_tracker {
             tracker.set_model(model.model_id().to_string(), model.capabilities().clone());

@@ -1,7 +1,7 @@
 //! Append-only JSONL session logging with rotation and compression.
 
 use crate::config::RotationSection;
-use crate::events::Event;
+use crate::events::{Event, MessageRole};
 use crate::session::header::{
     SESSION_FORMAT_VERSION, SessionEntry, SessionError, SessionHeader, SessionInfo,
     current_timestamp, generate_session_id,
@@ -331,6 +331,26 @@ pub fn legacy_storage_root(project_root: &Path) -> PathBuf {
     project_root.join(".okeanos").join("sessions")
 }
 
+/// A session continued by [`SessionManager::resume_session`].
+#[derive(Debug)]
+pub struct ResumedSession {
+    /// Id of the new session, which now is the active one.
+    pub id: String,
+    /// The earlier session's events, oldest first.
+    pub events: Vec<Event>,
+    /// Corrupted lines skipped while reading the earlier log.
+    pub warnings: Vec<String>,
+}
+
+/// Events that are not written to the log: live tool output is ephemeral (`tool_result` has
+/// the final output) and so are streaming deltas (the final `Message` has the full text).
+fn is_ephemeral(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::ToolOutput(_) | Event::Token(_) | Event::Thinking(_) | Event::Diff(_)
+    )
+}
+
 /// Manages session storage and logging.
 #[derive(Debug)]
 pub struct SessionManager {
@@ -491,10 +511,7 @@ impl SessionManager {
         // Streaming deltas are ephemeral too: the final `Message` carries the
         // full text and thinking, so persisting each chunk only costs a write
         // and a flush per token.
-        if matches!(
-            event,
-            Event::ToolOutput(_) | Event::Token(_) | Event::Thinking(_) | Event::Diff(_)
-        ) {
+        if is_ephemeral(&event) {
             return Ok(false);
         }
 
@@ -524,16 +541,25 @@ impl SessionManager {
             self.rotate_session()?;
         }
 
+        self.append_entry(
+            &SessionEntry {
+                ts: current_timestamp(),
+                event,
+            },
+            true,
+        )?;
+
+        Ok(should_rotate_compaction || should_rotate_size)
+    }
+
+    /// Write one entry to the active segment. Without an active session it is ignored.
+    /// `flush` is for live logging (crash safety); a bulk copy flushes once at its end.
+    fn append_entry(&mut self, entry: &SessionEntry, flush: bool) -> Result<(), SessionError> {
         let Some(session) = &mut self.current_session else {
-            return Ok(false); // No active session after rotation (shouldn't happen)
+            return Ok(());
         };
 
-        let entry = SessionEntry {
-            ts: current_timestamp(),
-            event,
-        };
-
-        let line = serde_json::to_string(&entry)
+        let line = serde_json::to_string(entry)
             .map_err(|source| SessionError::SerializeEvent { source })?;
         let line = if crate::observability::redact::enabled() {
             crate::observability::redact::scrub(&line).into_owned()
@@ -557,22 +583,74 @@ impl SessionManager {
             })?;
 
         // Flush to ensure data is persisted (important for rotation and crash safety)
-        session
-            .writer
-            .flush()
-            .map_err(|source| SessionError::WriteLog {
-                path: session.path.clone(),
-                source,
-            })?;
+        if flush {
+            session
+                .writer
+                .flush()
+                .map_err(|source| SessionError::WriteLog {
+                    path: session.path.clone(),
+                    source,
+                })?;
+        }
 
-        let line_len = line.len() as u64 + 1; // +1 for newline
-        session.current_size += line_len;
+        session.current_size += line.len() as u64 + 1; // +1 for newline
         session.last_event_at = entry.ts;
         session.event_count += 1;
-
-        Ok(should_rotate_compaction || should_rotate_size)
+        Ok(())
     }
 
+    /// Continue an earlier session in a new one (`--resume`, `/sessions`).
+    ///
+    /// The new session starts with a copy of the earlier session's events, timestamps kept, so
+    /// its log stands alone: resuming it later restores the whole conversation, not only what
+    /// happened since. The earlier log is left untouched. On failure the partial copy is
+    /// deleted and the session that was active stays active.
+    pub fn resume_session(
+        &mut self,
+        session_id: &str,
+        cwd: &Path,
+        project_root: &Path,
+    ) -> Result<ResumedSession, SessionError> {
+        let (_, entries, warnings) = self.load_session_entries(session_id)?;
+        let previous = self.current_session.take();
+        let copied = self
+            .start_session(cwd, project_root)
+            .and_then(|id| self.copy_entries(&entries).map(|()| id));
+        match copied {
+            Ok(id) => {
+                if let Some(mut previous) = previous {
+                    // Dropping it would flush too; do it here so a failure is not lost.
+                    previous
+                        .writer
+                        .flush()
+                        .map_err(|source| SessionError::WriteLog {
+                            path: previous.path.clone(),
+                            source,
+                        })?;
+                }
+                Ok(ResumedSession {
+                    id,
+                    events: entries.into_iter().map(|entry| entry.event).collect(),
+                    warnings,
+                })
+            }
+            Err(error) => {
+                if let Some(partial) = self.current_session.take() {
+                    drop(partial.writer);
+                    let _ = fs::remove_file(&partial.path);
+                }
+                self.current_session = previous;
+                Err(error)
+            }
+        }
+    }
+
+    fn copy_entries(&mut self, entries: &[SessionEntry]) -> Result<(), SessionError> {
+        for entry in entries.iter().filter(|entry| !is_ephemeral(&entry.event)) {
+            self.append_entry(entry, false)?;
+        }
+        self.flush()
+    }
     /// Rotate the current session to a new segment file.
     fn rotate_session(&mut self) -> Result<(), SessionError> {
         let Some(mut session) = self.current_session.take() else {
@@ -864,12 +942,19 @@ impl SessionManager {
 
         let mut event_count = 0;
         let mut last_event_at = header.started_at;
+        let mut preview = String::new();
 
         for line in lines.map_while(Result::ok) {
             if !line.trim().is_empty() {
                 event_count += 1;
                 if let Ok(entry) = serde_json::from_str::<SessionEntry>(&line) {
                     last_event_at = entry.ts;
+                    if preview.is_empty()
+                        && let Event::Message(msg) = &entry.event
+                        && msg.role == MessageRole::User
+                    {
+                        preview = crate::session::header::preview_of(&msg.content);
+                    }
                 }
             }
         }
@@ -881,6 +966,7 @@ impl SessionManager {
             started_at: header.started_at,
             last_event_at,
             event_count,
+            preview,
         }))
     }
 
@@ -1214,6 +1300,112 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    #[test]
+    fn sessions_list_carries_the_first_prompt_as_preview() {
+        let dir = tempdir().unwrap();
+        let mut manager =
+            SessionManager::with_storage_root(dir.path().join("sessions"), None).unwrap();
+        manager.start_session(dir.path(), dir.path()).unwrap();
+        manager
+            .log_event(user_message("  Fix   the\nparser bug  ".to_string()))
+            .unwrap();
+        manager
+            .log_event(user_message("a later prompt".to_string()))
+            .unwrap();
+        manager.end_session().unwrap();
+        let empty_id = manager.start_session(dir.path(), dir.path()).unwrap();
+        manager.end_session().unwrap();
+        let long_id = manager.start_session(dir.path(), dir.path()).unwrap();
+        manager.log_event(user_message("x".repeat(500))).unwrap();
+        manager.end_session().unwrap();
+
+        let sessions = manager.list_sessions().unwrap();
+        let by_id = |id: &str| sessions.iter().find(|s| s.id == id).unwrap();
+        assert_eq!(
+            sessions
+                .iter()
+                .filter(|s| s.preview == "Fix the parser bug")
+                .count(),
+            1,
+            "the first prompt, on one line: {sessions:?}"
+        );
+        assert_eq!(by_id(&empty_id).preview, "", "no user prompt, no preview");
+        let long = &by_id(&long_id).preview;
+        assert_eq!(long.chars().count(), crate::session::header::PREVIEW_CHARS);
+        assert!(long.ends_with('…'));
+    }
+
+    #[test]
+    fn a_resumed_session_is_self_contained() {
+        let dir = tempdir().unwrap();
+        let mut manager =
+            SessionManager::with_storage_root(dir.path().join("sessions"), None).unwrap();
+        let first = manager.start_session(dir.path(), dir.path()).unwrap();
+        manager.log_event(user_message("q1".into())).unwrap();
+        manager.log_event(user_message("a1".into())).unwrap();
+        let (_, original, _) = manager.load_session_entries(&first).unwrap();
+        std::thread::sleep(Duration::from_millis(5));
+
+        let second = manager
+            .resume_session(&first, dir.path(), dir.path())
+            .unwrap();
+        assert_ne!(second.id, first);
+        assert_eq!(manager.current_session_id(), Some(second.id.as_str()));
+        assert_eq!(message_contents(&second.events), ["q1", "a1"]);
+        assert!(second.warnings.is_empty());
+        manager.log_event(user_message("q2".into())).unwrap();
+
+        // The new log holds the old events with their timestamps, then the new one.
+        let (_, copied, _) = manager.load_session_entries(&second.id).unwrap();
+        assert_eq!(copied.len(), 3);
+        assert_eq!(copied[0].ts, original[0].ts, "timestamps are kept");
+        assert_eq!(copied[1].ts, original[1].ts);
+        assert!(copied[2].ts > original[1].ts);
+        let info = |id: &str| {
+            manager
+                .list_sessions()
+                .unwrap()
+                .into_iter()
+                .find(|s| s.id == id)
+                .unwrap()
+        };
+        assert_eq!(info(&second.id).event_count, 3);
+        assert_eq!(info(&second.id).preview, "q1");
+
+        // The resumed log is untouched, and resuming the continuation brings everything back.
+        let (_, earlier, _) = manager.load_session(&first).unwrap();
+        assert_eq!(message_contents(&earlier), ["q1", "a1"]);
+        let third = manager
+            .resume_session(&second.id, dir.path(), dir.path())
+            .unwrap();
+        assert_eq!(message_contents(&third.events), ["q1", "a1", "q2"]);
+    }
+
+    #[test]
+    fn a_failed_resume_keeps_the_active_session() {
+        let dir = tempdir().unwrap();
+        let mut manager =
+            SessionManager::with_storage_root(dir.path().join("sessions"), None).unwrap();
+        let active = manager.start_session(dir.path(), dir.path()).unwrap();
+        manager.log_event(user_message("kept".into())).unwrap();
+        let before = fs::read_dir(manager.storage_root()).unwrap().count();
+
+        let error = manager
+            .resume_session("no-such-session", dir.path(), dir.path())
+            .unwrap_err();
+        assert!(matches!(error, SessionError::NotFound { .. }), "{error}");
+        assert_eq!(manager.current_session_id(), Some(active.as_str()));
+        manager
+            .log_event(user_message("still logging".into()))
+            .unwrap();
+        let (_, events, _) = manager.load_session(&active).unwrap();
+        assert_eq!(message_contents(&events), ["kept", "still logging"]);
+        assert_eq!(
+            fs::read_dir(manager.storage_root()).unwrap().count(),
+            before
+        );
     }
 
     #[test]

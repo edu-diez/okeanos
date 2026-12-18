@@ -448,6 +448,13 @@ pub struct CompactionManager {
 }
 
 impl CompactionManager {
+    /// Forget what earlier compactions recorded (file operations, user requests), for when the
+    /// conversation is replaced by another one. Configuration and observers stay.
+    pub fn forget_history(&mut self) {
+        self.file_ops = FileOperationSummary::default();
+        self.user_requests.clear();
+    }
+
     /// Create a new compaction manager.
     pub fn new(config: CompactionConfig) -> Self {
         Self {

@@ -55,6 +55,12 @@ impl TodoList {
         self.items.lock().unwrap().clone()
     }
 
+    /// Replace every item, for example with the list of a restored session. Handles shared
+    /// with the todo tool see the new items.
+    pub fn replace(&self, items: Vec<TodoItem>) {
+        *self.items.lock().unwrap() = items;
+    }
+
     /// Get a todo item by ID.
     pub fn get(&self, id: &str) -> Option<TodoItem> {
         self.items
@@ -171,6 +177,24 @@ impl Tool for TodoTool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn todo_list_replace_swaps_all_items() {
+        let list = TodoList::new();
+        let shared = list.clone();
+        list.add("old".to_string());
+        list.replace(vec![TodoItem {
+            id: "todo-1".to_string(),
+            title: "restored".to_string(),
+            done: true,
+        }]);
+        let items = shared.list();
+        assert_eq!(items.len(), 1, "a clone sees the replacement");
+        assert_eq!(items[0].title, "restored");
+        assert!(items[0].done);
+        list.replace(Vec::new());
+        assert!(shared.list().is_empty());
+    }
 
     #[tokio::test]
     async fn test_todo_tool_add() {

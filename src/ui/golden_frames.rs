@@ -7,8 +7,8 @@
 use super::components::test_util::{assert_golden, buffer_text};
 use super::components::{
     ApprovalModal, CommandPalette, ConfigModal, ConversationPane, FleetView, Header, InputComposer,
-    LogTailPanel, ModelPicker, QuestionCard, ReasoningPicker, StatusBar, TierPicker, TodoPanel,
-    WelcomeScreen,
+    LogTailPanel, ModelPicker, QuestionCard, ReasoningPicker, SessionsPicker, StatusBar,
+    TierPicker, TodoPanel, WelcomeScreen,
 };
 use super::layout::LayoutRects;
 use super::project::ProjectInfo;
@@ -203,6 +203,7 @@ impl Scene {
                     &ModelPicker::new(self.theme.clone()),
                     &ReasoningPicker::new(self.theme.clone()),
                     &TierPicker::new(self.theme.clone()),
+                    &SessionsPicker::new(self.theme.clone()),
                     &self.theme,
                 );
             })

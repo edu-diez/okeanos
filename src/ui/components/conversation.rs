@@ -355,6 +355,19 @@ impl ConversationPane {
         }
     }
 
+    /// Empty the pane for another conversation (a restored session). Display settings
+    /// (theme, thinking mode, markdown mode) stay.
+    pub fn reset(&mut self) {
+        let mut fresh = Self::new(self.theme.clone());
+        fresh.reduced_motion = self.reduced_motion;
+        fresh.show_thinking = self.show_thinking;
+        #[cfg(feature = "markdown")]
+        {
+            fresh.render_mode = self.render_mode;
+        }
+        *self = fresh;
+    }
+
     /// Show the prompts queued behind the running turn as muted `queued` rows at the end.
     pub fn set_queued(&mut self, prompts: Vec<String>) {
         self.queued = prompts;
@@ -3087,6 +3100,38 @@ mod tests {
             extras: Default::default(),
         }));
         pane
+    }
+
+    #[test]
+    fn reset_empties_the_pane_for_a_restored_session_and_keeps_display_settings() {
+        let mut pane = assistant_pane();
+        pane.set_show_thinking(ShowThinking::Hidden);
+        pane.set_queued(vec!["later".to_string()]);
+        let before = screen_text(&mut pane, 10);
+        assert!(
+            before.contains("On it") && before.contains("later"),
+            "{before}"
+        );
+
+        pane.reset();
+        pane.load_events(&[Event::Message(Message {
+            role: MessageRole::Assistant,
+            content: "Restored answer".to_string(),
+            tool_calls: None,
+            tool_call_id: None,
+            ts: 2,
+            thinking: None,
+            extras: Default::default(),
+        })]);
+
+        let after = screen_text(&mut pane, 10);
+        assert!(after.contains("Restored answer"), "{after}");
+        assert!(
+            !after.contains("On it"),
+            "the old conversation is gone: {after}"
+        );
+        assert!(!after.contains("later"), "queued rows are gone: {after}");
+        assert_eq!(pane.show_thinking, ShowThinking::Hidden);
     }
 
     fn screen_text(pane: &mut ConversationPane, h: u16) -> String {

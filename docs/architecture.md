@@ -364,6 +364,19 @@ Implemented in v0.44.0. Requirement: FR-83 in [product-spec.md](design/product-s
 
 Reasoning selection is session-only and never persisted to config. `default` means no reasoning parameter. No dependency was added, and the harness dependency boundary is unchanged.
 
+## Session restore from the TUI
+
+Requirement: FR-86 in [product-spec.md](design/product-spec.md); UI: [tui-design §5.12b](design/tui-design.md). The TUI never owns the conversation, so restoring is a request the loop owner applies, like `/model`.
+
+| Concern | Where |
+|---|---|
+| Listing | `SessionManager::list_sessions` already reads the project's storage root (and the legacy folder); `SessionInfo.preview` is filled in the same pass from the first user message |
+| Picker | `src/ui/components/sessions_picker.rs` is an overlay holding the rows and, after `Enter`, the chosen session id. `TerminalApp::take_session_restore` hands it to the owner; the TUI itself does not read or replace any session state |
+| Applying | `run_tui_and_loop` in `src/modes/interactive.rs` loads the events (`load_session` + `replay_events`), ends the current log and starts a new one, calls `ReactLoop::restore_history` (rebuilds the `Conversation` messages under the cap, drops a pending background compaction, emits `status`), `TodoList::replace` for the shared todo list, and `TerminalApp::show_restored_session` to redraw the conversation, todo and fleet panes |
+| Kept | Snapshot store, cost tracker, policy, model and tools: they belong to the working tree and the process, not to the conversation |
+
+Restoring starts a new log like `--resume` does, through `SessionManager::resume_session` (every resume path uses it, including headless and RPC): the new log begins with a copy of the chosen session's events, timestamps kept, so it stands alone and a later resume restores the whole conversation. The chosen session's log is left untouched; if the copy fails, the partial file is deleted and the running session stays active. No dependency was added.
+
 ## Capabilities from the model listing (M54)
 
 Requirement: FR-84 in [product-spec.md](design/product-spec.md); milestone notes in [roadmap.md](roadmap.md#shipped-capabilities-from-the-providers-model-listing-m54).

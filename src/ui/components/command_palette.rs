@@ -38,6 +38,7 @@ pub enum CommandAction {
     Model,
     Thinking,
     Tier,
+    Sessions,
 }
 
 impl CommandAction {
@@ -60,6 +61,7 @@ impl CommandAction {
             CommandAction::Model => "/model",
             CommandAction::Thinking => "/thinking",
             CommandAction::Tier => "/tier",
+            CommandAction::Sessions => "/sessions",
         }
     }
 
@@ -87,6 +89,7 @@ impl CommandAction {
             CommandAction::Model => "Switch to another model of your providers",
             CommandAction::Thinking => "Set this session's reasoning level",
             CommandAction::Tier => "Set model tier (small/mid/frontier)",
+            CommandAction::Sessions => "Restore an earlier session of this project",
         }
     }
 
@@ -118,6 +121,7 @@ impl CommandAction {
             CommandAction::Model,
             CommandAction::Thinking,
             CommandAction::Tier,
+            CommandAction::Sessions,
         ]
     }
 }
@@ -651,6 +655,17 @@ mod tests {
             );
             assert!(!palette.is_visible());
         }
+    }
+
+    #[test]
+    fn sessions_is_a_parseable_palette_and_composer_command() {
+        assert_eq!(
+            CommandAction::parse("/sessions"),
+            Some(CommandAction::Sessions)
+        );
+        assert_eq!(CommandAction::Sessions.command(), "/sessions");
+        assert!(CommandAction::all().contains(&CommandAction::Sessions));
+        assert!(!CommandAction::Sessions.description().is_empty());
     }
 
     #[test]

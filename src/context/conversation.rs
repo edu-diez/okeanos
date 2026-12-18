@@ -389,6 +389,26 @@ impl Conversation {
         self.add_message(msg)
     }
 
+    /// Replace the history with messages loaded from a session log, keeping reasoning blocks
+    /// and images. System messages and tool results without a call id are not part of the
+    /// history. Returns how many messages did not fit under the context cap and were left
+    /// out, so the caller can say so.
+    pub fn restore_history(&mut self, messages: Vec<Message>) -> usize {
+        self.clear_history();
+        let mut left_out = 0;
+        for msg in messages {
+            let keep = match msg.role {
+                MessageRole::System => false,
+                MessageRole::Tool => msg.tool_call_id.is_some(),
+                _ => true,
+            };
+            if keep && self.add_restored_message(msg).is_err() {
+                left_out += 1;
+            }
+        }
+        left_out
+    }
+
     /// Add a message with cap enforcement.
     fn add_message(&mut self, msg: Message) -> Result<(), ConversationError> {
         let msg_tokens = self.message_tokens(&msg);
@@ -892,6 +912,43 @@ mod tests {
         assert!(prompt.contains("coding agent")); // base prompt
         assert!(prompt.contains("Test skill")); // skill content
         assert!(prompt.contains("## Skills")); // section header
+    }
+
+    fn restored(role: MessageRole, content: &str, tool_call_id: Option<&str>) -> Message {
+        Message {
+            role,
+            content: content.to_string(),
+            tool_calls: None,
+            tool_call_id: tool_call_id.map(str::to_string),
+            ts: 0,
+            thinking: None,
+            extras: Default::default(),
+        }
+    }
+
+    #[test]
+    fn restore_history_replaces_the_conversation_and_counts_what_does_not_fit() {
+        let mut conv = Conversation::from_tier(ModelTier::Small, 4096);
+        conv.add_user_message("old question".into()).unwrap();
+        let generation = conv.generation();
+
+        let left_out = conv.restore_history(vec![
+            restored(MessageRole::User, "first", None),
+            restored(MessageRole::System, "not history", None),
+            restored(MessageRole::Tool, "result without a call", None),
+            restored(MessageRole::Assistant, &"word ".repeat(10_000), None),
+            restored(MessageRole::Tool, "paired result", Some("call-1")),
+            restored(MessageRole::User, "last", None),
+        ]);
+
+        let contents: Vec<&str> = conv.messages().iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(contents, ["first", "paired result", "last"]);
+        assert_eq!(
+            left_out, 1,
+            "only the message that exceeds the cap is counted"
+        );
+        assert!(conv.generation() > generation);
+        assert!(conv.estimated_tokens() < conv.cap().max_tokens);
     }
 
     #[test]

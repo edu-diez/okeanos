@@ -17,7 +17,7 @@ use crate::ui::components::welcome_screen::WelcomeAction;
 use crate::ui::components::{
     ApprovalModal, CommandAction, CommandPalette, ComposerMouse, ConfigModal, ConfigModalResult,
     ConversationPane, FleetView, InputComposer, LogTailPanel, ModelPicker, ModelSource,
-    QuestionCard, ReasoningPicker, StatusBar, TierPicker, TodoPanel, WelcomeScreen,
+    QuestionCard, ReasoningPicker, SessionsPicker, StatusBar, TierPicker, TodoPanel, WelcomeScreen,
 };
 use crate::ui::layout::LayoutRects;
 
@@ -71,6 +71,7 @@ pub struct TerminalApp {
     pub model_picker: ModelPicker,
     pub reasoning_picker: ReasoningPicker,
     pub tier_picker: TierPicker,
+    pub sessions_picker: SessionsPicker,
     /// Lists the configured providers when /model opens the picker (reads the config afresh).
     model_sources: Option<ModelSourcesFn>,
     /// `model.name` of the running model, marked in the picker.
@@ -240,6 +241,7 @@ impl TerminalApp {
             model_picker: ModelPicker::new(theme.clone()),
             reasoning_picker: ReasoningPicker::new(theme.clone()),
             tier_picker: TierPicker::new(theme.clone()),
+            sessions_picker: SessionsPicker::new(theme.clone()),
             model_sources: None,
             current_model: String::new(),
             current_reasoning: None,
@@ -558,6 +560,65 @@ impl TerminalApp {
         self.tier_picker.take_selection()
     }
 
+    /// The session id picked in `/sessions` since the last call; the owner of the ReAct loop
+    /// should then restore it and call [`TerminalApp::show_restored_session`].
+    pub fn take_session_restore(&mut self) -> Option<String> {
+        self.sessions_picker.take_selection()
+    }
+
+    /// Open the sessions picker (`/sessions`): the project's earlier sessions that have a
+    /// user prompt, newest first, without the running one.
+    pub async fn open_sessions_picker(&mut self) {
+        use crate::events::LogLevel;
+        if self.turn_in_progress {
+            self.refuse_during_turn("/sessions").await;
+            return;
+        }
+        let Some(manager) = self.session_manager.clone() else {
+            self.emit_log(LogLevel::Warn, "Sessions are not available here.".into())
+                .await;
+            return;
+        };
+        let listed = {
+            let manager = manager.lock().await;
+            let current = manager.current_session_id().map(str::to_string);
+            manager.list_sessions().map(|sessions| {
+                sessions
+                    .into_iter()
+                    .filter(|s| !s.preview.is_empty() && Some(&s.id) != current.as_ref())
+                    .collect::<Vec<_>>()
+            })
+        };
+        match listed {
+            Ok(sessions) if sessions.is_empty() => {
+                self.emit_log(
+                    LogLevel::Info,
+                    "No earlier sessions for this project.".into(),
+                )
+                .await;
+            }
+            Ok(sessions) => {
+                let name = self.project.info().name.clone();
+                self.sessions_picker
+                    .show(&name, &sessions, current_timestamp());
+            }
+            Err(error) => {
+                self.emit_log(LogLevel::Error, format!("Could not list sessions: {error}"))
+                    .await;
+            }
+        }
+    }
+
+    /// Show a restored session: the conversation pane is redrawn from its `events`, the todo
+    /// panel shows `todos` and the sub-agent list is emptied.
+    pub fn show_restored_session(&mut self, events: &[Event], todos: Vec<crate::events::Todo>) {
+        self.conversation.reset();
+        self.conversation.load_events(events);
+        self.todo_panel.replace(todos);
+        self.fleet_view.clear();
+        self.welcome_screen.hide();
+    }
+
     /// Open the model picker (`/model`).
     pub async fn open_model_picker(&mut self) {
         use crate::events::LogLevel;
@@ -847,6 +908,7 @@ impl TerminalApp {
                     &self.model_picker,
                     &self.reasoning_picker,
                     &self.tier_picker,
+                    &self.sessions_picker,
                     &theme,
                 )
             })?;
@@ -890,7 +952,10 @@ impl TerminalApp {
             self.config_modal.paste(text);
         } else if self.model_picker.is_visible() {
             self.model_picker.paste(text);
-        } else if self.reasoning_picker.is_visible() || self.tier_picker.is_visible() {
+        } else if self.reasoning_picker.is_visible()
+            || self.tier_picker.is_visible()
+            || self.sessions_picker.is_visible()
+        {
             let _ = text;
         } else if self.question_card.is_visible() && !self.command_palette.is_visible() {
             self.question_card.paste(text);
@@ -910,6 +975,7 @@ impl TerminalApp {
             && !self.model_picker.is_visible()
             && !self.reasoning_picker.is_visible()
             && !self.tier_picker.is_visible()
+            && !self.sessions_picker.is_visible()
             && !self.question_card.is_visible()
             && !self.approval_modal.is_visible()
             && !self.command_palette.is_visible()
@@ -941,6 +1007,10 @@ impl TerminalApp {
         }
         if self.tier_picker.is_visible() {
             self.tier_picker.handle_mouse(mouse);
+            return;
+        }
+        if self.sessions_picker.is_visible() {
+            self.sessions_picker.handle_mouse(mouse);
             return;
         }
 
@@ -1068,6 +1138,10 @@ impl TerminalApp {
         }
         if self.tier_picker.is_visible() {
             self.tier_picker.handle_key(key);
+            return Ok(true);
+        }
+        if self.sessions_picker.is_visible() {
+            self.sessions_picker.handle_key(key);
             return Ok(true);
         }
 
@@ -1274,7 +1348,7 @@ impl TerminalApp {
             CommandAction::Help => {
                 self.emit_log(
                     crate::events::LogLevel::Info,
-                    "Help: Ctrl+P opens the command palette; type a command (/undo, /redo, /todos, /logs, /compact, /context, /sidebar, /mcp, /rotate, /provider, /model, /thinking, /permissions) in the prompt to run it"
+                    "Help: Ctrl+P opens the command palette; type a command (/undo, /redo, /todos, /logs, /compact, /context, /sidebar, /mcp, /rotate, /provider, /model, /thinking, /sessions, /permissions) in the prompt to run it"
                         .to_string(),
                 )
                 .await;
@@ -1360,6 +1434,7 @@ impl TerminalApp {
             CommandAction::Model => self.open_model_picker().await,
             CommandAction::Thinking => self.open_reasoning_picker().await,
             CommandAction::Tier => self.open_tier_picker().await,
+            CommandAction::Sessions => self.open_sessions_picker().await,
             CommandAction::Mcp => self.status_bar.show_mcp(),
         }
     }
@@ -1402,6 +1477,7 @@ impl TerminalApp {
             self.model_picker.set_theme(theme.clone());
             self.reasoning_picker.set_theme(theme.clone());
             self.tier_picker.set_theme(theme.clone());
+            self.sessions_picker.set_theme(theme.clone());
             self.input_composer.set_theme(theme.clone());
             self.welcome_screen.set_theme(theme.clone());
             self.layout = LayoutRects::with_sidebar(
@@ -1488,6 +1564,7 @@ impl TerminalApp {
         model_picker: &ModelPicker,
         reasoning_picker: &ReasoningPicker,
         tier_picker: &TierPicker,
+        sessions_picker: &SessionsPicker,
         theme: &Theme,
     ) {
         let area = frame.area();
@@ -1528,6 +1605,7 @@ impl TerminalApp {
             || model_picker.is_visible()
             || reasoning_picker.is_visible()
             || tier_picker.is_visible()
+            || sessions_picker.is_visible()
             || approval_modal.is_visible()
             || question_card.is_visible()
             || command_palette.is_visible();
@@ -1555,6 +1633,9 @@ impl TerminalApp {
         }
         if tier_picker.is_visible() {
             tier_picker.render(area, frame.buffer_mut());
+        }
+        if sessions_picker.is_visible() {
+            sessions_picker.render(area, frame.buffer_mut());
         }
 
         // Render approval modal overlay
@@ -1720,6 +1801,7 @@ mod tests {
                         &ModelPicker::new(theme.clone()),
                         &ReasoningPicker::new(theme.clone()),
                         &TierPicker::new(theme.clone()),
+                        &SessionsPicker::new(theme.clone()),
                         &theme,
                     );
                 })

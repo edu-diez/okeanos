@@ -64,24 +64,26 @@ pub(crate) async fn run_interactive_tui(
         if let Some(resume_id) = &cli.resume {
             // Resume existing session
             eprintln!("Resuming session: {}", resume_id);
-            let restored = session_manager
-                .load_session(resume_id)
-                .context("failed to load session for resume")?;
+            // The new session's log starts with a copy of the resumed one's events.
+            let resumed = session_manager
+                .resume_session(resume_id, &cwd, &project_root)
+                .context("failed to resume session")?;
 
             // Replay events to restore state (conversation + todos)
-            let (messages, todos) = replay_events(&restored.1);
+            let (messages, todos) = replay_events(&resumed.events);
 
             // Print any warnings from loading
-            for warning in &restored.2 {
+            for warning in &resumed.warnings {
                 eprintln!("[WARN] Session load: {}", warning);
             }
 
-            // Start a new session for continued logging
-            let new_session_id = session_manager
-                .start_session(&cwd, &project_root)
-                .context("failed to start new session for resume")?;
-
-            (new_session_id, messages, todos, restored.1, restored.2)
+            (
+                resumed.id,
+                messages,
+                todos,
+                resumed.events,
+                resumed.warnings,
+            )
         } else {
             // Start new session
             let session_id = session_manager
@@ -544,6 +546,215 @@ mod tests {
         assert!(loop_.tools().has("agent"));
         assert!(loop_.tools().has("todo"));
     }
+
+    #[test]
+    fn restoring_a_session_swaps_the_whole_conversation() {
+        use okeanos::events::{Event, Message, MessageRole, ToolResult};
+
+        let cwd = std::env::current_dir().unwrap();
+        let todos = TodoList::new();
+        todos.add("old todo".into());
+        let caps = Config::default().to_model_capabilities(None);
+        let mut state = interactive_model_settings(
+            &Config::default(),
+            caps.clone(),
+            caps.default_generation_params(),
+            &cwd,
+            &cwd,
+            &todos,
+        )
+        .unwrap();
+        state
+            .conversation
+            .add_user_message("old question".into())
+            .unwrap();
+        let system_prompt = state.conversation.system_prompt().to_string();
+        let model_tools = InteractiveModelTools {
+            names: state.tools.names(),
+            todos,
+        };
+        let (tx, mut events) = tokio::sync::broadcast::channel(8);
+        let mut loop_ = ReactLoop::new(
+            Arc::new(ActiveModel::Unavailable(caps)),
+            state.conversation,
+            state.tools,
+            ReactConfig {
+                generation_params: state.generation_params,
+                ..Default::default()
+            },
+            tx,
+        );
+
+        let message = |role, content: &str| {
+            Event::Message(Message {
+                role,
+                content: content.into(),
+                tool_calls: None,
+                tool_call_id: None,
+                ts: 0,
+                thinking: None,
+                extras: Default::default(),
+            })
+        };
+        let session = vec![
+            message(MessageRole::User, "restored question"),
+            message(MessageRole::Assistant, "restored answer"),
+            Event::ToolResult(ToolResult {
+                id: "t1".into(),
+                name: "todo".into(),
+                args: serde_json::json!({"action": "add", "title": "restored todo"}),
+                output:
+                    serde_json::json!({"id": "todo-1", "title": "restored todo", "done": false})
+                        .to_string(),
+                ok: true,
+                duration_ms: 0,
+                truncated: false,
+                exit_code: None,
+                timed_out: false,
+                cancelled: false,
+                images: Vec::new(),
+            }),
+        ];
+        let (messages, restored_todos) = replay_events(&session);
+
+        let left_out = apply_restored_history(&mut loop_, &model_tools, messages, &restored_todos);
+
+        assert_eq!(left_out, 0);
+        let history: Vec<&str> = loop_
+            .conversation()
+            .messages()
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect();
+        assert_eq!(history, ["restored question", "restored answer"]);
+        assert_eq!(
+            loop_.conversation().system_prompt(),
+            system_prompt,
+            "the system prompt stays"
+        );
+        let titles: Vec<String> = model_tools
+            .todos
+            .list()
+            .into_iter()
+            .map(|t| t.title)
+            .collect();
+        assert_eq!(
+            titles,
+            ["restored todo"],
+            "the todo tool's list was replaced"
+        );
+        let mut status = None;
+        while let Ok(event) = events.try_recv() {
+            if let Event::Status(s) = event {
+                status = Some(s);
+            }
+        }
+        assert!(status.is_some(), "restoring emits a status event");
+    }
+}
+
+/// Replace the loop's history and the shared todo list with a restored session's. Returns how
+/// many messages did not fit under the context cap.
+#[cfg(feature = "tui")]
+fn apply_restored_history(
+    loop_: &mut okeanos::harness::react::ReactLoop<ActiveModel>,
+    model_tools: &InteractiveModelTools,
+    messages: Vec<okeanos::events::Message>,
+    todos: &TodoList,
+) -> usize {
+    // The todo list first: the loop copies it into its compaction state.
+    model_tools.todos.replace(todos.list());
+    loop_.restore_history(messages)
+}
+
+/// Restore an earlier session into the running TUI (`/sessions`, FR-86).
+///
+/// Like `--resume` at startup, the running session's log is closed and a new one starts. The
+/// loop keeps its model, tools, snapshots and cost total; its history, the shared todo list
+/// and the panes are replaced. Nothing changes when the session cannot be read or the new log
+/// cannot be started.
+#[cfg(feature = "tui")]
+async fn restore_session(
+    loop_: &mut okeanos::harness::react::ReactLoop<ActiveModel>,
+    tui_app: &mut okeanos::ui::TerminalApp,
+    model_tools: &InteractiveModelTools,
+    session_manager: &std::sync::Arc<tokio::sync::Mutex<okeanos::session::log::SessionManager>>,
+    id: &str,
+) {
+    use okeanos::events::LogLevel;
+
+    let cwd = match std::env::current_dir() {
+        Ok(cwd) => cwd,
+        Err(error) => {
+            tui_app
+                .emit_log(
+                    LogLevel::Error,
+                    format!("Could not restore session {id}: failed to get CWD: {error}"),
+                )
+                .await;
+            return;
+        }
+    };
+    let project_root = loop_.project_root().cloned().unwrap_or_else(|| cwd.clone());
+
+    let started = {
+        let mut manager = session_manager.lock().await;
+        // The new log starts with a copy of the restored events; the running one is flushed
+        // and closed.
+        manager
+            .resume_session(id, &cwd, &project_root)
+            .map(|resumed| (resumed.events, resumed.warnings))
+    };
+    let (events, warnings) = match started {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            tui_app
+                .emit_log(
+                    LogLevel::Error,
+                    format!("Could not restore session {id}: {error}"),
+                )
+                .await;
+            return;
+        }
+    };
+
+    let (messages, todos) = replay_events(&events);
+    let message_count = messages.len();
+    let left_out = apply_restored_history(loop_, model_tools, messages, &todos);
+    tui_app.show_restored_session(
+        &events,
+        todos
+            .list()
+            .into_iter()
+            .map(|item| okeanos::events::Todo {
+                id: item.id,
+                title: item.title,
+                done: item.done,
+            })
+            .collect(),
+    );
+
+    tui_app
+        .emit_log(
+            LogLevel::Info,
+            format!("Restored session {id} ({message_count} messages)."),
+        )
+        .await;
+    for warning in warnings {
+        tui_app
+            .emit_log(LogLevel::Warn, format!("Session load: {warning}"))
+            .await;
+    }
+    if left_out > 0 {
+        tui_app
+            .emit_log(
+                LogLevel::Warn,
+                format!(
+                    "{left_out} messages did not fit the context window and were left out. Use /compact or a larger context."
+                ),
+            )
+            .await;
+    }
 }
 
 /// Run the TUI and ReAct loop in a single task.
@@ -655,6 +866,20 @@ async fn run_tui_and_loop(
 
         if let Some(tier) = tui_app.take_tier_selection() {
             let _ = set_model_tier(cli, &mut loop_, &mut tui_app, &mut model_tools, tier).await;
+        }
+
+        // A session was picked with `/sessions`: restore it into this run.
+        if let Some(id) = tui_app.take_session_restore() {
+            // Events of the conversation being left belong in its log, not the new one.
+            pump_ui(&mut tui_app, &mut log_rx, &session_manager).await?;
+            restore_session(
+                &mut loop_,
+                &mut tui_app,
+                &model_tools,
+                &session_manager,
+                &id,
+            )
+            .await;
         }
 
         // Answering or dismissing the offered picker counts as seen for that model, so the
@@ -888,6 +1113,7 @@ async fn pump_ui(
             &tui_app.model_picker,
             &tui_app.reasoning_picker,
             &tui_app.tier_picker,
+            &tui_app.sessions_picker,
             &theme,
         )
     })?;

@@ -29,24 +29,20 @@ pub(crate) async fn run_headless(
         if let Some(resume_id) = &cli.resume {
             // Resume existing session
             eprintln!("Resuming session: {}", resume_id);
-            let restored = session_manager
-                .load_session(resume_id)
-                .context("failed to load session for resume")?;
+            // The new session's log starts with a copy of the resumed one's events.
+            let resumed = session_manager
+                .resume_session(resume_id, &cwd, &project_root)
+                .context("failed to resume session")?;
 
             // Replay events to restore state (conversation + todos)
-            let (messages, todos) = replay_events(&restored.1);
+            let (messages, todos) = replay_events(&resumed.events);
 
             // Print any warnings from loading
-            for warning in &restored.2 {
+            for warning in &resumed.warnings {
                 eprintln!("[WARN] Session load: {}", warning);
             }
 
-            // Start a new session for continued logging (append mode not supported, create new)
-            let new_session_id = session_manager
-                .start_session(&cwd, &project_root)
-                .context("failed to start new session for resume")?;
-
-            (new_session_id, messages, todos, restored.2)
+            (resumed.id, messages, todos, resumed.warnings)
         } else {
             // Start new session
             let session_id = session_manager

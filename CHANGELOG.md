@@ -6,7 +6,11 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 
 ## [Unreleased]
 
+### Added
+- `/sessions` (command palette or prompt) lists this project's earlier sessions, newest first, with their age and first prompt, and restores the one you pick into the running TUI: the conversation, todo list and panes are replaced, and a new session log starts, as with `--resume`. Your model, tools, `/undo` snapshots and cost total are kept. Messages that no longer fit the context window are left out with a warning. It is available when no turn is running. The RPC `list_sessions` result gains a `preview` field with each session's first prompt.
+
 ### Changed
+- Resuming a session (`--resume`, RPC, and `/sessions`) now starts a new log that begins with a copy of the resumed session's events, so every session log stands alone. Before, a resumed session's log held only what happened after the resume, so resuming it again lost the earlier conversation. The resumed log is not modified.
 - Sessions are no longer written into the project folder. They go to the user data directory (`<data dir>/okeanos/sessions/<project>-<hash>/`, for example `%APPDATA%\okeanos\sessions` on Windows or `~/.local/share/okeanos/sessions` on Linux), one folder per project, so `git status` stays clean without a `.gitignore` entry. Set `OKEANOS_SESSIONS_DIR` to choose another base folder. Sessions already in `<project>/.okeanos/sessions/` are still listed and resume; new ones are written only to the new location. `okeanos sessions`, `okeanos doctor` and the eval suite report the new location.
 
 ## [0.51.0]

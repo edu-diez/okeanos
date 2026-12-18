@@ -167,6 +167,13 @@ impl FleetView {
         }
     }
 
+    /// Forget every sub-agent, for when the conversation is replaced.
+    pub fn clear(&mut self) {
+        self.agents.clear();
+        self.detailed.clear();
+        self.list_state.select(None);
+    }
+
     /// Remove a completed sub-agent.
     pub fn remove_subagent(&mut self, subagent_id: &str) {
         self.agents.remove(subagent_id);
@@ -466,6 +473,17 @@ mod tests {
         assert_eq!(fleet.list_state.selected(), Some(0));
         fleet.select_prev();
         assert_eq!(fleet.list_state.selected(), Some(1));
+    }
+
+    #[test]
+    fn clear_forgets_every_subagent() {
+        let mut fleet = FleetView::new(Theme::default_dark());
+        fleet.add_subagent("subagent-1".to_string(), "coder".to_string(), 1);
+        fleet.add_subagent("subagent-2".to_string(), "tester".to_string(), 1);
+        assert_eq!(fleet.len(), 2);
+        fleet.clear();
+        assert!(fleet.is_empty());
+        assert_eq!(fleet.list_state.selected(), None);
     }
 
     #[test]

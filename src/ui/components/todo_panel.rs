@@ -113,6 +113,14 @@ impl TodoPanel {
         }
     }
 
+    /// Show exactly these todos, for example those of a restored session.
+    pub fn replace(&mut self, todos: Vec<Todo>) {
+        self.todos = todos;
+        self.detailed.clear();
+        self.list_state
+            .select((!self.todos.is_empty()).then_some(0));
+    }
+
     /// Toggle todo completion by index.
     pub fn toggle(&mut self, index: usize) {
         if let Some(todo) = self.todos.get_mut(index) {
@@ -297,6 +305,26 @@ mod tests {
 
     fn test_theme() -> Arc<Theme> {
         Theme::default_dark()
+    }
+
+    #[test]
+    fn replace_shows_exactly_the_given_todos() {
+        let todo = |id: &str, title: &str, done: bool| Todo {
+            id: id.to_string(),
+            title: title.to_string(),
+            done,
+        };
+        let mut panel = TodoPanel::new(test_theme());
+        panel.handle_event(&Event::Todo(todo("todo-1", "old", false)));
+        panel.handle_event(&Event::Todo(todo("todo-2", "older", true)));
+
+        panel.replace(vec![todo("todo-1", "restored", true)]);
+        assert_eq!(panel.todos, vec![todo("todo-1", "restored", true)]);
+        assert_eq!(panel.list_state.selected(), Some(0));
+
+        panel.replace(Vec::new());
+        assert!(panel.is_empty());
+        assert_eq!(panel.list_state.selected(), None);
     }
 
     #[test]
