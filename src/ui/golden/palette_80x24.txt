@@ -14,7 +14,7 @@
         │    /logs         Show/hide log panel                         │ rust
       se│    /compact      Compact context (summarize history)         │
         │    /context      Show context usage breakdown                │
-        │    /mcp          Show enabled MCP servers and available too  │
+        │    /mcp          Show enabled MCP servers and available to…  │
         │    /rotate       Rotate session log (start new segment)      │
         │                                                              │
         ╰────────────────────────── ↑/↓ choose · Enter run · Esc close ╯

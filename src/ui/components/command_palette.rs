@@ -501,8 +501,14 @@ impl CommandPalette {
         name_column: usize,
     ) -> ListItem<'_> {
         let cmd = action.command().to_string();
-        let desc = action.description().to_string();
         let gap = 2 + name_column.saturating_sub(self.command_label(action).width());
+        let current = self
+            .current_permission
+            .is_some_and(|mode| *action == CommandAction::SetPermissionMode(mode));
+        let current_text = if current { " (current)" } else { "" };
+        // The description gets what is left after the marker, name, tag and gap.
+        let used = overlay::MARKER.width() + cmd.width() + current_text.width() + gap;
+        let desc = super::ellipsize(action.description(), width.saturating_sub(used));
 
         let cmd_style = if *action == CommandAction::SetPermissionMode(PermissionMode::Yolo) {
             self.theme.style(SemanticRole::Error)
@@ -514,13 +520,10 @@ impl CommandPalette {
             self.theme.style(SemanticRole::CanvasFg)
         };
         let desc_style = self.theme.style(SemanticRole::CanvasMuted);
-        let current = self
-            .current_permission
-            .is_some_and(|mode| *action == CommandAction::SetPermissionMode(mode));
         let line = overlay::selected_row(
             vec![
                 Span::styled(cmd, cmd_style),
-                Span::styled(if current { " (current)" } else { "" }, desc_style),
+                Span::styled(current_text, desc_style),
                 Span::raw(" ".repeat(gap)),
                 Span::styled(desc, desc_style),
             ],
@@ -547,6 +550,28 @@ mod tests {
 
     fn test_theme() -> Arc<Theme> {
         Theme::default_dark()
+    }
+
+    #[test]
+    fn long_descriptions_end_with_an_ellipsis_inside_their_row() {
+        let mut palette = CommandPalette::new(test_theme());
+        palette.show();
+        for width in [40u16, 60, 80] {
+            let area = RRect::new(0, 0, width, 24);
+            let mut buffer = Buffer::empty(area);
+            palette.render(area, &mut buffer);
+            let text = crate::ui::components::test_util::buffer_text(&buffer);
+            let row = text
+                .lines()
+                .find(|line| line.contains("/mcp"))
+                .unwrap_or_else(|| panic!("no /mcp row at {width}:\n{text}"));
+            // Either the whole description fits, or it is cut with `…` (never clipped).
+            let description = CommandAction::Mcp.description();
+            assert!(
+                row.contains(description) || row.contains('…'),
+                "{width}: {row}"
+            );
+        }
     }
 
     #[test]
