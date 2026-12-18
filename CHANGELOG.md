@@ -6,6 +6,9 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 
 ## [Unreleased]
 
+### Changed
+- Sessions are no longer written into the project folder. They go to the user data directory (`<data dir>/okeanos/sessions/<project>-<hash>/`, for example `%APPDATA%\okeanos\sessions` on Windows or `~/.local/share/okeanos/sessions` on Linux), one folder per project, so `git status` stays clean without a `.gitignore` entry. Set `OKEANOS_SESSIONS_DIR` to choose another base folder. Sessions already in `<project>/.okeanos/sessions/` are still listed and resume; new ones are written only to the new location. `okeanos sessions`, `okeanos doctor` and the eval suite report the new location.
+
 ## [0.51.0]
 
 ### Changed

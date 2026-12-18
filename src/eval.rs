@@ -109,7 +109,7 @@ fn shell(cmd: &str, dir: &Path) -> std::io::Result<std::process::ExitStatus> {
 }
 
 fn newest_session(root: &Path) -> Option<PathBuf> {
-    let dir = root.join(".okeanos").join("sessions");
+    let dir = crate::session::session_storage_root(root);
     std::fs::read_dir(dir)
         .ok()?
         .filter_map(|e| e.ok())

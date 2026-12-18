@@ -6,6 +6,7 @@ use crate::session::header::{
     SESSION_FORMAT_VERSION, SessionEntry, SessionError, SessionHeader, SessionInfo,
     current_timestamp, generate_session_id,
 };
+use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -285,11 +286,59 @@ impl Drop for CompressionWorker {
     }
 }
 
+/// The folder that holds every project's session folder: `OKEANOS_SESSIONS_DIR` when it is
+/// set, else `<user data dir>/okeanos/sessions`. `None` when neither is available.
+pub fn sessions_base_dir() -> Option<PathBuf> {
+    std::env::var_os("OKEANOS_SESSIONS_DIR")
+        .filter(|dir| !dir.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| dirs::data_dir().map(|dir| dir.join("okeanos").join("sessions")))
+}
+
+/// The per-user folder for a project's sessions:
+/// `<sessions base dir>/<project name>-<hash>/`. The hash comes from the canonical project
+/// path, so two folders with the same name never share sessions and the repository itself
+/// stays free of transcripts. Without a base directory it falls back to
+/// [`legacy_storage_root`].
+pub fn session_storage_root(project_root: &Path) -> PathBuf {
+    let Some(base) = sessions_base_dir() else {
+        return legacy_storage_root(project_root);
+    };
+    let canonical = fs::canonicalize(project_root).unwrap_or_else(|_| project_root.to_path_buf());
+    let digest = Sha256::digest(canonical.to_string_lossy().as_bytes());
+    let hash: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    let name: String = canonical
+        .file_name()
+        .map(|n| {
+            n.to_string_lossy()
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || c == '-' {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    base.join(format!("{name}-{hash}"))
+}
+
+/// The project-local folder sessions were written to before they moved to the user data
+/// directory. It is still read, never written, so older sessions keep resuming.
+pub fn legacy_storage_root(project_root: &Path) -> PathBuf {
+    project_root.join(".okeanos").join("sessions")
+}
+
 /// Manages session storage and logging.
 #[derive(Debug)]
 pub struct SessionManager {
-    /// Base directory for session storage (project-scoped).
+    /// Folder new sessions are written to (see [`session_storage_root`]).
     storage_root: PathBuf,
+    /// Pre-move project-local folder, read for sessions that were written there. `None` when
+    /// it is the same folder as `storage_root`.
+    legacy_root: Option<PathBuf>,
     /// Current session writer (if a session is active).
     current_session: Option<ActiveSession>,
     /// Rotation configuration.
@@ -299,21 +348,12 @@ pub struct SessionManager {
 }
 
 impl SessionManager {
-    /// Create a new session manager.
+    /// Create a new session manager for a project.
     ///
-    /// Sessions are stored under `{project_root}/.okeanos/sessions/`.
+    /// Sessions are stored under [`session_storage_root`]; the project-local folder is read
+    /// too, for sessions written before the move.
     pub fn new(project_root: &Path) -> Result<Self, SessionError> {
-        let storage_root = project_root.join(".okeanos").join("sessions");
-        fs::create_dir_all(&storage_root).map_err(|source| SessionError::CreateDir {
-            path: storage_root.clone(),
-            source,
-        })?;
-        Ok(Self {
-            storage_root,
-            current_session: None,
-            rotation_config: None,
-            compression_worker: None,
-        })
+        Self::new_with_config(project_root, None)
     }
 
     /// Create a new session manager with rotation configuration.
@@ -321,14 +361,36 @@ impl SessionManager {
         project_root: &Path,
         rotation_config: Option<RotationSection>,
     ) -> Result<Self, SessionError> {
-        let storage_root = project_root.join(".okeanos").join("sessions");
+        Self::open(
+            session_storage_root(project_root),
+            Some(legacy_storage_root(project_root)),
+            rotation_config,
+        )
+    }
+
+    /// A manager whose sessions live exactly in `storage_root` and nowhere else. Used by
+    /// tests, which must not write under the user's data directory.
+    pub fn with_storage_root(
+        storage_root: PathBuf,
+        rotation_config: Option<RotationSection>,
+    ) -> Result<Self, SessionError> {
+        Self::open(storage_root, None, rotation_config)
+    }
+
+    fn open(
+        storage_root: PathBuf,
+        legacy_root: Option<PathBuf>,
+        rotation_config: Option<RotationSection>,
+    ) -> Result<Self, SessionError> {
         fs::create_dir_all(&storage_root).map_err(|source| SessionError::CreateDir {
             path: storage_root.clone(),
             source,
         })?;
 
+        let legacy_root = legacy_root.filter(|legacy| *legacy != storage_root);
         let mut manager = Self {
             storage_root,
+            legacy_root,
             current_session: None,
             rotation_config: rotation_config.clone(),
             compression_worker: None,
@@ -710,27 +772,39 @@ impl SessionManager {
     }
 
     /// List all sessions in the project.
+    /// The folders this project's sessions are read from: the current one, then the
+    /// project-local folder from before the move, when it exists.
+    fn read_roots(&self) -> Vec<PathBuf> {
+        let mut roots = vec![self.storage_root.clone()];
+        if let Some(legacy) = self.legacy_root.as_ref().filter(|legacy| legacy.is_dir()) {
+            roots.push(legacy.clone());
+        }
+        roots
+    }
+
     pub fn list_sessions(&self) -> Result<Vec<SessionInfo>, SessionError> {
         let mut sessions = Vec::new();
 
-        for entry in fs::read_dir(&self.storage_root).map_err(|source| SessionError::ReadLog {
-            path: self.storage_root.clone(),
-            source,
-        })? {
-            let entry = entry.map_err(|source| SessionError::ReadLog {
-                path: self.storage_root.clone(),
+        for root in self.read_roots() {
+            for entry in fs::read_dir(&root).map_err(|source| SessionError::ReadLog {
+                path: root.clone(),
                 source,
-            })?;
-            let path = entry.path();
+            })? {
+                let entry = entry.map_err(|source| SessionError::ReadLog {
+                    path: root.clone(),
+                    source,
+                })?;
+                let path = entry.path();
 
-            // Only list active segments (segment_index == 0)
-            if path.extension().and_then(|s| s.to_str()) == Some("jsonl")
-                && !Self::is_rotated_segment_name(
-                    path.file_name().and_then(|s| s.to_str()).unwrap_or(""),
-                )
-                && let Some(info) = self.read_session_info(&path)?
-            {
-                sessions.push(info);
+                // Only list active segments (segment_index == 0)
+                if path.extension().and_then(|s| s.to_str()) == Some("jsonl")
+                    && !Self::is_rotated_segment_name(
+                        path.file_name().and_then(|s| s.to_str()).unwrap_or(""),
+                    )
+                    && let Some(info) = self.read_session_info(&path)?
+                {
+                    sessions.push(info);
+                }
             }
         }
 
@@ -848,31 +922,33 @@ impl SessionManager {
         let mut segments = Vec::new();
         let prefix = format!("{session_id}.");
 
-        for entry in fs::read_dir(&self.storage_root).map_err(|source| SessionError::ReadLog {
-            path: self.storage_root.clone(),
-            source,
-        })? {
-            let entry = entry.map_err(|source| SessionError::ReadLog {
-                path: self.storage_root.clone(),
+        for root in self.read_roots() {
+            for entry in fs::read_dir(&root).map_err(|source| SessionError::ReadLog {
+                path: root.clone(),
                 source,
-            })?;
-            let path = entry.path();
-            let filename = match path.file_name().and_then(|s| s.to_str()) {
-                Some(s) => s,
-                None => continue,
-            };
+            })? {
+                let entry = entry.map_err(|source| SessionError::ReadLog {
+                    path: root.clone(),
+                    source,
+                })?;
+                let path = entry.path();
+                let filename = match path.file_name().and_then(|s| s.to_str()) {
+                    Some(s) => s,
+                    None => continue,
+                };
 
-            // Check for active segment
-            if filename == format!("{session_id}.jsonl") {
-                segments.push((0, path));
-                continue;
-            }
+                // Check for active segment
+                if filename == format!("{session_id}.jsonl") {
+                    segments.push((0, path));
+                    continue;
+                }
 
-            // Check for rotated segments: session-id.N.jsonl or .jsonl.zst/.gz
-            if filename.starts_with(&prefix)
-                && let Some((_, idx)) = Self::parse_segment_filename(filename)
-            {
-                segments.push((idx, path));
+                // Check for rotated segments: session-id.N.jsonl or .jsonl.zst/.gz
+                if filename.starts_with(&prefix)
+                    && let Some((_, idx)) = Self::parse_segment_filename(filename)
+                {
+                    segments.push((idx, path));
+                }
             }
         }
 
@@ -1067,6 +1143,42 @@ mod tests {
     use crate::events::{Event, Message, MessageRole};
     use tempfile::tempdir;
 
+    #[test]
+    fn sessions_live_outside_the_project_and_legacy_ones_still_resume() {
+        let dir = tempdir().unwrap();
+        let project = dir.path().join("proj");
+        let other = dir.path().join("other");
+        fs::create_dir_all(&project).unwrap();
+        fs::create_dir_all(&other).unwrap();
+
+        // Only paths are computed here, so nothing is created under the user data directory.
+        let root = session_storage_root(&project);
+        assert!(!root.starts_with(&project), "{}", root.display());
+        assert_eq!(root, session_storage_root(&project), "stable per project");
+        assert_ne!(root, session_storage_root(&other), "separate per project");
+        assert_eq!(
+            legacy_storage_root(&project),
+            project.join(".okeanos").join("sessions")
+        );
+
+        // A session written before the move is still found in the project folder.
+        let legacy = legacy_storage_root(&project);
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("old-1.jsonl"), "").unwrap();
+        let new_root = dir.path().join("new");
+        fs::create_dir_all(&new_root).unwrap();
+        let manager = SessionManager {
+            storage_root: new_root,
+            legacy_root: Some(legacy),
+            current_session: None,
+            rotation_config: None,
+            compression_worker: None,
+        };
+        assert_eq!(manager.read_roots().len(), 2);
+        let segments = manager.find_session_segments("old-1").unwrap();
+        assert_eq!(segments.len(), 1, "{segments:?}");
+    }
+
     fn create_test_config() -> RotationSection {
         RotationSection {
             enabled: Some(true),
@@ -1107,7 +1219,7 @@ mod tests {
     #[test]
     fn a_zstd_segment_is_reported_not_skipped() {
         let dir = tempdir().unwrap();
-        let manager = SessionManager::new(dir.path()).unwrap();
+        let manager = SessionManager::with_storage_root(dir.path().join("sessions"), None).unwrap();
         let id = "session-legacy-1";
         fs::write(
             manager.storage_root().join(format!("{id}.1.jsonl.zst")),
@@ -1129,7 +1241,9 @@ mod tests {
             let root = dir.path().to_path_buf();
             let mut config = create_test_config();
             config.compression = compression.map(str::to_string);
-            let mut manager = SessionManager::new_with_config(&root, Some(config.clone())).unwrap();
+            let mut manager =
+                SessionManager::with_storage_root(root.join("sessions"), Some(config.clone()))
+                    .unwrap();
             let id = manager.start_session(&root, &root).unwrap();
             for i in 0..3 {
                 manager
@@ -1165,8 +1279,11 @@ mod tests {
         let project_root = dir.path().to_path_buf();
         let cwd = project_root.clone();
 
-        let mut manager =
-            SessionManager::new_with_config(&project_root, Some(create_test_config())).unwrap();
+        let mut manager = SessionManager::with_storage_root(
+            project_root.join("sessions"),
+            Some(create_test_config()),
+        )
+        .unwrap();
 
         let session_id = manager.start_session(&cwd, &project_root).unwrap();
 
@@ -1219,8 +1336,11 @@ mod tests {
         let project_root = dir.path().to_path_buf();
         let cwd = project_root.clone();
 
-        let mut manager =
-            SessionManager::new_with_config(&project_root, Some(create_test_config())).unwrap();
+        let mut manager = SessionManager::with_storage_root(
+            project_root.join("sessions"),
+            Some(create_test_config()),
+        )
+        .unwrap();
 
         let session_id = manager.start_session(&cwd, &project_root).unwrap();
 
@@ -1264,7 +1384,8 @@ mod tests {
         let mut config = create_test_config();
         config.compress_after_rotation = Some(true);
 
-        let mut manager = SessionManager::new_with_config(&project_root, Some(config)).unwrap();
+        let mut manager =
+            SessionManager::with_storage_root(project_root.join("sessions"), Some(config)).unwrap();
 
         let session_id = manager.start_session(&cwd, &project_root).unwrap();
 
@@ -1321,7 +1442,8 @@ mod tests {
         let dir = tempdir().unwrap();
         let root = dir.path().to_path_buf();
         let mut manager =
-            SessionManager::new_with_config(&root, Some(create_test_config())).unwrap();
+            SessionManager::with_storage_root(root.join("sessions"), Some(create_test_config()))
+                .unwrap();
         let id = manager.start_session(&root, &root).unwrap();
         for i in 0..3 {
             manager
@@ -1359,7 +1481,8 @@ mod tests {
         let mut config = create_test_config();
         config.compress_after_rotation = Some(false);
         config.keep_rotated_segments = Some(2);
-        let mut manager = SessionManager::new_with_config(&root, Some(config)).unwrap();
+        let mut manager =
+            SessionManager::with_storage_root(root.join("sessions"), Some(config)).unwrap();
         let id = manager.start_session(&root, &root).unwrap();
         for i in 0..4 {
             manager

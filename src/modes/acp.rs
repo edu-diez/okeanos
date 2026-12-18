@@ -443,6 +443,17 @@ mod tests {
     use okeanos::model::mock::MockModel;
     use std::time::Duration;
 
+    /// Point session storage at one temp folder for this test process, so tests that run a
+    /// real session never write under the user's data directory.
+    fn isolate_session_storage() {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            let dir = tempfile::tempdir().expect("temp dir for sessions").keep();
+            // SAFETY: test-only; set once before any test in this process creates a session.
+            unsafe { std::env::set_var("OKEANOS_SESSIONS_DIR", dir) };
+        });
+    }
+
     fn call(id: &str, name: &str, args: serde_json::Value) -> ToolCall {
         ToolCall {
             id: id.into(),
@@ -454,6 +465,7 @@ mod tests {
 
     #[tokio::test]
     async fn acp_session_cwd_controls_tools() {
+        isolate_session_storage();
         let launch = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         std::fs::write(workspace.path().join("seed.txt"), "from session workspace").unwrap();
@@ -569,6 +581,7 @@ mod tests {
 
     #[tokio::test]
     async fn acp_sessions_keep_independent_roots() {
+        isolate_session_storage();
         let launch = tempfile::tempdir().unwrap();
         let first = tempfile::tempdir().unwrap();
         let second = tempfile::tempdir().unwrap();
@@ -652,6 +665,7 @@ mod tests {
 
     #[tokio::test]
     async fn acp_denied_write_does_not_change_session_workspace() {
+        isolate_session_storage();
         let launch = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let mut cli =
@@ -711,6 +725,7 @@ mod tests {
 
     #[tokio::test]
     async fn acp_background_run_uses_session_scope() {
+        isolate_session_storage();
         let launch = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let mut cli =
@@ -797,6 +812,7 @@ mod tests {
 
     #[tokio::test]
     async fn acp_session_scope_fails_closed() {
+        isolate_session_storage();
         let launch = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let bad_root = workspace.path().join("not-a-directory");
