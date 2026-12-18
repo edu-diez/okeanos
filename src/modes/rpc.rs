@@ -37,21 +37,17 @@ pub(crate) async fn run_rpc(
     let (session_id, restored_messages, restored_todos, resume_warnings) =
         if let Some(resume_id) = &cli.resume {
             eprintln!("Resuming session: {}", resume_id);
-            let restored = session_manager
+            // The new session's log starts with a copy of the resumed one's events.
+            let resumed = session_manager
                 .lock()
                 .await
-                .load_session(resume_id)
-                .context("failed to load session for resume")?;
-            let (messages, todos) = replay_events(&restored.1);
-            for warning in &restored.2 {
+                .resume_session(resume_id, &cwd, &project_root)
+                .context("failed to resume session")?;
+            let (messages, todos) = replay_events(&resumed.events);
+            for warning in &resumed.warnings {
                 eprintln!("[WARN] Session load: {}", warning);
             }
-            let new_session_id = session_manager
-                .lock()
-                .await
-                .start_session(&cwd, &project_root)
-                .context("failed to start new session for resume")?;
-            (new_session_id, messages, todos, restored.2)
+            (resumed.id, messages, todos, resumed.warnings)
         } else {
             let session_id = session_manager
                 .lock()

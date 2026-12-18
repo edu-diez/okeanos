@@ -43,11 +43,23 @@ pub struct CanvasColors {
     pub border: String,
     /// Background color for code blocks (slightly different from canvas bg)
     pub code_block_bg: String,
+    /// Lifted fill for user messages, the composer and overlays.
+    #[serde(default = "default_surface")]
+    pub surface: String,
+    /// Background of the selected or hovered row.
+    #[serde(default = "default_selection")]
+    pub selection: String,
+    /// Decorative rules, rails and scrollbar tracks; too low-contrast for text.
+    #[serde(default = "default_faint")]
+    pub faint: String,
 }
 
 /// Semantic colors (paired with glyphs for accessibility).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SemanticColors {
+    /// Brand color: wordmark, user bar, selection marker, prompt glyph, focused action.
+    #[serde(default = "default_accent")]
+    pub accent: String,
     pub ok: String,
     pub warn: String,
     pub error: String,
@@ -64,13 +76,39 @@ pub struct SemanticColors {
     pub diff_remove: String,
 }
 
-// Theme files written before diffs existed lack these tokens; the dark values keep them loadable.
+// Theme files written before these tokens existed lack them; the dark values keep them loadable.
 fn default_diff_add() -> String {
     "#86efac".to_string()
 }
 
 fn default_diff_remove() -> String {
     "#fca5a5".to_string()
+}
+
+fn default_surface() -> String {
+    "#111823".to_string()
+}
+
+fn default_selection() -> String {
+    "#1a2433".to_string()
+}
+
+fn default_faint() -> String {
+    "#2a3547".to_string()
+}
+
+fn default_accent() -> String {
+    "#38bdf8".to_string()
+}
+
+fn default_frame_style() -> String {
+    "rounded".to_string()
+}
+
+fn default_frames() -> Frames {
+    Frames {
+        style: default_frame_style(),
+    }
 }
 
 /// Typography scales.
@@ -93,14 +131,25 @@ pub struct Spacing {
     pub modal_pad: u16,
 }
 
-/// Frame styles.
+/// The frame drawn around the composer and overlays.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Frames {
-    pub single: String,
-    pub double: String,
-    pub rounded: String,
-    pub ascii: String,
+    /// `rounded`, `single`, `double` or `ascii`; anything else draws `rounded`.
+    #[serde(default = "default_frame_style")]
+    pub style: String,
 }
+
+/// Frame for terminals without box-drawing glyphs.
+const ASCII_BORDER: ratatui::symbols::border::Set<'static> = ratatui::symbols::border::Set {
+    top_left: "+",
+    top_right: "+",
+    bottom_left: "+",
+    bottom_right: "+",
+    vertical_left: "|",
+    vertical_right: "|",
+    horizontal_top: "-",
+    horizontal_bottom: "-",
+};
 
 /// Animation durations in milliseconds.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -147,6 +196,7 @@ pub struct Theme {
     pub semantic: SemanticColors,
     pub typography: Typography,
     pub spacing: Spacing,
+    #[serde(default = "default_frames")]
     pub frames: Frames,
     pub animation: Animation,
     pub layers: Layers,
@@ -264,6 +314,7 @@ impl Theme {
     /// Get a semantic color as ratatui Color.
     pub fn color(&self, role: SemanticRole) -> ratatui::style::Color {
         let hex = match role {
+            SemanticRole::Accent => &self.semantic.accent,
             SemanticRole::Ok => &self.semantic.ok,
             SemanticRole::Warn => &self.semantic.warn,
             SemanticRole::Error => &self.semantic.error,
@@ -279,8 +330,22 @@ impl Theme {
             SemanticRole::CanvasMuted => &self.canvas.muted,
             SemanticRole::CanvasBorder => &self.canvas.border,
             SemanticRole::CodeBlockBg => &self.canvas.code_block_bg,
+            SemanticRole::Surface => &self.canvas.surface,
+            SemanticRole::Selection => &self.canvas.selection,
+            SemanticRole::Faint => &self.canvas.faint,
         };
         Self::hex_to_color(hex)
+    }
+
+    /// The border glyphs for framed surfaces, from `frames.style`.
+    pub fn border_set(&self) -> ratatui::symbols::border::Set<'static> {
+        use ratatui::symbols::border;
+        match self.frames.style.as_str() {
+            "single" => border::PLAIN,
+            "double" => border::DOUBLE,
+            "ascii" => ASCII_BORDER,
+            _ => border::ROUNDED,
+        }
     }
 
     /// Convert hex string to ratatui Color.
@@ -317,6 +382,8 @@ impl Theme {
 /// Semantic color roles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SemanticRole {
+    /// Brand accent.
+    Accent,
     Ok,
     Warn,
     Error,
@@ -335,6 +402,12 @@ pub enum SemanticRole {
     CanvasBorder,
     /// Background for code blocks (distinct from canvas bg)
     CodeBlockBg,
+    /// Lifted fill for user messages, the composer and overlays.
+    Surface,
+    /// Selected or hovered row background.
+    Selection,
+    /// Decorative rules and tracks (never text).
+    Faint,
 }
 
 /// Theme manager for runtime theme switching.
@@ -385,7 +458,7 @@ mod tests {
         let light = Theme::default_light();
         assert_eq!(dark.variant, ThemeVariant::Dark);
         assert_eq!(light.variant, ThemeVariant::Light);
-        assert_eq!(dark.canvas.bg, "#0b0e11");
+        assert_eq!(dark.canvas.bg, "#0a0e14");
         assert_eq!(light.canvas.bg, "#f8fafc");
     }
 
@@ -405,9 +478,53 @@ mod tests {
     #[test]
     fn test_semantic_colors() {
         let theme = Theme::default_dark();
+        assert_eq!(theme.semantic.accent, "#38bdf8");
         assert_eq!(theme.semantic.ok, "#4ade80");
         assert_eq!(theme.semantic.error, "#f87171");
-        assert_eq!(theme.semantic.tool, "#818cf8");
+        assert_eq!(theme.semantic.tool, "#a5b4fc");
+    }
+
+    #[test]
+    fn frame_style_maps_to_border_glyphs() {
+        let mut theme = (*Theme::default_dark()).clone();
+        assert_eq!(theme.border_set().top_left, "╭");
+        theme.frames.style = "single".into();
+        assert_eq!(theme.border_set().top_left, "┌");
+        theme.frames.style = "double".into();
+        assert_eq!(theme.border_set().top_left, "╔");
+        theme.frames.style = "ascii".into();
+        let ascii = theme.border_set();
+        assert_eq!(
+            (ascii.top_left, ascii.horizontal_top, ascii.vertical_left),
+            ("+", "-", "|")
+        );
+        theme.frames.style = "fancy".into();
+        assert_eq!(theme.border_set().top_left, "╭");
+    }
+
+    #[test]
+    fn theme_files_without_newer_tokens_still_load() {
+        let old = EMBEDDED_DARK_TOML
+            .lines()
+            .filter(|line| {
+                ![
+                    "surface",
+                    "selection",
+                    "faint",
+                    "accent",
+                    "diff_add",
+                    "diff_remove",
+                ]
+                .iter()
+                .any(|token| line.starts_with(token))
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+            .replace("[frames]\nstyle = \"rounded\"", "");
+        let theme: Theme = toml::from_str(&old).expect("old theme loads");
+        assert_eq!(theme.canvas.surface, "#111823");
+        assert_eq!(theme.semantic.accent, "#38bdf8");
+        assert_eq!(theme.frames.style, "rounded");
     }
 
     /// WCAG relative luminance contrast of two `#rrggbb` colors.
@@ -429,15 +546,33 @@ mod tests {
     }
 
     #[test]
-    fn diff_tokens_meet_wcag_aa_on_both_canvases() {
+    fn text_roles_meet_wcag_aa_on_canvas_and_surface() {
         for theme in [Theme::default_dark(), Theme::default_light()] {
-            for color in [&theme.semantic.diff_add, &theme.semantic.diff_remove] {
-                let ratio = contrast(color, &theme.canvas.bg);
-                assert!(
-                    ratio >= 4.5,
-                    "{color} on {} is {ratio:.2}:1",
-                    theme.canvas.bg
-                );
+            let s = &theme.semantic;
+            let text = [
+                ("fg", &theme.canvas.fg),
+                ("muted", &theme.canvas.muted),
+                ("accent", &s.accent),
+                ("ok", &s.ok),
+                ("warn", &s.warn),
+                ("error", &s.error),
+                ("pending", &s.pending),
+                ("tool", &s.tool),
+                ("system", &s.system),
+                ("user", &s.user),
+                ("assistant", &s.assistant),
+                ("diff_add", &s.diff_add),
+                ("diff_remove", &s.diff_remove),
+            ];
+            for background in [&theme.canvas.bg, &theme.canvas.surface] {
+                for (role, color) in text {
+                    let ratio = contrast(color, background);
+                    assert!(
+                        ratio >= 4.5,
+                        "{:?} {role} {color} on {background} is {ratio:.2}:1",
+                        theme.variant
+                    );
+                }
             }
         }
     }

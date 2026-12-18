@@ -137,13 +137,18 @@ pub(crate) async fn cmd_doctor(cli: &Cli) -> anyhow::Result<()> {
         println!();
     }
 
-    // Check session directory
+    // Check session directory: this project's folder, plus any older project-local one.
     if let Ok(cwd) = std::env::current_dir() {
-        let session_dir = cwd.join(".okeanos").join("sessions");
-        if session_dir.exists() {
-            let count = std::fs::read_dir(&session_dir)?
-                .filter(|e| e.is_ok())
-                .count();
+        let session_dir = okeanos::session::session_storage_root(&cwd);
+        let legacy_dir = okeanos::session::legacy_storage_root(&cwd);
+        let count = [&session_dir, &legacy_dir]
+            .into_iter()
+            .filter_map(|dir| std::fs::read_dir(dir).ok())
+            .flatten()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| is_active_session_file(&entry.path()))
+            .count();
+        if session_dir.exists() || count > 0 {
             println!(
                 "✓ Session storage: {} ({} sessions)",
                 session_dir.display(),
@@ -158,6 +163,15 @@ pub(crate) async fn cmd_doctor(cli: &Cli) -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+/// An active session log (`session-<id>.jsonl`), not a rotated segment (`….1.jsonl`, `.gz`).
+fn is_active_session_file(path: &std::path::Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "jsonl")
+        && path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .is_some_and(|stem| !stem.contains('.'))
 }
 
 pub(crate) fn rustc_version() -> String {

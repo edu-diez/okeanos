@@ -20,7 +20,7 @@ pub(crate) async fn cmd_sessions(cli: &Cli) -> anyhow::Result<()> {
     if sessions.is_empty() {
         println!(
             "No sessions found in {}",
-            project_root.join(".okeanos/sessions").display()
+            session_manager.storage_root().display()
         );
         return Ok(());
     }

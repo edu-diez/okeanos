@@ -35,8 +35,10 @@ pub enum Region {
 pub struct LayoutRects {
     pub header: Rect,
     pub conversation: Rect,
+    /// The open sidebar, including its one-column divider on the left.
     pub right_rail: Option<Rect>,
-    pub sidebar_toggle: Option<Rect>,
+    /// Whether the terminal is large enough for the sidebar (its header chip is shown).
+    pub sidebar_available: bool,
     pub status_bar: Rect,
     pub modal: Rect,
     pub command_palette: Rect,
@@ -52,8 +54,9 @@ impl LayoutRects {
     /// Calculate the layout with an optional, user-opened sidebar.
     pub fn with_sidebar(area: Rect, theme: &Theme, sidebar_open: bool) -> Self {
         let mode = Self::determine_mode(area, theme);
-        let (header, conversation, right_rail, sidebar_toggle, status_bar) =
+        let (header, conversation, right_rail, status_bar) =
             Self::calculate_main_regions(area, theme, mode, sidebar_open);
+        let sidebar_available = matches!(mode, LayoutMode::Comfortable | LayoutMode::Short);
 
         // Modal is centered overlay
         let modal = Self::centered_rect(80, 50, area);
@@ -64,7 +67,7 @@ impl LayoutRects {
             header,
             conversation,
             right_rail,
-            sidebar_toggle,
+            sidebar_available,
             status_bar,
             modal,
             command_palette,
@@ -97,12 +100,11 @@ impl LayoutRects {
         _theme: &Theme,
         mode: LayoutMode,
         sidebar_open: bool,
-    ) -> (Rect, Rect, Option<Rect>, Option<Rect>, Rect) {
+    ) -> (Rect, Rect, Option<Rect>, Rect) {
         let status_bar_height = 1;
 
         match mode {
             LayoutMode::Comfortable | LayoutMode::Short if sidebar_open => {
-                // Reserve a narrow tab beside the conversation and sidebar.
                 let main_layout = Layout::default()
                     .direction(Direction::Vertical)
                     .constraints([
@@ -111,9 +113,6 @@ impl LayoutRects {
                         Constraint::Length(status_bar_height), // Status bar
                     ])
                     .split(area);
-
-                let header = main_layout[0];
-                let status_bar = main_layout[2];
 
                 // Keep the rail slim even on very wide terminals.
                 let middle_layout = Layout::default()
@@ -124,38 +123,17 @@ impl LayoutRects {
                     ])
                     .split(main_layout[1]);
 
-                let conversation = middle_layout[0];
-                let rail_and_toggle = Layout::default()
-                    .direction(Direction::Horizontal)
-                    .constraints([Constraint::Min(1), Constraint::Length(3)])
-                    .split(middle_layout[1]);
-                let right_rail = Some(rail_and_toggle[0]);
-                let sidebar_toggle = Some(rail_and_toggle[1]);
-
-                (header, conversation, right_rail, sidebar_toggle, status_bar)
-            }
-            LayoutMode::Comfortable | LayoutMode::Short => {
-                let main_layout = Layout::default()
-                    .direction(Direction::Vertical)
-                    .constraints([
-                        Constraint::Length(1),
-                        Constraint::Min(10),
-                        Constraint::Length(status_bar_height),
-                    ])
-                    .split(area);
-                let middle_layout = Layout::default()
-                    .direction(Direction::Horizontal)
-                    .constraints([Constraint::Min(70), Constraint::Length(3)])
-                    .split(main_layout[1]);
                 (
                     main_layout[0],
                     middle_layout[0],
-                    None,
                     Some(middle_layout[1]),
                     main_layout[2],
                 )
             }
-            LayoutMode::Minimum | LayoutMode::Narrow => {
+            LayoutMode::Comfortable
+            | LayoutMode::Short
+            | LayoutMode::Minimum
+            | LayoutMode::Narrow => {
                 // Single column: header (1), conversation (rest), status bar (1).
                 let constraints = vec![
                     Constraint::Length(1),                 // Header
@@ -168,8 +146,31 @@ impl LayoutRects {
                     .constraints(constraints)
                     .split(area);
 
-                (layout[0], layout[1], None, None, layout[2])
+                (layout[0], layout[1], None, layout[2])
             }
+        }
+    }
+
+    /// The composer's height on screen: what it asks for, leaving the panes 3 rows.
+    pub fn composer_height(&self, required: u16) -> u16 {
+        required.min(self.conversation.height.saturating_sub(3))
+    }
+
+    /// `region` (the conversation or the rail) ending where a composer of `height` begins.
+    pub fn above_composer(region: Rect, height: u16) -> Rect {
+        Rect {
+            height: region.height.saturating_sub(height),
+            ..region
+        }
+    }
+
+    /// The composer's area: full width, right above the status bar.
+    pub fn composer_area(&self, height: u16) -> Rect {
+        Rect {
+            x: self.status_bar.x,
+            y: self.status_bar.y.saturating_sub(height),
+            width: self.status_bar.width,
+            height,
         }
     }
 
@@ -272,23 +273,20 @@ mod tests {
         let layout = LayoutRects::new(area, &theme);
         assert_eq!(layout.mode, LayoutMode::Comfortable);
         assert!(!layout.has_right_rail());
-        assert!(layout.sidebar_toggle.is_some());
-        assert!(layout.conversation.width > 100);
+        assert!(layout.sidebar_available);
+        assert_eq!(layout.conversation.width, 120);
         let open = LayoutRects::with_sidebar(area, &theme, true);
         assert!(open.has_right_rail());
-        assert!(open.sidebar_toggle.is_some());
         assert!(open.conversation.width < layout.conversation.width);
         assert_eq!(open.conversation.right(), open.right_rail.unwrap().x);
-        assert_eq!(
-            open.right_rail.unwrap().right(),
-            open.sidebar_toggle.unwrap().x
-        );
+        assert_eq!(open.right_rail.unwrap().right(), 120);
 
         // Minimum: 80x24
         let area = Rect::new(0, 0, 80, 24);
         let layout = LayoutRects::new(area, &theme);
         assert_eq!(layout.mode, LayoutMode::Minimum);
         assert!(!layout.has_right_rail());
+        assert!(!layout.sidebar_available);
 
         // Narrow: 90x40
         let area = Rect::new(0, 0, 90, 40);
@@ -313,8 +311,19 @@ mod tests {
         assert_eq!(layout.header.height, 1);
         assert_eq!(layout.status_bar.height, 1);
         assert_eq!(layout.conversation.width, 90);
-        assert_eq!(layout.right_rail.unwrap().width, 27);
-        assert_eq!(layout.sidebar_toggle.unwrap().width, 3);
+        assert_eq!(layout.right_rail.unwrap().width, 30);
+    }
+
+    #[test]
+    fn composer_takes_its_rows_from_the_panes() {
+        let theme = Theme::default_dark();
+        let layout = LayoutRects::new(Rect::new(0, 0, 80, 24), &theme);
+        assert_eq!(layout.composer_height(3), 3);
+        // The panes keep at least 3 rows.
+        assert_eq!(layout.composer_height(40), 19);
+        assert_eq!(layout.composer_area(3), Rect::new(0, 20, 80, 3));
+        let conversation = LayoutRects::above_composer(layout.conversation, 3);
+        assert_eq!(conversation.bottom(), layout.composer_area(3).y);
     }
 
     #[test]

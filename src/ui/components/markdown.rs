@@ -81,8 +81,12 @@ fn render_markdown_internal(content: &str, theme: &Theme, max_width: u16) -> Vec
     use std::sync::OnceLock;
     use syntect::{highlighting::ThemeSet, parsing::SyntaxSet};
 
-    let mut flow = MarkdownFlow::default();
+    let mut flow = MarkdownFlow {
+        rule_style: theme.style(SemanticRole::CanvasBorder),
+        ..MarkdownFlow::default()
+    };
     let (mut bold, mut italic, mut strike) = (0usize, 0usize, 0usize);
+    let mut heading = None::<pulldown_cmark::HeadingLevel>;
     let mut lists: Vec<Option<u64>> = Vec::new();
     let mut item_indents = Vec::new();
     let mut code = None::<(String, String)>;
@@ -98,10 +102,7 @@ fn render_markdown_internal(content: &str, theme: &Theme, max_width: u16) -> Vec
             Event::Start(tag) => match tag {
                 Tag::Heading { level, .. } => {
                     flow.separate();
-                    flow.push(Span::styled(
-                        format!("{} ", "#".repeat(level as usize)),
-                        theme.style(SemanticRole::Assistant),
-                    ));
+                    heading = Some(level);
                 }
                 Tag::Paragraph => {}
                 Tag::BlockQuote(_) => {
@@ -155,7 +156,10 @@ fn render_markdown_internal(content: &str, theme: &Theme, max_width: u16) -> Vec
                 _ => {}
             },
             Event::End(tag_end) => match tag_end {
-                TagEnd::Heading(_) => flow.separate(),
+                TagEnd::Heading(_) => {
+                    heading = None;
+                    flow.separate();
+                }
                 TagEnd::Paragraph => {
                     flow.flush();
                     if lists.is_empty() {
@@ -184,13 +188,18 @@ fn render_markdown_internal(content: &str, theme: &Theme, max_width: u16) -> Vec
                         static THEMES: OnceLock<ThemeSet> = OnceLock::new();
                         let ps = SYNTAXES.get_or_init(SyntaxSet::load_defaults_newlines);
                         let ts = THEMES.get_or_init(ThemeSet::load_defaults);
+                        let syntax_theme = match theme.variant {
+                            crate::ui::theme::ThemeVariant::Dark => "base16-ocean.dark",
+                            crate::ui::theme::ThemeVariant::Light => "InspiredGitHub",
+                        };
+                        let width = (max_width as usize).saturating_sub(flow.prefix().width());
                         for line in render_code_block(
                             &text,
                             &lang,
                             theme,
                             ps,
-                            &ts.themes["base16-ocean.dark"],
-                            max_width,
+                            &ts.themes[syntax_theme],
+                            width,
                         ) {
                             for span in line.spans {
                                 flow.push(span);
@@ -243,17 +252,21 @@ fn render_markdown_internal(content: &str, theme: &Theme, max_width: u16) -> Vec
                 if let Some((_, content)) = &mut code {
                     content.push_str(&text);
                 } else {
-                    let role = if link.is_some() {
-                        SemanticRole::Tool
-                    } else if flow.quotes > 0 {
-                        SemanticRole::CanvasMuted
-                    } else {
-                        SemanticRole::CanvasFg
+                    let role = match heading {
+                        Some(pulldown_cmark::HeadingLevel::H1) => SemanticRole::Accent,
+                        Some(pulldown_cmark::HeadingLevel::H2) => SemanticRole::CanvasFg,
+                        Some(_) => SemanticRole::CanvasMuted,
+                        None if link.is_some() => SemanticRole::Tool,
+                        None if flow.quotes > 0 => SemanticRole::CanvasMuted,
+                        None => SemanticRole::CanvasFg,
                     };
                     if let Some((_, label)) = &mut link {
                         label.push_str(&text);
                     }
                     let mut style = theme.style(role);
+                    if heading.is_some() {
+                        style = style.add_modifier(Modifier::BOLD);
+                    }
                     for (active, modifier) in [
                         (bold, Modifier::BOLD),
                         (italic, Modifier::ITALIC),
@@ -283,7 +296,7 @@ fn render_markdown_internal(content: &str, theme: &Theme, max_width: u16) -> Vec
                 flow.separate();
                 flow.push(Span::styled(
                     "─".repeat((max_width as usize).saturating_sub(flow.prefix().width())),
-                    theme.style(SemanticRole::CanvasMuted),
+                    theme.style(SemanticRole::CanvasBorder),
                 ));
                 flow.separate();
             }
@@ -311,6 +324,8 @@ struct MarkdownFlow {
     indent: usize,
     quotes: usize,
     in_table: bool,
+    /// Style of the quote bars in the prefix.
+    rule_style: Style,
 }
 
 #[cfg(feature = "markdown")]
@@ -323,7 +338,7 @@ impl MarkdownFlow {
         if self.current.is_empty() && !self.in_table {
             let prefix = self.prefix();
             if !prefix.is_empty() {
-                self.current.push(Span::raw(prefix));
+                self.current.push(Span::styled(prefix, self.rule_style));
             }
         }
         self.current.push(span);
@@ -350,7 +365,7 @@ fn render_table(rows: Vec<Vec<Line<'static>>>, theme: &Theme, width: usize) -> V
     if columns == 0 {
         return Vec::new();
     }
-    let separator = || Span::styled(" │ ", theme.style(SemanticRole::CanvasMuted));
+    let separator = || Span::styled(" │ ", theme.style(SemanticRole::CanvasBorder));
     let available = width.saturating_sub((columns - 1) * 3);
     let mut widths: Vec<usize> = (0..columns)
         .map(|column| {
@@ -424,7 +439,7 @@ fn render_table(rows: Vec<Vec<Line<'static>>>, theme: &Theme, width: usize) -> V
                 }
                 spans.push(Span::styled(
                     "─".repeat(width),
-                    theme.style(SemanticRole::CanvasMuted),
+                    theme.style(SemanticRole::CanvasBorder),
                 ));
             }
             lines.push(Line::from(spans));
@@ -440,23 +455,38 @@ fn render_code_block(
     theme: &Theme,
     ps: &syntect::parsing::SyntaxSet,
     syntect_theme: &syntect::highlighting::Theme,
-    _max_width: u16,
+    width: usize,
 ) -> Vec<Line<'static>> {
     use syntect::highlighting::{HighlightIterator, HighlightState, Highlighter};
     use syntect::parsing::ParseState;
     use syntect::util::LinesWithEndings;
 
-    let mut lines = Vec::new();
+    let fill = theme
+        .style(SemanticRole::CanvasMuted)
+        .bg(theme.color(SemanticRole::CodeBlockBg));
+    // Rows are padded to the full width so the tint reads as one block.
+    let pad = |mut spans: Vec<Span<'static>>| {
+        let used: usize = spans.iter().map(Span::width).sum();
+        if used < width {
+            spans.push(Span::styled(" ".repeat(width - used), fill));
+        }
+        Line::from(spans)
+    };
 
-    // Add language label
-    if !lang.is_empty() {
-        lines.push(Line::from(vec![Span::styled(
-            format!(" {} ", lang),
-            theme
-                .style(SemanticRole::CanvasMuted)
-                .bg(theme.color(SemanticRole::CodeBlockBg)),
-        )]));
-    }
+    // The top row carries the language label at its right edge.
+    let label = if lang.is_empty() {
+        String::new()
+    } else {
+        format!(" {lang} ")
+    };
+    let mut lines = vec![if label.width() < width {
+        Line::from(vec![
+            Span::styled(" ".repeat(width - label.width()), fill),
+            Span::styled(label, fill),
+        ])
+    } else {
+        Line::from(Span::styled(label, fill))
+    }];
 
     // Find syntax definition
     let syntax = ps
@@ -489,44 +519,24 @@ fn render_code_block(
             ));
         }
 
-        if spans.is_empty() {
-            // Empty line
-            spans.push(Span::raw(""));
-        }
-
-        // Add indentation for code block
-        let mut indented_spans = vec![Span::styled(
-            "  ",
-            theme
-                .style(SemanticRole::CanvasMuted)
-                .bg(theme.color(SemanticRole::CodeBlockBg)),
-        )];
+        let mut indented_spans = vec![Span::styled("  ", fill)];
         indented_spans.extend(spans);
-        highlighted_lines.push(Line::from(indented_spans));
+        highlighted_lines.push(pad(indented_spans));
     }
 
     lines.extend(highlighted_lines);
-
-    // Add closing padding
-    lines.push(Line::from(vec![Span::styled(
-        "  ",
-        theme
-            .style(SemanticRole::CanvasMuted)
-            .bg(theme.color(SemanticRole::CodeBlockBg)),
-    )]));
-
+    lines.push(pad(Vec::new()));
     lines
 }
 
+/// Syntax colors on the theme's code background; the syntax theme's own background is
+/// ignored so blocks match the surface tint.
 #[cfg(feature = "markdown")]
 fn syntect_style_to_ratatui(style: SyntectStyle, theme: &Theme) -> Style {
     let fg = Color::Rgb(style.foreground.r, style.foreground.g, style.foreground.b);
-    let bg = if style.background.r == 0 && style.background.g == 0 && style.background.b == 0 {
-        theme.color(SemanticRole::CodeBlockBg)
-    } else {
-        Color::Rgb(style.background.r, style.background.g, style.background.b)
-    };
-    let mut ratatui_style = Style::default().fg(fg).bg(bg);
+    let mut ratatui_style = Style::default()
+        .fg(fg)
+        .bg(theme.color(SemanticRole::CodeBlockBg));
     if style
         .font_style
         .contains(syntect::highlighting::FontStyle::BOLD)
@@ -567,7 +577,7 @@ mod tests {
     }
 
     #[test]
-    fn only_explicit_strong_text_is_bold_not_headings_or_body() {
+    fn only_headings_and_explicit_strong_text_are_bold() {
         let lines = render_markdown(
             "# Heading\n\nNormal **emphasis** normal",
             &test_theme(),
@@ -577,7 +587,7 @@ mod tests {
         for span in lines.iter().flat_map(|line| &line.spans) {
             assert_eq!(
                 span.style.add_modifier.contains(Modifier::BOLD),
-                span.content == "emphasis"
+                span.content == "emphasis" || span.content == "Heading"
             );
         }
     }
@@ -600,10 +610,18 @@ mod tests {
             80,
             RenderMode::Markdown,
         );
-        assert!(lines.len() >= 2);
-        // Check that heading prefix is present
-        let line_text: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
-        assert!(line_text.contains("# "));
+        assert_eq!(text(&lines), ["Heading 1", "", "Heading 2"]);
+        let style = |line: &Line<'_>| line.spans[0].style;
+        assert_eq!(style(&lines[0]).fg, Some(theme.color(SemanticRole::Accent)));
+        assert_eq!(
+            style(&lines[2]).fg,
+            Some(theme.color(SemanticRole::CanvasFg))
+        );
+        let h3 = render_markdown("### Small", &theme, 80, RenderMode::Markdown);
+        assert_eq!(
+            style(&h3[0]).fg,
+            Some(theme.color(SemanticRole::CanvasMuted))
+        );
     }
 
     #[cfg(feature = "markdown")]
@@ -615,11 +633,30 @@ fn main() {
     println!("hello");
 }
 ```"#;
-        let lines = render_markdown(md, &theme, 80, RenderMode::Markdown);
-        assert!(lines.len() > 3); // language label + code lines + padding
-        // Check language label
+        let lines = render_markdown(md, &theme, 40, RenderMode::Markdown);
+        // Label row, three code rows, bottom padding row.
+        assert_eq!(lines.len(), 5);
         let first_line: String = lines[0].spans.iter().map(|s| s.content.as_ref()).collect();
-        assert!(first_line.contains("rust"));
+        assert!(first_line.ends_with(" rust "), "{first_line:?}");
+        let code_bg = Some(theme.color(SemanticRole::CodeBlockBg));
+        for line in &lines {
+            assert_eq!(line.width(), 40, "{line:?}");
+            assert!(line.spans.iter().all(|s| s.style.bg == code_bg), "{line:?}");
+        }
+    }
+
+    #[cfg(feature = "markdown")]
+    #[test]
+    fn code_highlighting_follows_the_theme_variant() {
+        let md = "```rust\nfn main() {}\n```";
+        let fg = |theme: &Theme| {
+            render_markdown(md, theme, 40, RenderMode::Markdown)[1]
+                .spans
+                .iter()
+                .find(|s| s.content.contains("fn"))
+                .and_then(|s| s.style.fg)
+        };
+        assert_ne!(fg(&Theme::default_dark()), fg(&Theme::default_light()));
     }
 
     #[cfg(feature = "markdown")]
@@ -697,7 +734,7 @@ fn main() {
             [
                 "Intro continued.",
                 "",
-                "## Heading",
+                "Heading",
                 "",
                 "• first",
                 "• second",

@@ -6,13 +6,16 @@ pub mod config_modal;
 pub mod conversation;
 pub mod diff_view;
 pub mod fleet_view;
+pub mod header;
 pub mod input_composer;
 pub mod log_tail;
 #[cfg(feature = "markdown")]
 pub mod markdown;
 pub mod model_picker;
+pub mod overlay;
 pub mod question_card;
 pub mod reasoning_picker;
+pub mod sessions_picker;
 pub mod status_bar;
 pub mod tier_picker;
 pub mod todo_panel;
@@ -22,8 +25,9 @@ pub mod welcome_screen;
 pub use approval_modal::ApprovalModal;
 pub use command_palette::{CommandAction, CommandPalette};
 pub use config_modal::{ConfigModal, ConfigModalResult};
-pub use conversation::ConversationPane;
+pub use conversation::{ConversationMouse, ConversationPane};
 pub use fleet_view::FleetView;
+pub use header::Header;
 pub use input_composer::{ComposerMouse, ComposerStatus, ComposerSubmission, InputComposer};
 pub use log_tail::{LogFilter, LogTailPanel};
 #[cfg(feature = "markdown")]
@@ -31,6 +35,7 @@ pub use markdown::{RenderMode, render_markdown};
 pub use model_picker::{ModelPicker, ModelSource};
 pub use question_card::QuestionCard;
 pub use reasoning_picker::ReasoningPicker;
+pub use sessions_picker::SessionsPicker;
 pub use status_bar::StatusBar;
 pub use tier_picker::TierPicker;
 pub use todo_panel::TodoPanel;
@@ -39,6 +44,44 @@ pub use welcome_screen::WelcomeScreen;
 /// Whether the terminal cell (`x`, `y`) lies inside `r`. Used for mouse hit-testing.
 pub(crate) fn rect_contains(r: ratatui::layout::Rect, x: u16, y: u16) -> bool {
     x >= r.x && x < r.x.saturating_add(r.width) && y >= r.y && y < r.y.saturating_add(r.height)
+}
+
+/// Braille spinner frames shared by every running indicator (~100 ms a frame).
+pub(crate) const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+
+/// Draw a sidebar section over `area`: the canvas fill, then `title` in muted text followed
+/// by a faint `─` rule on the first row. Returns the content rect below it, one column in
+/// from either side.
+pub(crate) fn section(
+    buf: &mut ratatui::buffer::Buffer,
+    area: ratatui::layout::Rect,
+    title: &str,
+    theme: &crate::ui::theme::Theme,
+) -> ratatui::layout::Rect {
+    use crate::ui::theme::SemanticRole;
+    use ratatui::text::{Line, Span};
+    use ratatui::widgets::Widget;
+    let area = area.intersection(buf.area);
+    buf.set_style(
+        area,
+        theme.style_bg(SemanticRole::CanvasFg, SemanticRole::CanvasBg),
+    );
+    if area.height == 0 || area.width < 2 {
+        return ratatui::layout::Rect::new(area.x, area.y, 0, 0);
+    }
+    let inner_w = area.width - 2;
+    let title_w = unicode_width::UnicodeWidthStr::width(title).min(inner_w as usize);
+    let rule = (inner_w as usize).saturating_sub(title_w + 1);
+    Line::from(vec![
+        Span::styled(title.to_string(), theme.style(SemanticRole::CanvasMuted)),
+        Span::raw(" "),
+        Span::styled("─".repeat(rule), theme.style(SemanticRole::Faint)),
+    ])
+    .render(
+        ratatui::layout::Rect::new(area.x + 1, area.y, inner_w, 1),
+        buf,
+    );
+    ratatui::layout::Rect::new(area.x + 1, area.y + 1, inner_w, area.height - 1)
 }
 
 /// Lines moved per wheel notch in lists of single-line items.
@@ -51,6 +94,26 @@ pub(crate) fn move_selection(state: &mut ratatui::widgets::ListState, len: usize
     }
     let current = state.selected().unwrap_or(0) as isize;
     state.select(Some((current + delta).clamp(0, len as isize - 1) as usize));
+}
+
+/// `text` cut to `width` cells, ending in `…` when it was cut.
+pub(crate) fn ellipsize(text: &str, width: usize) -> String {
+    use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+    if text.width() <= width {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    let mut used = 0;
+    for c in text.chars() {
+        let w = c.width().unwrap_or(0);
+        if used + w + 1 > width {
+            break;
+        }
+        out.push(c);
+        used += w;
+    }
+    out.push('…');
+    out
 }
 
 /// Wrap `text` into chunks of at most `width` characters, breaking on whitespace where possible.
@@ -284,6 +347,51 @@ pub(crate) mod test_util {
             row,
             modifiers: KeyModifiers::NONE,
         }
+    }
+
+    /// The buffer's symbols, one line per row with trailing blanks trimmed. The cells a
+    /// wide character covers are skipped so the text reads as it does on screen.
+    pub fn buffer_text(buf: &ratatui::buffer::Buffer) -> String {
+        use unicode_width::UnicodeWidthStr;
+        let area = buf.area;
+        let mut rows = Vec::with_capacity(usize::from(area.height));
+        for y in area.top()..area.bottom() {
+            let mut row = String::new();
+            let mut x = area.left();
+            while x < area.right() {
+                let symbol = buf[(x, y)].symbol();
+                row.push_str(symbol);
+                x += u16::try_from(symbol.width()).unwrap_or(1).max(1);
+            }
+            rows.push(row.trim_end().to_string());
+        }
+        rows.join("\n") + "\n"
+    }
+
+    /// Compare `actual` with `src/ui/golden/{name}.txt`. With `OKEANOS_UPDATE_GOLDEN=1`
+    /// the file is rewritten instead.
+    pub fn assert_golden(name: &str, actual: &str) {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src/ui/golden")
+            .join(format!("{name}.txt"));
+        if std::env::var_os("OKEANOS_UPDATE_GOLDEN").is_some_and(|v| v == "1") {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, actual).unwrap();
+            return;
+        }
+        let expected = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| {
+                panic!(
+                    "missing golden frame {}: {e}; run with OKEANOS_UPDATE_GOLDEN=1",
+                    path.display()
+                )
+            })
+            .replace("\r\n", "\n");
+        assert!(
+            expected == actual,
+            "golden frame {name} changed; rerun with OKEANOS_UPDATE_GOLDEN=1 if intended.\n\
+             --- expected\n{expected}\n--- actual\n{actual}"
+        );
     }
 }
 

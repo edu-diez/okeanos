@@ -1,0 +1,24 @@
+ ◆ okeanos                                                        interactive ●
+          ╭ Welcome ─────────────────────────────────────────────────╮
+  ▌ Where │                                                          │
+          │  ≈≈ okeanos  0.0.0                                       │
+  ● Let me│                                                          │
+    │ ▶ ✓ │  ○ Not configured                                        │
+▎   Sessio│                                                          │
+          │  Ctrl+P       Command palette                            │
+    Each e│  Enter        Send prompt                                │
+          │  Shift+Enter  New line                                   │
+    • Mess│  Ctrl+C       Cancel turn / exit                         │
+    • todo│  Ctrl+Q       Quit                                       │
+          │  ↑/↓          Scroll conversation                        │
+          │  PgUp/PgDn    Page scroll                                │   rust
+      sess│  Home/End     Top / bottom                               │
+          │  Tab          Cycle focus                                │
+          │  f            Cycle log filter                           │
+          │  Space        Toggle todo                                │
+          │                                                          │
+          │  [Enter] Configure provider  ·  [Esc] Dismiss            │
+╭ okeanos │                                                          │─────────╮
+│ ›  Descr╰──────────────────────────────────────────────────────────╯         │
+╰──────── Enter: send · Shift+Enter: newline · Ctrl+P: commands · Ctrl+Q: exit ╯
+ demo-model    tier mid    ~18.4K (14%)   ~$0.01

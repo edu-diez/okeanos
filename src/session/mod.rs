@@ -11,7 +11,7 @@ pub use header::{
     SESSION_FORMAT_VERSION, SessionEntry, SessionError, SessionHeader, SessionInfo,
     current_timestamp, generate_session_id,
 };
-pub use log::SessionManager;
+pub use log::{ResumedSession, SessionManager, legacy_storage_root, session_storage_root};
 pub use resume::{RestoredSession, replay_events, restore_session};
 
 pub use crate::tool::todo::{TodoItem, TodoList};

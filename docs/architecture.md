@@ -25,8 +25,8 @@ How okeanos is structured: subsystems, data flow, boundaries and dependency rule
 | **Cost budget** (`src/cost/`) | `CostTracker` is always created (`wiring::build_cost_tracker`) so the status bar shows an estimate with no configuration; it prices provider-reported usage once per model call. Limits are opt-in: hard session cost cap (USD) and per-turn soft warning threshold; cache-aware input pricing from the model catalog or user per-model config; missing cache rates fall back to plain input pricing with a warning; an unpriced model logs one warning and estimates $0. | `CostBudget`, `CostTracker` |
 | **Conversation & context** (`src/context/`) | Message history, tiered system prompt + `skills/` concatenation, hard context cap, context-cap error, approximate token counting, cost estimation, selective file inclusion, history-turn capping per tier, context window warnings before cap, and M46's live next-request breakdown (`/context`, RPC `context`) from the assembled prompt, history and tool specs. | `Conversation`, `ContextCap`, `TokenCounter`, `ContextBreakdown`, `CostEstimate`, `Tier`, `SelectiveContext`, `ContextWarnings` |
 | **Durable memory** (`src/context/memory.rs`, `src/tool/builtin/remember.rs`) | Cross-session context (M28): hierarchical `AGENTS.md`/`CLAUDE.md` instruction loading (user dir → project root → CWD), size-capped with explicit truncation notices; file-based memory store (`MEMORY.md` index + topic files, project and user scope) with the index injected into the system prompt; `remember` tool writes through the permission layer. All loading happens once at startup, synchronously, from a handful of small files; no embeddings, no index service. | `MemoryConfig`, `InstructionFile`, `MemoryIndex`, `ProjectContext`, `RememberTool` |
-| **Session resume** (`src/session/`) | Append-only JSONL log, session header (id, cwd, version), resume by session ID, project-scoped session directory, corrupted-line tolerance. | `SessionLog`, `SessionHeader`, `ResumeStore` |
-| **Session log** (`src/session/`) | Append-only JSONL log of messages, tool calls, results, approvals, snapshot events; session header with id/cwd/version; resume by session ID; project-scoped storage. | `SessionLog`, `SessionHeader`, `ResumeStore` |
+| **Session resume** (`src/session/`) | Append-only JSONL log, session header (id, cwd, version), resume by session ID, per-project session directory under the user data dir or `OKEANOS_SESSIONS_DIR` (`session_storage_root`; the project-local `.okeanos/sessions` is read for older sessions only), corrupted-line tolerance. | `SessionLog`, `SessionHeader`, `ResumeStore` |
+| **Session log** (`src/session/`) | Append-only JSONL log of messages, tool calls, results, approvals, snapshot events; session header with id/cwd/version; resume by session ID; storage per project in the user data dir, never in the repository. | `SessionLog`, `SessionHeader`, `ResumeStore` |
 | **Git snapshots** (`src/snapshot/`) | Git snapshots (via the `git` CLI) before destructive actions and on `/undo`/`/redo` boundaries; snapshot store. | `SnapshotStore`, `UndoRedo` |
 | **Sub-agent delegation** (`src/harness/subagent.rs`, `src/tool/agent.rs`) | Dedicated `agent` / `wait_agent` / `exit_plan` tools (schemas in `src/tool/agent.rs`, handled by `ReactLoop`); `todo.delegate` kept as a background-spawn alias. Built-in `explore`/`plan`/`general` profiles (overridable via user/project profiles). Per-sub-agent ReAct loop with isolated context, tool subset, real model resolution, turn/token limits, depth limit; concurrency cap (4); approval routing by `<subagent_id>/` id prefix; worktree cleanup (changed `branch` worktrees are committed to `okeanos/<id>` first); foreground results returned as the tool result, background results delivered as `<subagent-result>` user messages and awaited before a turn completes; child spend charged to the parent's `CostTracker`. | `SubAgent`, `AgentProfile`, `AgentRegistry`, `SubAgentHandle`, `SubAgentProgress`, `SubAgentComplete`, `WorkspaceHandle` |
 | **TUI** (`src/ui/`) | Terminal rendering per tui-design.md; ratatui + crossterm; themes from `assets/themes/`. | `TerminalApp`, `Theme`, components (conversation, modal, status bar, FleetView, …) |
@@ -301,7 +301,7 @@ okeanos/
 │   ├── session/
 │   │   ├── log.rs         # append-only JSONL
 │   │   ├── header.rs      # session id, cwd, version
-│   │   └── resume.rs      # --resume <id>, project-scoped storage
+│   │   └── resume.rs      # --resume <id>, per-project storage in the user data dir
 │   ├── snapshot/
 │   │   ├── mod.rs
 │   │   ├── store.rs       # git-CLI snapshot store
@@ -363,6 +363,19 @@ Implemented in v0.44.0. Requirement: FR-83 in [product-spec.md](design/product-s
 | UI and RPC | `/thinking` picker in `src/ui/components/reasoning_picker.rs`; `status.reasoning` in `src/events.rs` is shared with the status bar and headless/RPC streams; `set_reasoning` is registered by both RPC transports |
 
 Reasoning selection is session-only and never persisted to config. `default` means no reasoning parameter. No dependency was added, and the harness dependency boundary is unchanged.
+
+## Session restore from the TUI
+
+Requirement: FR-86 in [product-spec.md](design/product-spec.md); UI: [tui-design §5.12b](design/tui-design.md). The TUI never owns the conversation, so restoring is a request the loop owner applies, like `/model`.
+
+| Concern | Where |
+|---|---|
+| Listing | `SessionManager::list_sessions` already reads the project's storage root (and the legacy folder); `SessionInfo.preview` is filled in the same pass from the first user message |
+| Picker | `src/ui/components/sessions_picker.rs` is an overlay holding the rows and, after `Enter`, the chosen session id. `TerminalApp::take_session_restore` hands it to the owner; the TUI itself does not read or replace any session state |
+| Applying | `run_tui_and_loop` in `src/modes/interactive.rs` loads the events (`load_session` + `replay_events`), ends the current log and starts a new one, calls `ReactLoop::restore_history` (rebuilds the `Conversation` messages under the cap, drops a pending background compaction, emits `status`), `TodoList::replace` for the shared todo list, and `TerminalApp::show_restored_session` to redraw the conversation, todo and fleet panes |
+| Kept | Snapshot store, cost tracker, policy, model and tools: they belong to the working tree and the process, not to the conversation |
+
+Restoring starts a new log like `--resume` does, through `SessionManager::resume_session` (every resume path uses it, including headless and RPC): the new log begins with a copy of the chosen session's events, timestamps kept, so it stands alone and a later resume restores the whole conversation. The chosen session's log is left untouched; if the copy fails, the partial file is deleted and the running session stays active. No dependency was added.
 
 ## Capabilities from the model listing (M54)
 
@@ -488,7 +501,7 @@ Headless/RPC parity: `question`/`answer` events work identically; the model can 
 
 ## Dependency rules
 
-- **Primary crates:** ratatui + crossterm (TUI), tokio `current_thread` (runtime), reqwest with rustls (HTTP), clap derive (CLI), thiserror (lib errors) + anyhow (bin), serde + serde_json (JSON), toml (config), tracing + tracing-subscriber `json` (logging), jsonrpsee feature-gated (RPC). Git operations (snapshots, sub-agent worktrees) run the `git` CLI as a child process; no git library is linked.
+- **Primary crates:** ratatui + crossterm (TUI), tokio `current_thread` (runtime), reqwest with rustls (HTTP), clap derive (CLI), thiserror (lib errors) + anyhow (bin), serde + serde_json (JSON), toml (config), tracing + tracing-subscriber `json` (logging), jsonrpsee feature-gated (RPC). Git operations (snapshots, sub-agent worktrees) run the `git` CLI as a child process; no git library is linked. The only exception is the TUI's branch label (`src/ui/project.rs`), which reads `.git/HEAD` as a plain file because it polls every 2 s.
 - **Diff crate (M40):** `similar` (3.x, default features: text diffing only, pure Rust, no dependencies) builds the unified diffs behind `edit`/`write`/`delete` previews in `src/tool/diff.rs`. It is used only there; the TUI parses the resulting unified text and never depends on it.
 - **No C dependencies** in the primary tree: avoid git2, openssl, rapidjson, zstd-sys and aws-lc. Build with `--target x86_64-unknown-linux-musl` for full static.
 - **Enforcement:** `deny.toml` is checked by `cargo deny check` in CI. It bans the C crates above, allows only AGPL-compatible licences and crates.io sources, and fails on RustSec advisories (the advisories job reports without blocking, since new advisories arrive without a code change). Duplicate versions warn; the known ones are listed in its `skip` table with the upstream crate holding each back, so remove an entry when that upstream moves.

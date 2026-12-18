@@ -1,16 +1,18 @@
 //! One-time interactive introduction per tui-design.md §5.10.
 
+use super::overlay::{self, Tone};
 use crate::ui::theme::{SemanticRole, Theme};
 use ratatui::{
     buffer::Buffer,
     layout::{Alignment, Rect as RRect},
     style::Modifier,
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph, Widget},
+    widgets::{Paragraph, Widget},
 };
 use std::cell::RefCell;
 use std::path::Path;
 use std::sync::Arc;
+use unicode_width::UnicodeWidthStr;
 
 /// Action returned by the welcome screen when a key is handled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,186 +144,129 @@ impl WelcomeScreen {
             return;
         }
 
-        Clear.render(area, buf);
+        let accent = self.theme.style(SemanticRole::Accent);
+        let muted = self.theme.style(SemanticRole::CanvasMuted);
+        let bold = |style: ratatui::style::Style| style.add_modifier(Modifier::BOLD);
 
-        // Centered panel dimensions
-        let panel_width = (area.width as f32 * 0.7).clamp(60.0, 90.0) as u16;
-        let panel_height = 20u16;
+        let panel_w = overlay::centered(area, 70, 60, 90, 1).width;
+        let inner_w = panel_w.saturating_sub(overlay::chrome_width(&self.theme));
+        let two_columns = inner_w >= 2 * GRID_COLUMN;
 
-        let panel_area = centered_rect(panel_width, panel_height, area);
-
-        // Background block
-        let block = Block::default()
-            .title(" Welcome ")
-            .borders(Borders::ALL)
-            .border_style(
-                self.theme
-                    .style(SemanticRole::Tool)
-                    .add_modifier(Modifier::BOLD),
-            )
-            .style(
-                self.theme
-                    .style_bg(SemanticRole::CanvasFg, SemanticRole::CanvasBg),
-            );
-
-        let inner = RRect {
-            x: panel_area.x + 1,
-            y: panel_area.y + 1,
-            width: panel_area.width.saturating_sub(2),
-            height: panel_area.height.saturating_sub(2),
-        };
-
-        block.render(panel_area, buf);
-
-        // Build content
-        let mut lines = Vec::new();
-
-        // App name and version
-        lines.push(Line::from(vec![
-            Span::styled(
-                "okeanos ",
-                self.theme
-                    .style(SemanticRole::Tool)
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                self.version.clone(),
-                self.theme.style(SemanticRole::CanvasMuted),
-            ),
-        ]));
-
-        lines.push(Line::from(""));
-
-        // Provider/Model status
-        let provider_status = if self.provider_configured {
-            let model = self
-                .model_name
-                .clone()
-                .unwrap_or_else(|| "unknown".to_string());
+        let mut lines = vec![
             Line::from(vec![
-                Span::styled("Provider: ", self.theme.style(SemanticRole::CanvasMuted)),
-                Span::styled("Configured ✓", self.theme.style(SemanticRole::Ok)),
-                Span::raw("  "),
-                Span::styled("Model: ", self.theme.style(SemanticRole::CanvasMuted)),
-                Span::styled(model, self.theme.style(SemanticRole::Tool)),
+                Span::styled("≈≈ okeanos", bold(accent)),
+                Span::styled(format!("  {}", self.version), muted),
+            ]),
+            Line::from(""),
+        ];
+        lines.push(if self.provider_configured {
+            let model = self.model_name.as_deref().unwrap_or("unknown").to_string();
+            Line::from(vec![
+                Span::styled("● Configured", self.theme.style(SemanticRole::Ok)),
+                Span::styled(" · ", muted),
+                Span::styled(model, self.theme.style(SemanticRole::CanvasFg)),
             ])
         } else {
-            Line::from(vec![
-                Span::styled("Provider: ", self.theme.style(SemanticRole::CanvasMuted)),
-                Span::styled("Not configured", self.theme.style(SemanticRole::Warn)),
-            ])
+            Line::from(Span::styled("○ Not configured", muted))
+        });
+        lines.push(Line::from(""));
+
+        let cell = |(key, desc): (&'static str, &'static str)| {
+            [
+                Span::styled(format!("{key:<KEY_COLUMN$}"), accent),
+                Span::styled(format!("{desc:<DESC_COLUMN$}"), muted),
+            ]
         };
-        lines.push(provider_status);
-        lines.push(Line::from(""));
-
-        // Key bindings
-        lines.push(Line::from(vec![Span::styled(
-            "Key Bindings:",
-            self.theme
-                .style(SemanticRole::Tool)
-                .add_modifier(Modifier::BOLD),
-        )]));
-
-        let bindings = [
-            ("Ctrl+P", "Open command palette"),
-            ("Enter", "Send prompt (in composer)"),
-            ("Shift+Enter", "New line (in composer)"),
-            ("Ctrl+C", "Cancel in-flight turn / Exit"),
-            ("Ctrl+Q", "Exit"),
-            ("↑/↓", "Scroll conversation"),
-            ("PgUp/PgDn", "Page scroll"),
-            ("Home/End", "Jump to top/bottom"),
-            ("Tab", "Cycle focus"),
-            ("f", "Cycle log filter"),
-            ("Space", "Toggle todo"),
-        ];
-
-        for (key, desc) in bindings {
-            lines.push(Line::from(vec![
-                Span::styled(
-                    format!("  {:<12}", key),
-                    self.theme.style(SemanticRole::Tool),
-                ),
-                Span::styled(desc, self.theme.style(SemanticRole::CanvasMuted)),
-            ]));
+        if two_columns {
+            let (left, right) = BINDINGS.split_at(BINDINGS.len().div_ceil(2));
+            for (row, &binding) in left.iter().enumerate() {
+                let mut spans = cell(binding).to_vec();
+                if let Some(&right) = right.get(row) {
+                    spans.push(Span::raw(" ".repeat(GRID_GAP)));
+                    spans.extend(cell(right));
+                }
+                lines.push(Line::from(spans));
+            }
+        } else {
+            lines.extend(BINDINGS.iter().map(|&b| Line::from(cell(b).to_vec())));
         }
-
         lines.push(Line::from(""));
+
+        let panel_area = overlay::centered(
+            area,
+            70,
+            60,
+            90,
+            lines.len() as u16 + 1 + overlay::chrome_height(),
+        );
+        let inner =
+            overlay::modal_frame(buf, panel_area, "Welcome", None, Tone::Normal, &self.theme);
 
         // Call to action
         let cta_y = inner.y + lines.len() as u16;
         let cta_visible = cta_y < inner.y + inner.height;
         let mut regions = Vec::new();
+        let width = |text: &str| UnicodeWidthStr::width(text) as u16;
         if self.provider_configured {
             let text = "Press any key to begin…";
-            let width = text.chars().count() as u16;
-            regions.push((RRect::new(inner.x, cta_y, width, 1), WelcomeAction::Dismiss));
-            lines.push(Line::from(vec![Span::styled(
-                text,
-                self.theme
-                    .style(SemanticRole::Ok)
-                    .add_modifier(Modifier::BOLD),
-            )]));
-        } else {
-            // "Configure provider — Enter" + 3 spaces + "Dismiss — Esc"
-            const CONFIGURE_W: u16 = 26;
-            const GAP_W: u16 = 3;
-            const DISMISS_W: u16 = 13;
             regions.push((
-                RRect::new(inner.x, cta_y, CONFIGURE_W, 1),
+                RRect::new(inner.x, cta_y, width(text), 1),
+                WelcomeAction::Dismiss,
+            ));
+            lines.push(Line::from(Span::styled(
+                text,
+                bold(self.theme.style(SemanticRole::Ok)),
+            )));
+        } else {
+            let fg = bold(self.theme.style(SemanticRole::CanvasFg));
+            let configure = [("[Enter]", bold(accent)), (" Configure provider", fg)];
+            let dismiss = [("[Esc]", bold(accent)), (" Dismiss", muted)];
+            let configure_w: u16 = configure.iter().map(|(t, _)| width(t)).sum();
+            let dismiss_w: u16 = dismiss.iter().map(|(t, _)| width(t)).sum();
+            let gap = "  ·  ";
+            regions.push((
+                RRect::new(inner.x, cta_y, configure_w, 1),
                 WelcomeAction::ConfigureProvider,
             ));
             regions.push((
-                RRect::new(inner.x + CONFIGURE_W + GAP_W, cta_y, DISMISS_W, 1),
+                RRect::new(inner.x + configure_w + width(gap), cta_y, dismiss_w, 1),
                 WelcomeAction::Dismiss,
             ));
-            lines.push(Line::from(vec![
-                Span::styled(
-                    "Configure provider",
-                    self.theme
-                        .style(SemanticRole::Ok)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(" — "),
-                Span::styled(
-                    "Enter",
-                    self.theme
-                        .style(SemanticRole::Tool)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled("   ", self.theme.style(SemanticRole::CanvasMuted)),
-                Span::styled(
-                    "Dismiss",
-                    self.theme
-                        .style(SemanticRole::Warn)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(" — "),
-                Span::styled(
-                    "Esc",
-                    self.theme
-                        .style(SemanticRole::Tool)
-                        .add_modifier(Modifier::BOLD),
-                ),
-            ]));
+            let mut spans: Vec<Span> = configure
+                .into_iter()
+                .map(|(t, s)| Span::styled(t, s))
+                .collect();
+            spans.push(Span::styled(gap, muted));
+            spans.extend(dismiss.into_iter().map(|(t, s)| Span::styled(t, s)));
+            lines.push(Line::from(spans));
         }
 
         *self.hit_regions.borrow_mut() = if cta_visible { regions } else { Vec::new() };
 
-        let paragraph = Paragraph::new(lines)
+        Paragraph::new(lines)
             .alignment(Alignment::Left)
-            .style(self.theme.style(SemanticRole::CanvasBg));
-
-        paragraph.render(inner, buf);
+            .render(inner, buf);
     }
 }
 
-/// Helper to create a centered rect.
-fn centered_rect(width: u16, height: u16, r: RRect) -> RRect {
-    let x = r.x.saturating_add((r.width.saturating_sub(width)) / 2);
-    let y = r.y.saturating_add((r.height.saturating_sub(height)) / 2);
-    RRect::new(x, y, width.min(r.width), height.min(r.height))
-}
+const BINDINGS: [(&str, &str); 11] = [
+    ("Ctrl+P", "Command palette"),
+    ("Enter", "Send prompt"),
+    ("Shift+Enter", "New line"),
+    ("Ctrl+C", "Cancel turn / exit"),
+    ("Ctrl+Q", "Quit"),
+    ("↑/↓", "Scroll conversation"),
+    ("PgUp/PgDn", "Page scroll"),
+    ("Home/End", "Top / bottom"),
+    ("Tab", "Cycle focus"),
+    ("f", "Cycle log filter"),
+    ("Space", "Toggle todo"),
+];
+const KEY_COLUMN: usize = 13;
+const DESC_COLUMN: usize = 20;
+const GRID_GAP: usize = 2;
+/// One key-binding cell of the grid, including the gap before a second column.
+const GRID_COLUMN: u16 = (KEY_COLUMN + DESC_COLUMN + GRID_GAP) as u16;
 
 impl Default for WelcomeScreen {
     fn default() -> Self {

@@ -91,6 +91,23 @@ pub struct SessionInfo {
     pub started_at: u64,
     pub last_event_at: u64,
     pub event_count: usize,
+    /// The first user prompt on one line, cut to [`PREVIEW_CHARS`]; empty when there is none.
+    #[serde(default)]
+    pub preview: String,
+}
+
+/// Longest `SessionInfo::preview`, in characters.
+pub const PREVIEW_CHARS: usize = 200;
+
+/// One-line, length-bounded form of a user prompt for session lists.
+pub fn preview_of(prompt: &str) -> String {
+    let line = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= PREVIEW_CHARS {
+        return line;
+    }
+    let mut cut: String = line.chars().take(PREVIEW_CHARS - 1).collect();
+    cut.push('…');
+    cut
 }
 
 /// Generate a unique session ID.

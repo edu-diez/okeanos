@@ -1,6 +1,7 @@
 //! Model picker overlay for `/model`: switch the running session to another model of the
 //! configured providers (tui-design.md §5.12). Providers are set up with `/provider`.
 
+use super::overlay::{self, Tone};
 use super::rect_contains;
 use crate::config::Config;
 use crate::model::registry::{ProviderKind, ProviderSpec};
@@ -8,9 +9,8 @@ use crate::ui::theme::{SemanticRole, Theme};
 use ratatui::{
     buffer::Buffer,
     layout::Rect as RRect,
-    style::Modifier,
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph, Widget},
+    widgets::{Paragraph, Widget},
 };
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -197,7 +197,8 @@ pub struct ModelPicker {
     /// `model.name` of the running model, marked in the list.
     current: String,
     selection: Option<String>,
-    inner_area: Cell<RRect>,
+    /// The whole panel from the last render; a click outside it closes the picker.
+    panel_area: Cell<RRect>,
     /// `(first screen row, first visible position, rows shown)` of the list from the last render.
     list_hit: Cell<(u16, usize, usize)>,
 }
@@ -213,7 +214,7 @@ impl ModelPicker {
             highlight: 0,
             current: String::new(),
             selection: None,
-            inner_area: Cell::new(RRect::default()),
+            panel_area: Cell::new(RRect::default()),
             list_hit: Cell::new((0, 0, 0)),
         }
     }
@@ -399,8 +400,7 @@ impl ModelPicker {
             MouseEventKind::ScrollDown => self.move_highlight(super::WHEEL_LINES),
             MouseEventKind::Down(MouseButton::Left) => {
                 let (top, offset, shown) = self.list_hit.get();
-                let inner = self.inner_area.get();
-                if rect_contains(inner, mouse.column, mouse.row) {
+                if rect_contains(self.panel_area.get(), mouse.column, mouse.row) {
                     if mouse.row >= top && ((mouse.row - top) as usize) < shown {
                         self.highlight = offset + (mouse.row - top) as usize;
                         self.accept();
@@ -418,49 +418,28 @@ impl ModelPicker {
         if !self.visible {
             return;
         }
-        Clear.render(area, buf);
-
-        let width = (area.width as f32 * 0.7).clamp(50.0, 100.0) as u16;
-        let height = 20u16.min(area.height);
-        let x = area.x + area.width.saturating_sub(width) / 2;
-        let y = area.y + area.height.saturating_sub(height) / 2;
-        let panel = RRect::new(x, y, width.min(area.width), height);
-        let inner = RRect::new(
-            panel.x + 1,
-            panel.y + 1,
-            panel.width.saturating_sub(2),
-            panel.height.saturating_sub(2),
+        let panel = overlay::centered(area, 70, 50, 100, 18 + overlay::chrome_height());
+        let inner = overlay::modal_frame(
+            buf,
+            panel,
+            "Switch model",
+            Some("↑/↓ choose · Enter switch · Esc cancel"),
+            Tone::Normal,
+            &self.theme,
         );
-        Block::default()
-            .title(" Switch model ")
-            .borders(Borders::ALL)
-            .border_style(
-                self.theme
-                    .style(SemanticRole::Tool)
-                    .add_modifier(Modifier::BOLD),
-            )
-            .style(
-                self.theme
-                    .style_bg(SemanticRole::CanvasFg, SemanticRole::CanvasBg),
-            )
-            .render(panel, buf);
-        self.inner_area.set(inner);
+        self.panel_area.set(panel);
 
         let muted = self.theme.style(SemanticRole::CanvasMuted);
         let warn = self.theme.style(SemanticRole::Warn);
         let mut lines = vec![
             Line::from(Span::styled(
-                "↑/↓ choose · Enter switch · Esc cancel · type to filter",
+                "This session only. Type to filter; add providers with /provider.",
                 muted,
             )),
-            Line::from(Span::styled(
-                "This session only. Add providers with /provider.",
-                muted,
-            )),
-            Line::from(Span::styled(
-                format!("> {}", self.query),
-                self.theme.style(SemanticRole::CanvasFg),
-            )),
+            Line::from(vec![
+                Span::styled("› ", self.theme.style(SemanticRole::Accent)),
+                Span::styled(self.query.clone(), self.theme.style(SemanticRole::CanvasFg)),
+            ]),
         ];
         if self.sources.is_empty() {
             lines.push(Line::from(Span::styled(
@@ -495,29 +474,26 @@ impl ModelPicker {
         }
         for (pos, &i) in matches.iter().enumerate().skip(offset).take(rows) {
             let c = &self.choices[i];
-            let selected = pos == self.highlight;
-            let style = if selected {
-                self.theme
-                    .style(SemanticRole::Tool)
-                    .add_modifier(Modifier::BOLD)
-            } else {
-                self.theme.style(SemanticRole::CanvasFg)
-            };
             let marker = if c.name == self.current {
                 " (current)"
             } else {
                 ""
             };
-            lines.push(Line::from(vec![
-                Span::styled(if selected { "▸ " } else { "  " }, style),
-                Span::styled(format!("{} · ", c.provider), muted),
-                Span::styled(c.display_name.clone(), style),
-                Span::styled(marker, muted),
-            ]));
+            lines.push(overlay::selected_row(
+                vec![
+                    Span::styled(format!("{} · ", c.provider), muted),
+                    Span::styled(
+                        c.display_name.clone(),
+                        self.theme.style(SemanticRole::CanvasFg),
+                    ),
+                    Span::styled(marker, muted),
+                ],
+                inner.width as usize,
+                pos == self.highlight,
+                &self.theme,
+            ));
         }
-        Paragraph::new(lines)
-            .style(self.theme.style(SemanticRole::CanvasBg))
-            .render(inner, buf);
+        Paragraph::new(lines).render(inner, buf);
     }
 }
 

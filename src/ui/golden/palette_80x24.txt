@@ -1,0 +1,24 @@
+ ◆ okeanos                                                        interactive ●
+
+  ▌ Where is the session log written?
+        ╭ Commands ────────────────────────────────────────────────────╮
+  ● Let │                                                              │
+    │ ▶ │  › Type to filter commands                                   │
+▎   Sess│                                                              │
+        │  ▸ /help         Show help                                   │
+    Each│    /undo         Undo last action                            │
+        │    /redo         Redo last undone action                     │
+    • Me│    /permissions  Choose this session's permission mode       │
+    • to│    /sidebar      Show or hide the sidebar                    │
+        │    /todos        Show/hide todo panel                        │
+        │    /logs         Show/hide log panel                         │ rust
+      se│    /compact      Compact context (summarize history)         │
+        │    /context      Show context usage breakdown                │
+        │    /mcp          Show enabled MCP servers and available to…  │
+        │    /rotate       Rotate session log (start new segment)      │
+        │                                                              │
+        ╰────────────────────────── ↑/↓ choose · Enter run · Esc close ╯
+╭ okeanos · ⎇ main ────────────────────────────────────────────────────────────╮
+│ ›  Describe what you want to do…                                             │
+╰──────── Enter: send · Shift+Enter: newline · Ctrl+P: commands · Ctrl+Q: exit ╯
+ demo-model    tier mid    ~18.4K (14%)   ~$0.01

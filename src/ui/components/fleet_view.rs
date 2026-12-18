@@ -10,7 +10,7 @@ use ratatui::{
     layout::Rect as RRect,
     prelude::Widget,
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, ListState, Paragraph},
+    widgets::{List, ListItem, ListState, Paragraph},
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -167,6 +167,13 @@ impl FleetView {
         }
     }
 
+    /// Forget every sub-agent, for when the conversation is replaced.
+    pub fn clear(&mut self) {
+        self.agents.clear();
+        self.detailed.clear();
+        self.list_state.select(None);
+    }
+
     /// Remove a completed sub-agent.
     pub fn remove_subagent(&mut self, subagent_id: &str) {
         self.agents.remove(subagent_id);
@@ -273,31 +280,19 @@ impl FleetView {
     pub fn tick(&mut self) {
         let now = Instant::now();
         if now.duration_since(self.last_tick).as_millis() >= 100 {
-            self.spinner_frame = (self.spinner_frame + 1) % 4;
+            self.spinner_frame = (self.spinner_frame + 1) % super::SPINNER.len();
             self.last_tick = now;
         }
     }
 
     /// Render the FleetView panel.
     pub fn render(&mut self, area: RRect, buf: &mut Buffer) {
-        let block = Block::default()
-            .title(" FleetView ")
-            .title_style(self.theme.title_style())
-            .borders(Borders::ALL)
-            .padding(ratatui::widgets::Padding::horizontal(1))
-            .border_style(self.theme.style(SemanticRole::CanvasBorder))
-            .style(
-                self.theme
-                    .style_bg(SemanticRole::CanvasFg, SemanticRole::CanvasBg),
-            );
-
-        let inner = block.inner(area);
-        ratatui::widgets::Widget::render(block, area, buf);
+        let inner = super::section(buf, area, "Agents", &self.theme);
 
         if self.agents.is_empty() {
             let msg = Paragraph::new("No active sub-agents")
-                .style(self.theme.style(SemanticRole::System))
-                .alignment(ratatui::layout::Alignment::Center);
+                .style(self.theme.style(SemanticRole::CanvasMuted))
+                .alignment(ratatui::layout::Alignment::Left);
             msg.render(inner, buf);
             return;
         }
@@ -307,42 +302,60 @@ impl FleetView {
         let theme = self.theme.clone();
         let agents: Vec<_> = self.ordered_agents().into_iter().cloned().collect();
         let wrap_width = inner.width.saturating_sub(6) as usize;
+        let selected = self.list_state.selected();
         let items: Vec<ListItem> = agents
             .iter()
-            .map(|agent| {
+            .enumerate()
+            .map(|(idx, agent)| {
                 let detail = if self.detailed.contains(&agent.subagent_id) {
                     wrap_text(&agent.message, wrap_width)
                 } else {
                     Vec::new()
                 };
-                Self::render_agent_item_static(agent, spinner_frame, &theme, detail)
+                let row = Self::render_agent_item_static(agent, spinner_frame, &theme, detail);
+                Self::mark_row(row, inner.width as usize, selected == Some(idx), &theme)
             })
             .collect();
         let heights: Vec<usize> = items.iter().map(ListItem::height).collect();
 
-        let list = List::new(items)
-            .style(theme.style_bg(SemanticRole::CanvasFg, SemanticRole::CanvasBg))
-            .highlight_style(ratatui::style::Style::default())
-            .highlight_symbol("► ");
-
+        let list = List::new(items);
         ratatui::widgets::StatefulWidget::render(list, inner, buf, &mut self.list_state);
         self.hits.record(inner, self.list_state.offset(), heights);
     }
 
-    /// Render a single agent item (static to avoid borrow issues).
+    /// Apply the shared selection style to an agent's first row and indent the rest.
+    fn mark_row<'a>(
+        lines: Vec<Line<'a>>,
+        width: usize,
+        selected: bool,
+        theme: &Theme,
+    ) -> ListItem<'a> {
+        let rows: Vec<Line<'a>> = lines
+            .into_iter()
+            .enumerate()
+            .map(|(i, line)| {
+                if i == 0 {
+                    super::overlay::selected_row(line.spans, width, selected, theme)
+                } else {
+                    let mut spans = vec![Span::raw(super::overlay::UNSELECTED)];
+                    spans.extend(line.spans);
+                    Line::from(spans)
+                }
+            })
+            .collect();
+        ListItem::new(rows)
+    }
+
+    /// Render a single agent item's rows (static to avoid borrow issues).
     fn render_agent_item_static<'a>(
         agent: &'a RenderedSubAgent,
         spinner_frame: usize,
         theme: &Arc<Theme>,
         detail: Vec<String>,
-    ) -> ListItem<'a> {
+    ) -> Vec<Line<'a>> {
         let status_icon = match agent.status {
             SubAgentStatus::Starting => "⏳",
-            SubAgentStatus::Running => {
-                // Spinner animation
-                const SPINNERS: [&str; 4] = ["⠋", "⠙", "⠹", "⠸"];
-                SPINNERS[spinner_frame % 4]
-            }
+            SubAgentStatus::Running => super::SPINNER[spinner_frame % super::SPINNER.len()],
             SubAgentStatus::Completed => "✓",
             SubAgentStatus::Error => "✗",
             SubAgentStatus::Cancelled => "⊘",
@@ -395,8 +408,7 @@ impl FleetView {
                 Span::styled(text, theme.style(SemanticRole::CanvasFg)),
             ])
         }));
-
-        ListItem::new(lines)
+        lines
     }
 
     /// Get the number of active sub-agents.
@@ -461,6 +473,17 @@ mod tests {
         assert_eq!(fleet.list_state.selected(), Some(0));
         fleet.select_prev();
         assert_eq!(fleet.list_state.selected(), Some(1));
+    }
+
+    #[test]
+    fn clear_forgets_every_subagent() {
+        let mut fleet = FleetView::new(Theme::default_dark());
+        fleet.add_subagent("subagent-1".to_string(), "coder".to_string(), 1);
+        fleet.add_subagent("subagent-2".to_string(), "tester".to_string(), 1);
+        assert_eq!(fleet.len(), 2);
+        fleet.clear();
+        assert!(fleet.is_empty());
+        assert_eq!(fleet.list_state.selected(), None);
     }
 
     #[test]

@@ -1,0 +1,24 @@
+ ◆ okeanos                                                        interactive ●
+
+  ▌ Where is the session log written?
+    ╭ Approve tool call? ──────────────────────────────────────────────────╮
+  ● │                                                                      │
+    │  Tool edit src/main.rs +2 −1                                         │
+▎   │  @@ -1,3 +1,4 @@                                                     │
+    │   1   fn main() {                                                    │
+    │   2 -     println!("hello");                                         │
+    │   2 +     println!("hello, okeanos");                                │
+    │   3 +     run();                                                     │
+    │   4   }                                                              │
+    │                                                                      │
+    │                                                                      │t
+    │                                                                      │
+    │                                                                      │
+    │                                                                      │
+    │                                                                      │
+    │                               [ Allow ]  [ Deny ]  [ Allow always ]  │
+    │                                                                      │
+╭ ok╰───────────────────────────────── Enter allow · Esc deny · ←/→ choose ╯───╮
+│ ›  Describe what you want to do…                                             │
+╰──────── Enter: send · Shift+Enter: newline · Ctrl+P: commands · Ctrl+Q: exit ╯
+ demo-model    tier mid    ~18.4K (14%)   ~$0.01

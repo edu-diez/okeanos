@@ -1,27 +1,30 @@
 # okeanos TUI Theme - Light Mode
 # Design tokens per tui-design.md §2, §8
 
-# Canvas colors
+# Canvas colors: surfaces are layered by lightness instead of outlined
 [canvas]
-bg = "#f8fafc"        # Off-white
-fg = "#0f172a"        # Primary foreground (dark)
-muted = "#475569"     # Muted text, timestamps, retry counts
-border = "#cbd5e1"    # Structural borders
-code_block_bg = "#eef2f7"  # Slightly darker than bg for code blocks
+bg = "#f8fafc"            # Off-white
+fg = "#0f172a"            # Primary foreground (dark)
+muted = "#475569"         # Muted text, timestamps, key hints
+border = "#b6c2d2"        # Frames of interactive surfaces, table rules, quote bars
+code_block_bg = "#eef2f7" # Code blocks and inline code (same as surface)
+surface = "#eef2f7"       # User messages, composer, overlays
+selection = "#e2e8f0"     # Selected or hovered row
+faint = "#d8dfe9"         # Section rules, rails, dividers, scrollbar track; never text
 
-# Semantic colors - paired with glyphs for accessibility
-# Lightness shifted for light canvas (darker accents)
+# Semantic colors - darker accents for the light canvas (contrast vs bg / surface)
 [semantic]
-ok = "#15803d"        # Successful tool result, completed todo (✓) - ~4.7:1 AA
-warn = "#b45309"      # Retrying, rate-limit warning, stale snapshot (⚠) - ~4.6:1 AA
-error = "#b91c1c"     # Failed tool call, auth error, parse error (✗) - ~6.3:1 AAA
-pending = "#475569"   # In-progress stream, queued call (⟳) - ~6.8:1 AAA
-tool = "#4338ca"      # Tool-call name, args chip - ~7.3:1 AAA
-system = "#475569"    # Log lines, file paths, meta text - ~6.8:1 AAA
-user = "#0f172a"      # User message bubble - ~17.8:1 AAA
-assistant = "#4338ca" # Assistant message bubble - ~7.3:1 AAA
-diff_add = "#166534"    # Added diff lines, always with a "+" prefix - ~6.8:1 AA
-diff_remove = "#991b1b" # Removed diff lines, always with a "-" prefix - ~7.9:1 AAA
+accent = "#0369a1"      # Brand: wordmark, user bar, selection marker, prompt (5.7 / 5.3)
+ok = "#15733a"          # Successful tool result, completed todo (✓) (5.7 / 5.3)
+warn = "#9a5208"        # Retrying, rate-limit warning, busy composer (⚠) (5.6 / 5.2)
+error = "#b91c1c"       # Failed tool call, auth error, parse error (✗) (6.2 / 5.8)
+pending = "#475569"     # In-progress stream, queued call (⟳) (7.2 / 6.7)
+tool = "#4338ca"        # Tool-call name, inline code (7.6 / 7.0)
+system = "#475569"      # Log lines, file paths, meta text (7.2 / 6.7)
+user = "#0f172a"        # User message text (17.1 / 15.9)
+assistant = "#0369a1"   # Assistant turn glyph (5.7 / 5.3)
+diff_add = "#166534"    # Added diff lines, always with a "+" prefix (6.8 / 6.3)
+diff_remove = "#991b1b" # Removed diff lines, always with a "-" prefix (7.9 / 7.4)
 
 # Typography scales (relative to body)
 [typography]
@@ -37,14 +40,12 @@ unit = 1
 gap_small = 1
 gap_medium = 2
 pad = 1
-modal_pad = 2
+modal_pad = 2         # Horizontal padding inside overlay frames
 
-# Frame styles (unicode box-drawing)
+# Frame drawn around the composer and overlays:
+# rounded ╭─╮│╰╯ · single ┌─┐│└┘ · double ╔═╗║╚╝ · ascii +-+|++ (legacy fallback)
 [frames]
-single = "single"     # ┌─┐│└┘
-double = "double"     # ╔═╗║╚╝
-rounded = "rounded"   # ╭─╮│╰╯
-ascii = "ascii"       # +-+|++ (legacy fallback)
+style = "rounded"
 
 # Animation durations (milliseconds)
 [animation]

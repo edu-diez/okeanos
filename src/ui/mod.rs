@@ -5,7 +5,10 @@
 
 pub mod clipboard;
 pub mod components;
+#[cfg(test)]
+mod golden_frames;
 pub mod layout;
+pub mod project;
 pub mod prompt_queue;
 pub mod theme;
 
@@ -13,8 +16,9 @@ use crate::events::{Event, EventReceiver, EventSender, event_channel};
 use crate::ui::components::welcome_screen::WelcomeAction;
 use crate::ui::components::{
     ApprovalModal, CommandAction, CommandPalette, ComposerMouse, ConfigModal, ConfigModalResult,
-    ConversationPane, FleetView, InputComposer, LogTailPanel, ModelPicker, ModelSource,
-    QuestionCard, ReasoningPicker, StatusBar, TierPicker, TodoPanel, WelcomeScreen,
+    ConversationMouse, ConversationPane, FleetView, InputComposer, LogTailPanel, ModelPicker,
+    ModelSource, QuestionCard, ReasoningPicker, SessionsPicker, StatusBar, TierPicker, TodoPanel,
+    WelcomeScreen,
 };
 use crate::ui::layout::LayoutRects;
 
@@ -49,6 +53,7 @@ pub struct TerminalApp {
     pub theme_manager: ThemeManager,
     pub layout: LayoutRects,
     sidebar_open: bool,
+    pub header: components::Header,
     pub conversation: ConversationPane,
     pub todo_panel: TodoPanel,
     pub fleet_view: FleetView,
@@ -67,6 +72,7 @@ pub struct TerminalApp {
     pub model_picker: ModelPicker,
     pub reasoning_picker: ReasoningPicker,
     pub tier_picker: TierPicker,
+    pub sessions_picker: SessionsPicker,
     /// Lists the configured providers when /model opens the picker (reads the config afresh).
     model_sources: Option<ModelSourcesFn>,
     /// `model.name` of the running model, marked in the picker.
@@ -106,6 +112,8 @@ pub struct TerminalApp {
         Option<std::sync::Arc<tokio::sync::Mutex<crate::session::log::SessionManager>>>,
     pub terminal: Terminal<CrosstermBackend<io::Stdout>>,
     pub last_tick: Instant,
+    /// Folder and git branch for the composer's top border, re-read every few seconds.
+    project: project::ProjectWatcher,
     pub running: bool,
     pub suspended: bool,
     pub width: u16,
@@ -210,11 +218,14 @@ impl TerminalApp {
         input_composer.on_queue(queue_tx.clone());
         input_composer.on_steer(steer_tx);
         input_composer.on_command(palette_tx.clone());
+        let project = project::ProjectWatcher::new(std::env::current_dir().unwrap_or_default());
+        input_composer.set_project(project.info().clone());
 
         Ok(Self {
             theme_manager,
             layout,
             sidebar_open: false,
+            header: components::Header::new(theme.clone()),
             conversation,
             todo_panel,
             fleet_view,
@@ -231,6 +242,7 @@ impl TerminalApp {
             model_picker: ModelPicker::new(theme.clone()),
             reasoning_picker: ReasoningPicker::new(theme.clone()),
             tier_picker: TierPicker::new(theme.clone()),
+            sessions_picker: SessionsPicker::new(theme.clone()),
             model_sources: None,
             current_model: String::new(),
             current_reasoning: None,
@@ -259,6 +271,7 @@ impl TerminalApp {
             session_manager,
             terminal,
             last_tick: Instant::now(),
+            project,
             running: true,
             suspended: false,
             width,
@@ -450,6 +463,7 @@ impl TerminalApp {
     /// Set provider/model configuration status for welcome screen.
     pub fn set_config_status(&mut self, provider_configured: bool, model_name: Option<String>) {
         self.provider_configured = provider_configured;
+        self.header.set_connected(provider_configured);
         self.welcome_screen
             .set_config_status(provider_configured, model_name);
         // Update composer placeholder based on config state
@@ -465,6 +479,7 @@ impl TerminalApp {
     /// Handle a config save event: mark provider configured and update UI.
     pub fn on_config_saved(&mut self, _saved: &crate::events::ConfigSaved) {
         self.provider_configured = true;
+        self.header.set_connected(true);
         self.provider_reload_requested = true;
         self.welcome_screen.set_config_status(true, None);
         self.welcome_screen.hide();
@@ -518,7 +533,7 @@ impl TerminalApp {
     }
 
     fn toggle_sidebar(&mut self) {
-        if self.layout.sidebar_toggle.is_none() {
+        if !self.layout.sidebar_available {
             self.input_composer.set_error(
                 "Sidebar requires a terminal at least 100 columns wide and 25 rows tall".into(),
             );
@@ -530,18 +545,6 @@ impl TerminalApp {
             &self.theme_manager.current(),
             self.sidebar_open,
         );
-    }
-
-    fn sidebar_toggle_area(&self) -> Option<ratatui::layout::Rect> {
-        let area = self.layout.sidebar_toggle?;
-        let composer_height = self
-            .input_composer
-            .required_height()
-            .min(self.layout.conversation.height.saturating_sub(3));
-        Some(ratatui::layout::Rect {
-            height: area.height.saturating_sub(composer_height),
-            ..area
-        })
     }
 
     /// The `model.name` picked in `/model` since the last call; the owner of the ReAct loop
@@ -556,6 +559,65 @@ impl TerminalApp {
 
     pub fn take_tier_selection(&mut self) -> Option<Option<crate::model::ModelTier>> {
         self.tier_picker.take_selection()
+    }
+
+    /// The session id picked in `/sessions` since the last call; the owner of the ReAct loop
+    /// should then restore it and call [`TerminalApp::show_restored_session`].
+    pub fn take_session_restore(&mut self) -> Option<String> {
+        self.sessions_picker.take_selection()
+    }
+
+    /// Open the sessions picker (`/sessions`): the project's earlier sessions that have a
+    /// user prompt, newest first, without the running one.
+    pub async fn open_sessions_picker(&mut self) {
+        use crate::events::LogLevel;
+        if self.turn_in_progress {
+            self.refuse_during_turn("/sessions").await;
+            return;
+        }
+        let Some(manager) = self.session_manager.clone() else {
+            self.emit_log(LogLevel::Warn, "Sessions are not available here.".into())
+                .await;
+            return;
+        };
+        let listed = {
+            let manager = manager.lock().await;
+            let current = manager.current_session_id().map(str::to_string);
+            manager.list_sessions().map(|sessions| {
+                sessions
+                    .into_iter()
+                    .filter(|s| !s.preview.is_empty() && Some(&s.id) != current.as_ref())
+                    .collect::<Vec<_>>()
+            })
+        };
+        match listed {
+            Ok(sessions) if sessions.is_empty() => {
+                self.emit_log(
+                    LogLevel::Info,
+                    "No earlier sessions for this project.".into(),
+                )
+                .await;
+            }
+            Ok(sessions) => {
+                let name = self.project.info().name.clone();
+                self.sessions_picker
+                    .show(&name, &sessions, current_timestamp());
+            }
+            Err(error) => {
+                self.emit_log(LogLevel::Error, format!("Could not list sessions: {error}"))
+                    .await;
+            }
+        }
+    }
+
+    /// Show a restored session: the conversation pane is redrawn from its `events`, the todo
+    /// panel shows `todos` and the sub-agent list is emptied.
+    pub fn show_restored_session(&mut self, events: &[Event], todos: Vec<crate::events::Todo>) {
+        self.conversation.reset();
+        self.conversation.load_events(events);
+        self.todo_panel.replace(todos);
+        self.fleet_view.clear();
+        self.welcome_screen.hide();
     }
 
     /// Open the model picker (`/model`).
@@ -768,6 +830,9 @@ impl TerminalApp {
             self.input_composer.tick();
             self.last_tick = now;
         }
+        if let Some(info) = self.project.poll(now) {
+            self.input_composer.set_project(info.clone());
+        }
     }
 
     /// Cleanup terminal state.
@@ -829,6 +894,7 @@ impl TerminalApp {
                 Self::render_ui(
                     frame,
                     &self.layout,
+                    &mut self.header,
                     &mut self.conversation,
                     &mut self.todo_panel,
                     &mut self.fleet_view,
@@ -843,6 +909,7 @@ impl TerminalApp {
                     &self.model_picker,
                     &self.reasoning_picker,
                     &self.tier_picker,
+                    &self.sessions_picker,
                     &theme,
                 )
             })?;
@@ -886,7 +953,10 @@ impl TerminalApp {
             self.config_modal.paste(text);
         } else if self.model_picker.is_visible() {
             self.model_picker.paste(text);
-        } else if self.reasoning_picker.is_visible() || self.tier_picker.is_visible() {
+        } else if self.reasoning_picker.is_visible()
+            || self.tier_picker.is_visible()
+            || self.sessions_picker.is_visible()
+        {
             let _ = text;
         } else if self.question_card.is_visible() && !self.command_palette.is_visible() {
             self.question_card.paste(text);
@@ -906,6 +976,7 @@ impl TerminalApp {
             && !self.model_picker.is_visible()
             && !self.reasoning_picker.is_visible()
             && !self.tier_picker.is_visible()
+            && !self.sessions_picker.is_visible()
             && !self.question_card.is_visible()
             && !self.approval_modal.is_visible()
             && !self.command_palette.is_visible()
@@ -913,6 +984,17 @@ impl TerminalApp {
         {
             self.input_composer.paste_image(image);
         }
+    }
+
+    async fn copy_to_clipboard(&mut self, text: &str) {
+        let (level, message) = match self.clipboard.set_text(text) {
+            Ok(()) => (
+                crate::events::LogLevel::Info,
+                format!("Copied {} characters", text.chars().count()),
+            ),
+            Err(e) => (crate::events::LogLevel::Warn, e),
+        };
+        self.emit_log(level, message).await;
     }
 
     /// Handle a mouse event. Routing mirrors `handle_key`: overlays capture input first;
@@ -937,6 +1019,10 @@ impl TerminalApp {
         }
         if self.tier_picker.is_visible() {
             self.tier_picker.handle_mouse(mouse);
+            return;
+        }
+        if self.sessions_picker.is_visible() {
+            self.sessions_picker.handle_mouse(mouse);
             return;
         }
 
@@ -971,9 +1057,12 @@ impl TerminalApp {
         }
 
         if mouse.kind == MouseEventKind::Down(crossterm::event::MouseButton::Left)
-            && self.sidebar_toggle_area().is_some_and(|area| {
-                crate::ui::components::rect_contains(area, mouse.column, mouse.row)
-            })
+            && self.layout.sidebar_available
+            && crate::ui::components::rect_contains(
+                self.header.sidebar_chip(),
+                mouse.column,
+                mouse.row,
+            )
         {
             self.toggle_sidebar();
             return;
@@ -983,11 +1072,13 @@ impl TerminalApp {
             return;
         }
 
-        // A scrollbar drag keeps the mouse until the button is released, wherever it goes.
+        // A scrollbar or text-selection drag keeps the mouse until the button is released, wherever it goes.
         if self.conversation.captures_mouse()
             && matches!(mouse.kind, MouseEventKind::Drag(_) | MouseEventKind::Up(_))
         {
-            self.conversation.handle_mouse(mouse);
+            if let ConversationMouse::Copy(text) = self.conversation.handle_mouse(mouse) {
+                self.copy_to_clipboard(&text).await;
+            }
             return;
         }
 
@@ -996,14 +1087,7 @@ impl TerminalApp {
             ComposerMouse::Ignored => {}
             ComposerMouse::Handled => return,
             ComposerMouse::Copy(text) => {
-                let (level, message) = match self.clipboard.set_text(&text) {
-                    Ok(()) => (
-                        crate::events::LogLevel::Info,
-                        format!("Copied {} characters", text.chars().count()),
-                    ),
-                    Err(e) => (crate::events::LogLevel::Warn, e),
-                };
-                self.emit_log(level, message).await;
+                self.copy_to_clipboard(&text).await;
                 return;
             }
             ComposerMouse::Paste => {
@@ -1020,9 +1104,17 @@ impl TerminalApp {
         if self.todo_panel.handle_mouse(mouse)
             || self.fleet_view.handle_mouse(mouse)
             || self.log_tail.handle_mouse(mouse)
-            || self.conversation.handle_mouse(mouse)
         {
             return;
+        }
+
+        match self.conversation.handle_mouse(mouse) {
+            ConversationMouse::Ignored => {}
+            ConversationMouse::Handled => return,
+            ConversationMouse::Copy(text) => {
+                self.copy_to_clipboard(&text).await;
+                return;
+            }
         }
 
         // Wheel elsewhere (header, composer, status bar) still scrolls the conversation.
@@ -1061,6 +1153,10 @@ impl TerminalApp {
         }
         if self.tier_picker.is_visible() {
             self.tier_picker.handle_key(key);
+            return Ok(true);
+        }
+        if self.sessions_picker.is_visible() {
+            self.sessions_picker.handle_key(key);
             return Ok(true);
         }
 
@@ -1267,7 +1363,7 @@ impl TerminalApp {
             CommandAction::Help => {
                 self.emit_log(
                     crate::events::LogLevel::Info,
-                    "Help: Ctrl+P opens the command palette; type a command (/undo, /redo, /todos, /logs, /compact, /context, /sidebar, /mcp, /rotate, /provider, /model, /thinking, /permissions) in the prompt to run it"
+                    "Help: Ctrl+P opens the command palette; type a command (/undo, /redo, /todos, /logs, /compact, /context, /sidebar, /mcp, /rotate, /provider, /model, /thinking, /sessions, /permissions) in the prompt to run it"
                         .to_string(),
                 )
                 .await;
@@ -1353,6 +1449,7 @@ impl TerminalApp {
             CommandAction::Model => self.open_model_picker().await,
             CommandAction::Thinking => self.open_reasoning_picker().await,
             CommandAction::Tier => self.open_tier_picker().await,
+            CommandAction::Sessions => self.open_sessions_picker().await,
             CommandAction::Mcp => self.status_bar.show_mcp(),
         }
     }
@@ -1365,7 +1462,7 @@ impl TerminalApp {
         let area = ratatui::layout::Rect::new(0, 0, width, height);
         let theme = self.theme_manager.current();
         self.layout = LayoutRects::with_sidebar(area, &theme, self.sidebar_open);
-        if self.layout.sidebar_toggle.is_none() {
+        if !self.layout.sidebar_available {
             self.sidebar_open = false;
         }
 
@@ -1382,8 +1479,11 @@ impl TerminalApp {
     fn toggle_theme(&mut self) {
         if let Ok(_new_variant) = self.theme_manager.toggle() {
             let theme = self.theme_manager.current();
+            self.header.set_theme(theme.clone());
             self.conversation.set_theme(theme.clone());
             self.todo_panel.set_theme(theme.clone());
+            self.fleet_view.set_theme(theme.clone());
+            self.config_modal.set_theme(theme.clone());
             self.status_bar.set_theme(theme.clone());
             self.log_tail.set_theme(theme.clone());
             self.approval_modal.set_theme(theme.clone());
@@ -1392,6 +1492,7 @@ impl TerminalApp {
             self.model_picker.set_theme(theme.clone());
             self.reasoning_picker.set_theme(theme.clone());
             self.tier_picker.set_theme(theme.clone());
+            self.sessions_picker.set_theme(theme.clone());
             self.input_composer.set_theme(theme.clone());
             self.welcome_screen.set_theme(theme.clone());
             self.layout = LayoutRects::with_sidebar(
@@ -1463,6 +1564,7 @@ impl TerminalApp {
     pub fn render_ui(
         frame: &mut ratatui::Frame,
         layout: &LayoutRects,
+        header: &mut components::Header,
         conversation: &mut ConversationPane,
         todo_panel: &mut TodoPanel,
         fleet_view: &mut FleetView,
@@ -1477,6 +1579,7 @@ impl TerminalApp {
         model_picker: &ModelPicker,
         reasoning_picker: &ReasoningPicker,
         tier_picker: &TierPicker,
+        sessions_picker: &SessionsPicker,
         theme: &Theme,
     ) {
         let area = frame.area();
@@ -1491,43 +1594,42 @@ impl TerminalApp {
         input_composer.set_max_width(layout.status_bar.width);
 
         // Always render main layout regions (input composer always visible)
-        if layout.has_right_rail() {
-            // Comfortable layout: header | conversation | right rail | input composer | status bar
-            Self::render_comfortable(
+        let sidebar = layout.sidebar_available.then_some(layout.has_right_rail());
+        header.render(layout.header, frame.buffer_mut(), sidebar);
+        let composer_height = layout.composer_height(input_composer.required_height());
+        conversation.render(
+            LayoutRects::above_composer(layout.conversation, composer_height),
+            frame.buffer_mut(),
+        );
+        if let Some(right_rail) = layout.right_rail {
+            Self::render_right_rail(
                 frame,
-                layout,
-                conversation,
+                LayoutRects::above_composer(right_rail, composer_height),
                 todo_panel,
                 fleet_view,
                 log_tail,
-                status_bar,
-                input_composer,
                 theme,
             );
-        } else {
-            // Minimum/narrow layout: conversation only above the composer.
-            Self::render_stacked(
-                frame,
-                layout,
-                conversation,
-                status_bar,
-                input_composer,
-                theme,
-            );
+        }
+        input_composer.render(layout.composer_area(composer_height), frame.buffer_mut());
+        status_bar.render(layout.status_bar, frame.buffer_mut());
+
+        let overlay_open = status_bar.is_popup_open()
+            || welcome_screen.is_visible()
+            || config_modal.is_visible()
+            || model_picker.is_visible()
+            || reasoning_picker.is_visible()
+            || tier_picker.is_visible()
+            || sessions_picker.is_visible()
+            || approval_modal.is_visible()
+            || question_card.is_visible()
+            || command_palette.is_visible();
+        if overlay_open {
+            components::overlay::dim_backdrop(frame.buffer_mut(), area, theme);
         }
 
         status_bar.render_mcp_popup(area, frame.buffer_mut());
         status_bar.render_context_popup(area, frame.buffer_mut());
-        if let Some(toggle) = layout.sidebar_toggle {
-            let composer_height = input_composer
-                .required_height()
-                .min(layout.conversation.height.saturating_sub(3));
-            let toggle = ratatui::layout::Rect {
-                height: toggle.height.saturating_sub(composer_height),
-                ..toggle
-            };
-            Self::render_sidebar_toggle(frame, toggle, layout.has_right_rail(), theme);
-        }
 
         // Render modal overlays on top
         if welcome_screen.is_visible() {
@@ -1547,6 +1649,9 @@ impl TerminalApp {
         if tier_picker.is_visible() {
             tier_picker.render(area, frame.buffer_mut());
         }
+        if sessions_picker.is_visible() {
+            sessions_picker.render(area, frame.buffer_mut());
+        }
 
         // Render approval modal overlay
         if approval_modal.is_visible() {
@@ -1564,171 +1669,27 @@ impl TerminalApp {
         }
     }
 
-    /// Render comfortable layout (3+ regions) with input composer.
-    #[allow(clippy::too_many_arguments)]
-    fn render_comfortable(
-        frame: &mut ratatui::Frame,
-        layout: &LayoutRects,
-        conversation: &mut ConversationPane,
-        todo_panel: &mut TodoPanel,
-        fleet_view: &mut FleetView,
-        log_tail: &mut LogTailPanel,
-        status_bar: &mut StatusBar,
-        input_composer: &mut InputComposer,
-        theme: &Theme,
-    ) {
-        // Header
-        Self::render_header(frame, layout.header, theme);
-
-        // The composer sits above the status bar; the panes end where it begins.
-        let composer_height = input_composer
-            .required_height()
-            .min(layout.conversation.height.saturating_sub(3));
-        let pane_height = |r: ratatui::layout::Rect| ratatui::layout::Rect {
-            height: r.height.saturating_sub(composer_height),
-            ..r
-        };
-
-        // Conversation (left)
-        conversation.render(pane_height(layout.conversation), frame.buffer_mut());
-
-        // Right rail (todo + fleet view + log tail)
-        if let Some(right_rail) = layout.right_rail {
-            Self::render_right_rail(
-                frame,
-                pane_height(right_rail),
-                todo_panel,
-                fleet_view,
-                log_tail,
-                theme,
-            );
-        }
-
-        // Input composer (above status bar)
-        let composer_area = ratatui::layout::Rect {
-            x: layout.status_bar.x,
-            y: layout.status_bar.y.saturating_sub(composer_height),
-            width: layout.status_bar.width,
-            height: composer_height,
-        };
-        input_composer.render(composer_area, frame.buffer_mut());
-
-        // Status bar (bottom)
-        status_bar.render(layout.status_bar, frame.buffer_mut());
-    }
-
-    /// Render single-column layout (minimum/narrow) with input composer.
-    fn render_stacked(
-        frame: &mut ratatui::Frame,
-        layout: &LayoutRects,
-        conversation: &mut ConversationPane,
-        status_bar: &mut StatusBar,
-        input_composer: &mut InputComposer,
-        theme: &Theme,
-    ) {
-        // Header
-        Self::render_header(frame, layout.header, theme);
-
-        // Calculate composer area (above status bar)
-        let composer_height = input_composer
-            .required_height()
-            .min(layout.conversation.height.saturating_sub(3));
-        let composer_area = ratatui::layout::Rect {
-            x: layout.status_bar.x,
-            y: layout.status_bar.y.saturating_sub(composer_height),
-            width: layout.status_bar.width,
-            height: composer_height,
-        };
-
-        // Conversation area (header to composer)
-        let conversation_area = ratatui::layout::Rect {
-            x: layout.conversation.x,
-            y: layout.conversation.y,
-            width: layout.conversation.width,
-            height: layout.conversation.height.saturating_sub(composer_height),
-        };
-        conversation.render(conversation_area, frame.buffer_mut());
-
-        // Input composer
-        input_composer.render(composer_area, frame.buffer_mut());
-
-        // Status bar (bottom)
-        status_bar.render(layout.status_bar, frame.buffer_mut());
-    }
-
-    /// Render header region.
-    fn render_header(frame: &mut ratatui::Frame, area: ratatui::layout::Rect, theme: &Theme) {
-        let line = ratatui::text::Line::from(vec![
-            ratatui::text::Span::styled(
-                " okeanos ∼ ",
-                theme.style(crate::ui::theme::SemanticRole::Tool),
-            ),
-            ratatui::text::Span::styled(
-                "│",
-                theme.style(crate::ui::theme::SemanticRole::CanvasBorder),
-            ),
-            ratatui::text::Span::styled(
-                " interactive ",
-                theme.style(crate::ui::theme::SemanticRole::System),
-            ),
-        ]);
-        let paragraph = ratatui::widgets::Paragraph::new(line)
-            .style(theme.style(crate::ui::theme::SemanticRole::CanvasBg));
-        ratatui::widgets::Widget::render(paragraph, area, frame.buffer_mut());
-    }
-
-    fn render_sidebar_toggle(
-        frame: &mut ratatui::Frame,
-        area: ratatui::layout::Rect,
-        open: bool,
-        theme: &Theme,
-    ) {
-        let label = if open { "‹" } else { "›" };
-        let height = area.height as usize;
-        let mut lines = Vec::new();
-        if height >= 9 {
-            lines.push(ratatui::text::Line::from(ratatui::text::Span::styled(
-                label,
-                theme.style(crate::ui::theme::SemanticRole::Tool),
-            )));
-            lines.extend("SIDEBAR".chars().map(|ch| {
-                ratatui::text::Line::from(ratatui::text::Span::styled(
-                    ch.to_string(),
-                    theme.style(crate::ui::theme::SemanticRole::CanvasMuted),
-                ))
-            }));
-        } else if height > 0 {
-            lines.push(ratatui::text::Line::from(ratatui::text::Span::styled(
-                label,
-                theme.style(crate::ui::theme::SemanticRole::Tool),
-            )));
-        }
-        let block = ratatui::widgets::Block::default()
-            .borders(ratatui::widgets::Borders::LEFT)
-            .border_style(theme.style(crate::ui::theme::SemanticRole::CanvasBorder))
-            .style(theme.style(crate::ui::theme::SemanticRole::CanvasBg));
-        ratatui::widgets::Widget::render(block, area, frame.buffer_mut());
-        let label_area = ratatui::layout::Rect {
-            y: area.y + area.height.saturating_sub(lines.len() as u16) / 2,
-            height: (lines.len() as u16).min(area.height),
-            ..area
-        };
-        let paragraph =
-            ratatui::widgets::Paragraph::new(lines).alignment(ratatui::layout::Alignment::Center);
-        ratatui::widgets::Widget::render(paragraph, label_area, frame.buffer_mut());
-    }
-
-    /// Render right rail.
+    /// Render the right rail: a faint divider, then the todo, agents and log sections.
     fn render_right_rail(
         frame: &mut ratatui::Frame,
         area: ratatui::layout::Rect,
         todo_panel: &mut TodoPanel,
         fleet_view: &mut FleetView,
         log_tail: &mut LogTailPanel,
-        _theme: &Theme,
+        theme: &Theme,
     ) {
-        // Panes are flush with each other and with the screen edges. A tall rail gives the
-        // logs the most room; a short one splits it evenly.
+        let buf = frame.buffer_mut();
+        buf.set_style(area, theme.style(crate::ui::theme::SemanticRole::CanvasBg));
+        let faint = theme.style(crate::ui::theme::SemanticRole::Faint);
+        for y in area.top()..area.bottom() {
+            buf.set_string(area.x, y, "│", faint);
+        }
+        let area = ratatui::layout::Rect {
+            x: area.x + 1,
+            width: area.width.saturating_sub(1),
+            ..area
+        };
+        // A tall rail gives the logs the most room; a short one splits it evenly.
         use ratatui::layout::Constraint::{Length, Min, Percentage};
         let constraints = if area.height >= 20 {
             [Percentage(30), Percentage(20), Min(4)]
@@ -1823,6 +1784,7 @@ mod tests {
         let mut composer = InputComposer::new(theme.clone());
         let mut welcome = WelcomeScreen::new(theme.clone(), "test".into());
         welcome.hide();
+        let mut header = components::Header::new(theme.clone());
         for (width, height, has_rail) in [
             (120, 40, true),
             (80, 24, false),
@@ -1839,6 +1801,7 @@ mod tests {
                     TerminalApp::render_ui(
                         frame,
                         &layout,
+                        &mut header,
                         &mut conversation,
                         &mut todos,
                         &mut fleet,
@@ -1853,6 +1816,7 @@ mod tests {
                         &ModelPicker::new(theme.clone()),
                         &ReasoningPicker::new(theme.clone()),
                         &TierPicker::new(theme.clone()),
+                        &SessionsPicker::new(theme.clone()),
                         &theme,
                     );
                 })
@@ -1861,23 +1825,29 @@ mod tests {
             let row_text = |y| (0..width).map(|x| buf[(x, y)].symbol()).collect::<String>();
             let text = (0..height).map(row_text).collect::<Vec<_>>().join("\n");
             assert_eq!(
-                text.contains("FleetView"),
+                text.contains("Agents"),
                 has_rail,
                 "{width}x{height}\n{text}"
             );
             assert_eq!(text.contains("Todos"), has_rail, "{text}");
             assert_eq!(text.contains("Logs"), has_rail, "{text}");
-            if let Some(toggle) = layout.sidebar_toggle {
-                let expected = if has_rail { "‹" } else { "›" };
-                assert!(text.contains(expected), "{width}x{height}\n{text}");
-                assert!(toggle.x < width);
+            if layout.sidebar_available {
+                let expected = if has_rail {
+                    "≡ sidebar ✓"
+                } else {
+                    "≡ sidebar"
+                };
+                assert!(row_text(0).contains(expected), "{width}x{height}\n{text}");
+                let chip = header.sidebar_chip();
+                assert!(chip.width > 0 && chip.right() <= width);
+            } else {
+                assert!(!row_text(0).contains("sidebar"), "{text}");
             }
+            assert!(!text.contains("Conversation"), "{text}");
             let composer_y = height - 1 - composer.required_height();
-            assert!(row_text(composer_y).contains("Input"), "{text}");
-            assert_eq!(
-                buf[(layout.conversation.right() - 1, composer_y - 1)].symbol(),
-                "┘"
-            );
+            assert_eq!(buf[(0, composer_y)].symbol(), "╭", "{text}");
+            assert_eq!(buf[(width - 1, height - 2)].symbol(), "╯", "{text}");
+            assert!(row_text(composer_y + 1).contains("› "), "{text}");
             if let Some(rail) = layout.right_rail {
                 assert_eq!(rail.x, layout.conversation.right());
                 assert!(rail.width <= 36);

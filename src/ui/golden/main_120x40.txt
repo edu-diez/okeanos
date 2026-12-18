@@ -1,0 +1,40 @@
+ ◆ okeanos                                                                                     interactive ●  ≡ sidebar
+
+  ▌ Where is the session log written?
+
+  ● Let me check the session module.
+    │ ▶ ✓ read src/session.rs · 12ms
+▎   Session log
+
+    Each event is appended as one JSONL line:
+
+    • Message and ToolCall events
+    • todo and plan state
+
+                                                                                                                 rust
+      session.append(&event)?;
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+╭ okeanos · ⎇ main ────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ ›  Describe what you want to do…                                                                                     │
+╰──────────────────────────────────────────────── Enter: send · Shift+Enter: newline · Ctrl+P: commands · Ctrl+Q: exit ╯
+ demo-model    tier mid    ~18.4K (14%) ▰▱▱▱▱   ~$0.01

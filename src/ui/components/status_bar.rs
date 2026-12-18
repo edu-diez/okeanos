@@ -3,6 +3,7 @@
 //! One row: model, current context estimate, cost, retries, MCP chip and non-default permissions.
 
 use super::model_picker::ModelSource;
+use super::overlay::{self, Tone};
 use crate::context::ContextBreakdown;
 use crate::events::Status;
 use crate::ui::theme::{SemanticRole, Theme};
@@ -11,14 +12,19 @@ use ratatui::{
     layout::{Alignment, Rect as RRect},
     style::Style,
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Paragraph, Widget},
+    widgets::{Paragraph, Widget},
 };
 use std::sync::Arc;
 use std::time::Instant;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
-/// Below this width the MCP chip drops its tool count.
+/// Below this width the MCP chip drops its tool count and the context meter is hidden.
 const NARROW: u16 = 100;
+/// Left padding before the first segment.
+const PAD: &str = " ";
+/// Gap between segments.
+const SEP: &str = "   ";
+const METER_CELLS: usize = 5;
 
 /// Status bar component.
 #[derive(Debug)]
@@ -193,7 +199,10 @@ impl StatusBar {
             x = x.saturating_add(span.width() as u16);
         }
         Paragraph::new(line)
-            .style(self.theme.style(SemanticRole::CanvasBg))
+            .style(
+                self.theme
+                    .style_bg(SemanticRole::CanvasFg, SemanticRole::CanvasBg),
+            )
             .alignment(Alignment::Left)
             .render(area, buf);
     }
@@ -202,37 +211,54 @@ impl StatusBar {
     /// shown: they are in the `status` event for headless/RPC consumers.
     fn build_line(&self, status: &Status) -> Line<'static> {
         let muted = self.theme.style(SemanticRole::CanvasMuted);
-        let context = match status.context {
-            Some(context) if context.cap_tokens > 0 => format!(
-                "~{} ({:.0}%)",
-                Self::compact_tokens(context.used_tokens),
-                context.used_tokens as f64 * 100.0 / context.cap_tokens as f64
+        let percent = status
+            .context
+            .filter(|context| context.cap_tokens > 0)
+            .map(|context| context.used_tokens as f64 * 100.0 / context.cap_tokens as f64);
+        let context = match (status.context, percent) {
+            (Some(context), Some(percent)) => format!(
+                "~{} ({percent:.0}%)",
+                Self::compact_tokens(context.used_tokens)
             ),
             _ => "context unavailable".to_string(),
         };
         let mut tail = vec![
-            Span::raw("  "),
+            Span::raw(SEP),
             Span::styled(context, self.theme.style(SemanticRole::CanvasFg)),
-            Span::raw("  "),
+        ];
+        let meter_start = tail.len();
+        if let Some(percent) = percent.filter(|_| self.width >= NARROW) {
+            tail.extend(self.meter_spans(percent));
+        }
+        let meter_end = tail.len();
+        tail.extend([
+            Span::raw(SEP),
             Span::styled(
                 format!("~${:.2}", status.cost_usd),
                 self.cost_style(status.cost_usd),
             ),
-        ];
-        let retry_start = tail.len();
+        ]);
+        let mut retry_start = tail.len();
         if status.retries > 0 {
             tail.extend([
-                Span::raw("  "),
+                Span::raw(SEP),
                 Span::styled("retries: ", muted),
                 Span::styled(status.retries.to_string(), self.retry_style(status.retries)),
             ]);
         }
-        let retry_end = tail.len();
-        tail.extend(self.mcp_spans(status, self.width >= NARROW, "  "));
+        let mut retry_end = tail.len();
+        tail.extend(self.mcp_spans(status, self.width >= NARROW, SEP));
         if let Some(permission) = self.permission_span() {
-            tail.extend([Span::raw("  "), permission]);
+            tail.extend([Span::raw(SEP), permission]);
         }
-        if tail.iter().map(Span::width).sum::<usize>() + 8 > self.width as usize {
+        let crowded =
+            |tail: &[Span]| tail.iter().map(Span::width).sum::<usize>() + 10 > self.width as usize;
+        if crowded(&tail) && meter_end > meter_start {
+            tail.drain(meter_start..meter_end);
+            retry_start -= meter_end - meter_start;
+            retry_end -= meter_end - meter_start;
+        }
+        if crowded(&tail) {
             tail.drain(retry_start..retry_end);
         }
         let model = self
@@ -247,26 +273,56 @@ impl StatusBar {
             .unwrap_or_default();
         let mut tier = status
             .tier
-            .map(|tier| format!("  tier: {tier}"))
+            .map(|tier| format!(" tier {tier} "))
             .unwrap_or_default();
-        let mut budget = (self.width as usize).saturating_sub(tail.iter().map(Span::width).sum());
-        if tier.width() >= budget {
+        let mut budget = (self.width as usize)
+            .saturating_sub(PAD.width() + tail.iter().map(Span::width).sum::<usize>());
+        if tier.width() + SEP.width() >= budget {
             tier.clear();
         }
-        budget = budget.saturating_sub(tier.width());
+        if !tier.is_empty() {
+            budget = budget.saturating_sub(tier.width() + SEP.width());
+        }
         if reasoning.width() >= budget {
             reasoning.clear();
         }
-        let mut spans = vec![Span::styled(
-            Self::ellipsize(model, budget.saturating_sub(reasoning.width())),
-            self.theme.style(SemanticRole::Tool),
-        )];
+        let mut spans = vec![
+            Span::raw(PAD),
+            Span::styled(
+                Self::ellipsize(model, budget.saturating_sub(reasoning.width())),
+                self.theme.style(SemanticRole::Accent),
+            ),
+        ];
         spans.push(Span::styled(reasoning, muted));
         if !tier.is_empty() {
-            spans.push(Span::styled(tier, muted));
+            spans.push(Span::raw(SEP));
+            spans.push(Span::styled(
+                tier,
+                self.theme
+                    .style_bg(SemanticRole::CanvasMuted, SemanticRole::Surface),
+            ));
         }
         spans.extend(tail);
         Line::from(spans)
+    }
+
+    /// The five-cell context meter, one cell per 20%, warn from 85% and error from 95%.
+    fn meter_spans(&self, percent: f64) -> [Span<'static>; 2] {
+        let filled = ((percent / 20.0).ceil() as usize).min(METER_CELLS);
+        let role = if percent >= 95.0 {
+            SemanticRole::Error
+        } else if percent >= 85.0 {
+            SemanticRole::Warn
+        } else {
+            SemanticRole::Accent
+        };
+        [
+            Span::styled(format!(" {}", "▰".repeat(filled)), self.theme.style(role)),
+            Span::styled(
+                "▱".repeat(METER_CELLS - filled),
+                self.theme.style(SemanticRole::Faint),
+            ),
+        ]
     }
 
     /// MCP availability chip (empty when no MCP servers); glyph + count so it never relies on color alone.
@@ -479,20 +535,21 @@ impl StatusBar {
             height,
         );
         self.mcp_panel = panel;
-        Clear.render(panel, buf);
-        let block = Block::default()
-            .title(" Enabled MCP servers ")
-            .title_style(self.theme.title_style())
-            .borders(Borders::ALL)
-            .border_style(self.theme.style(SemanticRole::Tool))
-            .style(
-                self.theme
-                    .style_bg(SemanticRole::CanvasFg, SemanticRole::CanvasBg),
-            );
-        let inner = block.inner(panel);
-        block.render(panel, buf);
-        self.mcp_visible_rows = inner.height.saturating_sub(1) as usize;
+        self.mcp_visible_rows = panel.height.saturating_sub(overlay::chrome_height()) as usize;
         self.scroll_mcp(0);
+        let total = self.mcp_servers().len();
+        let hint = format!(
+            "{}/{total} · ↑/↓ scroll · Esc close",
+            if total == 0 { 0 } else { self.mcp_scroll + 1 }
+        );
+        let inner = overlay::modal_frame(
+            buf,
+            panel,
+            "Enabled MCP servers",
+            Some(&hint),
+            Tone::Normal,
+            &self.theme,
+        );
         let servers = self.mcp_servers();
         let mut lines: Vec<Line<'static>> = servers
             .iter()
@@ -531,29 +588,7 @@ impl StatusBar {
                 "No enabled MCP servers."
             }));
         }
-        let content = RRect::new(
-            inner.x,
-            inner.y,
-            inner.width,
-            inner.height.saturating_sub(1),
-        );
-        Paragraph::new(lines).render(content, buf);
-        if inner.height > 0 {
-            let hint = format!(
-                "{}/{} · ↑/↓ scroll · Esc close",
-                if servers.is_empty() {
-                    0
-                } else {
-                    self.mcp_scroll + 1
-                },
-                servers.len()
-            );
-            Paragraph::new(Span::styled(
-                hint,
-                self.theme.style(SemanticRole::CanvasMuted),
-            ))
-            .render(RRect::new(inner.x, inner.bottom() - 1, inner.width, 1), buf);
-        }
+        Paragraph::new(lines).render(inner, buf);
     }
 
     pub fn render_context_popup(&mut self, area: RRect, buf: &mut Buffer) {
@@ -573,20 +608,21 @@ impl StatusBar {
             height,
         );
         self.context_panel = panel;
-        Clear.render(panel, buf);
-        let block = Block::default()
-            .title(" Context breakdown ")
-            .title_style(self.theme.title_style())
-            .borders(Borders::ALL)
-            .border_style(self.theme.style(SemanticRole::Tool))
-            .style(
-                self.theme
-                    .style_bg(SemanticRole::CanvasFg, SemanticRole::CanvasBg),
-            );
-        let inner = block.inner(panel);
-        block.render(panel, buf);
-        self.context_visible_rows = inner.height.saturating_sub(1) as usize;
+        self.context_visible_rows = panel.height.saturating_sub(overlay::chrome_height()) as usize;
         self.scroll_popup(0);
+        let hint = format!(
+            "{}/{} · ↑/↓ scroll · Esc close",
+            self.context_scroll + 1,
+            self.context_lines.len()
+        );
+        let inner = overlay::modal_frame(
+            buf,
+            panel,
+            "Context breakdown",
+            Some(&hint),
+            Tone::Normal,
+            &self.theme,
+        );
         let lines = self
             .context_lines
             .iter()
@@ -604,25 +640,7 @@ impl StatusBar {
                 ))
             })
             .collect::<Vec<_>>();
-        let content = RRect::new(
-            inner.x,
-            inner.y,
-            inner.width,
-            inner.height.saturating_sub(1),
-        );
-        Paragraph::new(lines).render(content, buf);
-        if inner.height > 0 {
-            let hint = format!(
-                "{}/{} · ↑/↓ scroll · Esc close",
-                self.context_scroll + 1,
-                self.context_lines.len()
-            );
-            Paragraph::new(Span::styled(
-                hint,
-                self.theme.style(SemanticRole::CanvasMuted),
-            ))
-            .render(RRect::new(inner.x, inner.bottom() - 1, inner.width, 1), buf);
-        }
+        Paragraph::new(lines).render(inner, buf);
     }
 
     /// Cost color style based on amount.
@@ -720,11 +738,42 @@ mod tests {
     fn line_has_no_elapsed_or_mode_and_shows_retries_only_when_any() {
         let bar = StatusBar::default();
         let mut s = status();
-        assert_eq!(text(&bar.build_line(&s)), "m  ~159.7K (16%)  ~$0.00");
+        assert_eq!(text(&bar.build_line(&s)), " m   ~159.7K (16%)   ~$0.00");
         s.cost_usd = 1.236;
-        assert_eq!(text(&bar.build_line(&s)), "m  ~159.7K (16%)  ~$1.24");
+        assert_eq!(text(&bar.build_line(&s)), " m   ~159.7K (16%)   ~$1.24");
         s.retries = 2;
-        assert!(text(&bar.build_line(&s)).ends_with("  retries: 2"));
+        assert!(text(&bar.build_line(&s)).ends_with("   retries: 2"));
+    }
+
+    #[test]
+    fn context_meter_shows_at_wide_widths_and_escalates() {
+        let mut bar = StatusBar::default();
+        bar.set_width(120);
+        let mut s = status();
+        assert!(text(&bar.build_line(&s)).contains("~159.7K (16%) ▰▱▱▱▱   ~$0.00"));
+        let meter_role = |bar: &StatusBar, s: &Status| {
+            let line = bar.build_line(s);
+            let span = line
+                .spans
+                .iter()
+                .find(|span| span.content.contains('▰'))
+                .unwrap()
+                .clone();
+            span.style.fg
+        };
+        s.context.as_mut().unwrap().used_tokens = 900_000;
+        assert_eq!(
+            meter_role(&bar, &s),
+            Some(bar.theme.color(SemanticRole::Warn))
+        );
+        s.context.as_mut().unwrap().used_tokens = 960_000;
+        assert_eq!(
+            meter_role(&bar, &s),
+            Some(bar.theme.color(SemanticRole::Error))
+        );
+        assert!(text(&bar.build_line(&s)).contains("▰▰▰▰▰"));
+        bar.set_width(99);
+        assert!(!text(&bar.build_line(&s)).contains('▰'));
     }
 
     #[test]
@@ -736,7 +785,7 @@ mod tests {
             s.tier = Some(crate::model::ModelTier::Small);
             s.tier_source = Some(crate::events::ModelTierSource::Classifier);
             let line = text(&bar.build_line(&s));
-            assert!(line.contains("tier: small"));
+            assert!(line.contains("    tier small    ~"), "{line}");
             assert!(
                 UnicodeWidthStr::width(line.as_str()) <= width as usize,
                 "status overflows at width {width}: {line}"
@@ -766,7 +815,7 @@ mod tests {
         s.cache_read_tokens = 3;
         s.tokens_in = 12_000_000;
         s.tokens_out = 1_000_000;
-        assert_eq!(text(&bar.build_line(&s)), "m  ~159.7K (16%)  ~$0.00");
+        assert_eq!(text(&bar.build_line(&s)), " m   ~159.7K (16%)   ~$0.00");
         s.context.as_mut().unwrap().used_tokens = 25_100;
         assert!(text(&bar.build_line(&s)).contains("~25.1K (3%)"));
         s.context = None;
@@ -796,7 +845,7 @@ mod tests {
         let mut s = status();
         s.model = "opaque-id".into();
         bar.update(s.clone());
-        assert!(text(&bar.build_line(&s)).starts_with("opaque-id "));
+        assert!(text(&bar.build_line(&s)).starts_with(" opaque-id "));
         for (url, name) in urls.iter().zip(["Wrong Provider", "Friendly Model"]) {
             write_cached_listing(
                 url,
@@ -814,17 +863,17 @@ mod tests {
             let mut buf = Buffer::empty(area);
             bar.render(area, &mut buf);
             let rendered: String = buf.content().iter().map(|cell| cell.symbol()).collect();
-            assert!(rendered.starts_with("Friendly Model "));
+            assert!(rendered.starts_with(" Friendly Model "));
             assert!(!rendered.contains("Wrong Provider"));
         }
         assert_eq!(bar.status.as_ref().unwrap().model, "opaque-id");
         bar.set_current_model("opaque-id");
         bar.update(s.clone());
-        assert!(text(&bar.build_line(&s)).starts_with("Wrong Provider "));
+        assert!(text(&bar.build_line(&s)).starts_with(" Wrong Provider "));
         s.model = "unknown".into();
         bar.set_current_model("unknown");
         bar.update(s.clone());
-        assert!(text(&bar.build_line(&s)).starts_with("unknown "));
+        assert!(text(&bar.build_line(&s)).starts_with(" unknown "));
         for url in urls {
             std::fs::remove_file(listing_cache_file_path(&url).unwrap()).unwrap();
         }
@@ -837,10 +886,11 @@ mod tests {
         s.reasoning = Some("xhigh".into());
         for width in [80, 120] {
             bar.set_width(width);
-            assert!(text(&bar.build_line(&s)).starts_with("m (xhigh)  ~159.7K (16%)"));
+            assert!(text(&bar.build_line(&s)).starts_with(" m (xhigh)   ~159.7K (16%)"));
         }
         s.reasoning = None;
-        assert_eq!(text(&bar.build_line(&s)), "m  ~159.7K (16%)  ~$0.00");
+        bar.set_width(80);
+        assert_eq!(text(&bar.build_line(&s)), " m   ~159.7K (16%)   ~$0.00");
     }
 
     #[test]
@@ -926,8 +976,8 @@ mod tests {
                 bar.render(RRect::new(0, height - 1, width, 1), &mut buf);
                 let line = bar.build_line(bar.status.as_ref().unwrap());
                 assert!(line.width() <= width as usize, "{}", text(&line));
-                assert!(text(&line).contains("  ~159.7K (16%)"));
-                assert!(text(&line).contains("  ~$0.00  mcp:"));
+                assert!(text(&line).contains("   ~159.7K (16%)"));
+                assert!(text(&line).contains("   ~$0.00   mcp:"));
                 let hit = bar.mcp_hit;
                 assert!(hit.width > 0);
                 assert_eq!(buf[(hit.x, hit.y)].symbol(), "m");

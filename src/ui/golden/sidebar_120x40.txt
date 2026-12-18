@@ -1,0 +1,40 @@
+ ◆ okeanos                                                                                   interactive ●  ≡ sidebar ✓
+                                                                                          │ Todos ─────────────────────
+  ▌ Where is the session log written?                                                     │ ▸ [x] Read the session mod…
+                                                                                          │   [ ] Explain the JSONL fo…
+  ● Let me check the session module.                                                      │   [ ] Check --resume
+    │ ▶ ✓ read src/session.rs · 12ms                                                      │
+▎   Session log                                                                           │
+                                                                                          │
+    Each event is appended as one JSONL line:                                             │
+                                                                                          │
+    • Message and ToolCall events                                                         │
+    • todo and plan state                                                                 │
+                                                                                          │ Agents ────────────────────
+                                                                                   rust   │ No active sub-agents
+      session.append(&event)?;                                                            │
+                                                                                          │
+                                                                                          │
+                                                                                          │
+                                                                                          │
+                                                                                          │ Logs [All] ────────────────
+                                                                                          │   ℹ 09:41:00 session
+                                                                                          │              started
+                                                                                          │   · 09:41:01 loaded
+                                                                                          │              AGENTS.md
+                                                                                          │ ▸ ⚠ 09:41:02 pricing
+                                                                                          │              unknown; cost
+                                                                                          │              shown as $0
+                                                                                          │
+                                                                                          │
+                                                                                          │
+                                                                                          │
+                                                                                          │
+                                                                                          │
+                                                                                          │
+                                                                                          │
+                                                                                          │
+╭ okeanos · ⎇ main ────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│ ›  Describe what you want to do…                                                                                     │
+╰──────────────────────────────────────────────── Enter: send · Shift+Enter: newline · Ctrl+P: commands · Ctrl+Q: exit ╯
+ demo-model    tier mid    ~18.4K (14%) ▰▱▱▱▱   ~$0.01

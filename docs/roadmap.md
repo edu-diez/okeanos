@@ -2,7 +2,7 @@
 
 Where okeanos is, how work is organized, and what is next. For the full release history see [CHANGELOG.md](../CHANGELOG.md); for requirements see [design/product-spec.md](design/product-spec.md).
 
-**Current version:** `0.50.0` (pre-1.0: any minor release may contain breaking changes).
+**Current version:** `0.51.0` (pre-1.0: any minor release may contain breaking changes).
 
 ## How we work
 
@@ -78,11 +78,16 @@ Where okeanos is, how work is organized, and what is next. For the full release 
 | 0.46.0 | — | TUI readability, responsive layout, and provider setup improvements; clearer `run` argument guidance |
 | 0.48.0 | M55 | Proactive clarification: model detects ambiguity and uses `ask` tool before acting (system prompt guidance, ambiguity heuristics, calibration to avoid over-asking, integration tests) |
 | 0.49.0 | M56 | Data-driven model tiers from coding benchmarks; frontier output budget and prompt; mid prompt tightened; refused calls not re-asked; `--root` working directory and shell-redirect checks; RPC/ACP exit fixes; frontier eval suite |
+| 0.51.0 | M57 | Minimal TUI revamp: ocean-accent palette with surface/selection/faint tokens, frameless panes, role glyphs and tinted user blocks, rounded composer with hints in its bottom border and the project folder and git branch in its top border, header with connection dot and sidebar chip, segmented status bar with a context meter, one shared overlay frame with a dimmed backdrop and selection style, golden-frame snapshots |
 | 0.50.0 | — | Dependency cleanup: unused and C crates removed (gix, zstd), gzip session segments, reqwest 0.13 on the OS certificate verifier, ratatui 0.30, chrono replaced by jiff, cargo-deny in CI; session rotation no longer overwrites segments and compression runs |
 
 ## Next
 
 The conversation-pane milestones (M40, M41, M42, M43) have all shipped, and so have M44–M50. The pane now renders user and assistant messages, thinking, diffs, notices, questions, queued prompts, tool calls and results. Other work starts from the ideas further down or from a fresh roadmap entry, following the usual rules: update `tui-design.md` (and `product-spec.md` with new `FR-*`, each mapped to a test) in the same change, keep headless/RPC event parity (tui-design §7), and finish with `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings` and `cargo test`. Visual changes need design review (AGENTS.md).
+
+### Shipped: minimal TUI revamp (M57 in 0.51.0)
+
+UI: [tui-design §1–§5, §8](design/tui-design.md). The TUI moves from framed, titled panes to a minimal layout: panes have no frames, roles are told apart by glyphs and tinted surfaces instead of `[user]`/`[assistant]` labels, and only interactive surfaces (the composer and overlays) are framed, in the theme's frame style (rounded by default). Every overlay, picker and status-bar popup now shares one frame, backdrop dimming and selected-row style (`src/ui/components/overlay.rs`), replacing per-component copies. No event, keybinding or behavior changed; headless/RPC parity (§7) is untouched. The text of the main screen, sidebar, approval, palette, question card and welcome overlays is pinned by golden files at 80×24 and 120×40 in both themes.
 
 ### Shipped: smaller ReAct change contexts (M51 in 0.43.2)
 
