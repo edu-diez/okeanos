@@ -543,7 +543,7 @@ pub struct UiSection {
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct SnapshotsSection {
-    /// Enable git snapshots (default: false - opt-in)
+    /// Enable git snapshots (default: auto-detect .git directory)
     pub enabled: Option<bool>,
 }
 

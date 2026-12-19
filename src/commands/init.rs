@@ -160,10 +160,10 @@ allow_list = ["todo", "read", "grep"]
 # Thinking blocks above assistant text: "collapsed" (default), "expanded" or "hidden"
 # show_thinking = "collapsed"
 
-# Snapshots configuration (opt-in)
+# Snapshots configuration (auto-enabled when .git directory exists)
 # [snapshots]
-# Enable git snapshots for undo/redo (default: false)
-# enabled = false
+# Enable git snapshots for undo/redo (default: auto-detect .git directory)
+# enabled = true
 
 # Stop-time checks (opt-in; commands use the normal `run` permissions/sandbox)
 # [[checks]]

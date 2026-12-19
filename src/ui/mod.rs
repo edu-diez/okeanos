@@ -137,6 +137,7 @@ impl TerminalApp {
         session_manager: Option<
             std::sync::Arc<tokio::sync::Mutex<crate::session::log::SessionManager>>,
         >,
+        snapshots_enabled: bool,
         #[cfg(feature = "markdown")] render_mode: crate::ui::components::markdown::RenderMode,
     ) -> Result<Self> {
         let theme_manager = ThemeManager::new(theme_variant)?;
@@ -198,7 +199,7 @@ impl TerminalApp {
         let status_bar = StatusBar::new(theme.clone());
         let log_tail = LogTailPanel::new(theme.clone());
         let approval_modal = ApprovalModal::new(theme.clone());
-        let command_palette = CommandPalette::new(theme.clone());
+        let command_palette = CommandPalette::new(theme.clone(), snapshots_enabled);
         let input_composer = InputComposer::new(theme.clone());
         let welcome_screen =
             WelcomeScreen::new(theme.clone(), env!("CARGO_PKG_VERSION").to_string());
@@ -1809,7 +1810,7 @@ mod tests {
                         &mut logs,
                         &ApprovalModal::new(theme.clone()),
                         &QuestionCard::new(theme.clone()),
-                        &CommandPalette::new(theme.clone()),
+                        &CommandPalette::new(theme.clone(), true),
                         &mut composer,
                         &welcome,
                         &ConfigModal::new(theme.clone()),

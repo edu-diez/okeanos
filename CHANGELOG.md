@@ -7,6 +7,7 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 ## [Unreleased]
 
 ### Changed
+- **Git snapshots auto-enabled in git repos**: Snapshots (for `/undo` and `/redo`) are now automatically enabled when the project root contains a `.git` directory. They can still be explicitly controlled via `[snapshots] enabled = true/false` in config or the `--snapshots` CLI flag. When snapshots are disabled, `/undo` and `/redo` no longer appear in the command palette.
 - The model asks before it guesses on an ambiguous request: the mid and frontier prompts, the `ask` tool description and plan mode now say to call `ask` when a request has several valid product or design interpretations, before it creates todos or edits files, and to use `ask` instead of listing options in plain text.
 - The `ask` tool offers "Other…" by default, even when `options` are given. Set `allow_free_text: false` to accept only the listed options.
 - Question-card option descriptions wrap under the label instead of being cut with `…`.

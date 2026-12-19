@@ -80,7 +80,7 @@ impl Scene {
             composer,
             approval: ApprovalModal::new(theme.clone()),
             question: QuestionCard::new(theme.clone()),
-            palette: CommandPalette::new(theme.clone()),
+            palette: CommandPalette::new(theme.clone(), true),
             welcome: WelcomeScreen::new(theme.clone(), "0.0.0".into()),
             theme,
         };

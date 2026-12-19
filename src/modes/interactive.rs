@@ -127,13 +127,14 @@ pub(crate) async fn run_interactive_tui(
         );
     }
 
-    // Create snapshot store for git snapshots (only if enabled via config or CLI)
+    // Create snapshot store for git snapshots (enabled via config, CLI, or auto-detected .git dir)
     let snapshots_enabled = config
         .snapshots
         .as_ref()
         .and_then(|s| s.enabled)
         .unwrap_or(false)
-        || cli.snapshots;
+        || cli.snapshots
+        || project_root.join(".git").exists();
 
     let snapshot_store = if snapshots_enabled {
         Some(SnapshotStore::new(&project_root).context("failed to create snapshot store")?)
@@ -230,12 +231,21 @@ pub(crate) async fn run_interactive_tui(
         .unwrap_or(RenderMode::Auto);
 
     #[cfg(feature = "markdown")]
-    let mut tui_app = TerminalApp::new(theme_variant, Some(session_manager.clone()), render_mode)
-        .context("failed to create TUI app")?;
+    let mut tui_app = TerminalApp::new(
+        theme_variant,
+        Some(session_manager.clone()),
+        snapshots_enabled,
+        render_mode,
+    )
+    .context("failed to create TUI app")?;
 
     #[cfg(not(feature = "markdown"))]
-    let mut tui_app = TerminalApp::new(theme_variant, Some(session_manager.clone()))
-        .context("failed to create TUI app")?;
+    let mut tui_app = TerminalApp::new(
+        theme_variant,
+        Some(session_manager.clone()),
+        snapshots_enabled,
+    )
+    .context("failed to create TUI app")?;
 
     // Set provider/model configuration status for welcome screen
     let show_thinking = config
