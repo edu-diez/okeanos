@@ -6,7 +6,7 @@ Related: [product-spec.md](product-spec.md), [../architecture.md](../architectur
 
 ## Summary
 
-okeanos is a single static Rust binary that turns an LLM into an autonomous coding agent (ReAct loop, tool calls, approval policies, todo tool, headless/RPC mode, JSONL session log, git snapshots). The primary interface is a terminal TUI; headless/RPC mode emits the same state as JSON. This document defines the visual design so the TUI can be built and extended without visual rework.
+okeanos is a single static Rust binary that turns an LLM into an autonomous coding agent (ReAct loop, tool calls, approval policies, todo tool, headless/RPC mode, JSONL session log, git snapshots). Git snapshots are auto-enabled when the project root contains a `.git` directory (configurable via `[snapshots] enabled` or `--snapshots`); when disabled, `/undo` and `/redo` are hidden from the command palette. The primary interface is a terminal TUI; headless/RPC mode emits the same state as JSON. This document defines the visual design so the TUI can be built and extended without visual rework.
 
 ## 1. Art direction principles
 
@@ -123,7 +123,7 @@ Grid unit: 1 terminal character cell. The sidebar is collapsed by default and op
 - **Input composer** (1+ rows, above status bar): multi-line text area for user prompts; **always rendered in layout**; stays editable during an in-flight turn (prompts are queued, §5.9). Key hints, placeholder and slash commands: see §5.9.
 - **Modal layer** (overlay): approval/confirm, question card, command palette, welcome screen, configuration modal, pickers and the status-bar popups. Every overlay shares one frame (`overlay::modal_frame`): a rounded `border` frame (warn for the approval modal) on the `surface` fill, the title at the top left in the foreground color, the key hint right-aligned in the bottom border in muted text, and content padded one row and two columns inside. While an overlay is open, everything behind it is dimmed (re-tinted to muted on `bg`, modifiers removed) rather than cleared, so the conversation stays visible but recedes. Every list inside an overlay or the sidebar marks its selected row the same way (`overlay::selected_row`): a full-width `selection` background, an accent `▸` marker and foreground text; other rows are indented two cells so text never shifts.
 - **Welcome overlay** (centered modal): shown on first run when no config; offers "Configure provider" and "Dismiss" actions; dims background; input composer stays visible underneath.
-- **Command palette** (overlay): center-bottom, searchable command list (`/undo`, `/redo`, `/help`, `/sidebar`, …).
+- **Command palette** (overlay): center-bottom, searchable command list (`/undo`, `/redo`, `/help`, `/sidebar`, …). `/undo` and `/redo` only appear when git snapshots are enabled (auto-enabled in git repos, or via `[snapshots] enabled = true` / `--snapshots`).
 
 Responsive behavior: on resize, regions reflow immediately; modal overlays re-center; conversation scroll position is preserved. Hidden panels keep receiving events but have no mouse hit regions. The status bar drops the context meter first and retry text next, before clipping context, cost, the MCP chip or non-default permission warnings; an oversized reasoning suffix is also omitted when necessary. The full values remain in the status event.
 
