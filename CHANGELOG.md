@@ -9,6 +9,7 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 ### Changed
 - The model asks before it guesses on an ambiguous request: the mid and frontier prompts, the `ask` tool description and plan mode now say to call `ask` when a request has several valid product or design interpretations, before it creates todos or edits files, and to use `ask` instead of listing options in plain text.
 - The `ask` tool offers "Other…" by default, even when `options` are given. Set `allow_free_text: false` to accept only the listed options.
+- Question-card option descriptions wrap under the label instead of being cut with `…`.
 
 ## [0.51.0]
 
