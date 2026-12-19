@@ -43,7 +43,8 @@ const GOAL_REMINDER_GAP: usize = 8;
 
 /// Appended to the system prompt while the permission mode is plan.
 const PLAN_MODE_NOTE: &str = "\n\nPLAN MODE ACTIVE: you cannot modify files. Investigate with \
-read-only tools (delegate broad searches to the `explore` agent), then call `exit_plan` with \
+read-only tools (delegate broad searches to the `explore` agent), clarify any ambiguous \
+requirements with `ask` (prefer `ask` over listing options in prose), then call `exit_plan` with \
 a concrete step-by-step plan. Do not start implementing until it is approved.";
 
 impl<M: Model + 'static> ReactLoop<M> {

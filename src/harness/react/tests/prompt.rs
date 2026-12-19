@@ -273,3 +273,37 @@ fn the_goal_reminder_carries_the_original_request_and_the_steering() {
     let reminder = goal_reminder(&msgs).expect("reminder");
     assert!(reminder.contains("build the api") && reminder.contains("use sqlite"));
 }
+
+#[test]
+fn mid_and_frontier_prompts_instruct_asking_before_acting_and_over_prose() {
+    use crate::model::model_trait::system_prompt_template;
+
+    for tier in [ModelTier::Mid, ModelTier::Frontier] {
+        let prompt = system_prompt_template(tier);
+        assert!(
+            prompt.contains("before creating todos or editing files"),
+            "{tier:?} prompt should instruct asking before creating todos or editing files"
+        );
+        assert!(
+            prompt.contains("Always use `ask` rather than listing numbered options in plain text"),
+            "{tier:?} prompt should instruct using ask over prose option lists"
+        );
+        assert!(
+            !prompt.contains("don't ask again for this session"),
+            "{tier:?} prompt should not mention unsupported 'don't ask again' option"
+        );
+    }
+}
+
+#[test]
+fn plan_mode_note_instructs_using_ask_for_ambiguous_requirements() {
+    let loop_ = make_loop(MockModel::frontier("frontier"), ToolRegistry::new());
+    loop_
+        .policy
+        .mode_handle()
+        .set(crate::harness::policy::PermissionMode::Plan);
+    let request = loop_.build_model_messages();
+    let system = &request[0].content;
+    assert!(system.contains("PLAN MODE ACTIVE"));
+    assert!(system.contains("clarify any ambiguous requirements with `ask`"));
+}

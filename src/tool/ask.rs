@@ -22,7 +22,7 @@ pub struct AskArgs {
     pub question: String,
     #[serde(default)]
     pub options: Vec<AskOption>,
-    /// Defaults to true when there are no options, false otherwise.
+    /// Defaults to true so the user can always provide a custom answer ("Other…").
     #[serde(default)]
     pub allow_free_text: Option<bool>,
 }
@@ -64,7 +64,7 @@ impl AskArgs {
                 .filter(|d| !d.is_empty());
             options.push(QuestionOption { label, description });
         }
-        let allow_free_text = self.allow_free_text.unwrap_or(options.is_empty());
+        let allow_free_text = self.allow_free_text.unwrap_or(true);
         if options.is_empty() && !allow_free_text {
             return Err(
                 "a question without options needs `allow_free_text` (or give `options`)"
@@ -167,13 +167,12 @@ impl Tool for AskTool {
         ToolSpec::new(
             ASK_TOOL,
             format!(
-                "Ask the user a question when you are blocked on a decision only they can make \
-                 (a requirement, a preference, a choice between valid approaches) and a wrong \
-                 guess would be costly. Do not ask what you can find out with the other tools, \
-                 and do not ask for permission. Offer {MIN_OPTIONS}-{MAX_OPTIONS} `options` when \
-                 the choices are known, or omit them for an open question. It pauses until the \
-                 user answers; the result says whether they answered, dismissed it, or nobody \
-                 was available (then continue on your best assumption)."
+                "Ask the user when a request is ambiguous or has multiple valid product/design \
+                 interpretations not answered by the codebase. Always use this tool instead of \
+                 listing options in plain text, and ask before creating todos or editing files. \
+                 Do not ask what other tools can find or ask for permission. Offer \
+                 {MIN_OPTIONS}-{MAX_OPTIONS} `options` when choices are known (UI adds \"Other…\" \
+                 by default), or omit `options` for an open question. Pauses until answered."
             ),
             json!({
                 "type": "object",
@@ -194,8 +193,8 @@ impl Tool for AskTool {
                     },
                     "allow_free_text": {
                         "type": "boolean",
-                        "description": "Let the user type another answer (default: true \
-                                        without options, false with)"
+                        "description": "Let the user type another answer via \"Other…\" \
+                                        (default: true)"
                     }
                 },
                 "required": ["question"]
@@ -228,24 +227,30 @@ mod tests {
     }
 
     #[test]
-    fn free_text_is_the_default_only_without_options() {
+    fn free_text_is_enabled_by_default_and_can_be_disabled_with_options() {
         let open = args(json!({"question": " Name? "}))
             .into_question("q".into())
             .unwrap();
         assert!(open.allow_free_text && open.options.is_empty());
         assert_eq!(open.question, "Name?");
 
-        let closed = args(json!({"question": "DB?", "options": two_options()}))
+        let default_with_options = args(json!({"question": "DB?", "options": two_options()}))
             .into_question("q".into())
             .unwrap();
-        assert!(!closed.allow_free_text);
-        assert_eq!(closed.options[0].description.as_deref(), Some("embedded"));
+        assert!(default_with_options.allow_free_text);
+        assert_eq!(
+            default_with_options.options[0].description.as_deref(),
+            Some("embedded")
+        );
 
-        let other =
-            args(json!({"question": "DB?", "options": two_options(), "allow_free_text": true}))
-                .into_question("q".into())
-                .unwrap();
-        assert!(other.allow_free_text);
+        let closed = args(json!({
+            "question": "DB?",
+            "options": two_options(),
+            "allow_free_text": false
+        }))
+        .into_question("q".into())
+        .unwrap();
+        assert!(!closed.allow_free_text);
     }
 
     #[test]
@@ -269,7 +274,7 @@ mod tests {
     }
 
     fn closed() -> Question {
-        args(json!({"question": "DB?", "options": two_options()}))
+        args(json!({"question": "DB?", "options": two_options(), "allow_free_text": false}))
             .into_question("q".into())
             .unwrap()
     }

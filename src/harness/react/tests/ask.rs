@@ -71,7 +71,7 @@ async fn ask_pauses_until_the_answer_arrives_and_the_model_continues() {
         .filter_map(|e| match e {
             Event::Question(q) => {
                 assert_eq!(q.question, "Which database?");
-                assert!(!q.allow_free_text);
+                assert!(q.allow_free_text);
                 assert_eq!(q.options[1].description.as_deref(), Some("hosted"));
                 Some("question")
             }
@@ -148,7 +148,9 @@ async fn invalid_questions_and_answers_come_back_as_readable_errors() {
 
     // An answer outside a closed set of options is rejected, not passed on.
     let (answer_tx, answer_rx) = mpsc::channel(4);
-    let mut loop_ = ask_loop(ask_call("a1", which_db())).with_answer_receiver(answer_rx);
+    let mut closed = which_db();
+    closed["allow_free_text"] = json!(false);
+    let mut loop_ = ask_loop(ask_call("a1", closed)).with_answer_receiver(answer_rx);
     let _seen = answer_with(&loop_, answer_tx, |q| Answer::text(q.id.clone(), "MySQL"));
     run_one(&mut loop_, "go").await.unwrap();
     assert!(tool_messages(&loop_)[0].contains("not one of the options"));

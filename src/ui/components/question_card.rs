@@ -423,14 +423,17 @@ impl QuestionCard {
                 && (all_descriptions || selected)
             {
                 let indent = " ".repeat(head_w);
-                let text = fit(description, width.saturating_sub(indent.len()));
-                rows.push((
-                    Line::from(vec![
-                        Span::raw(indent),
-                        Span::styled(text, self.theme.style(SemanticRole::CanvasMuted)),
-                    ]),
-                    None,
-                ));
+                let muted = self.theme.style(SemanticRole::CanvasMuted);
+                let flat: String = description
+                    .chars()
+                    .map(|c| if c.is_control() { '·' } else { c })
+                    .collect();
+                for line in super::wrap_text(&flat, width.saturating_sub(indent.len()).max(1)) {
+                    rows.push((
+                        Line::from(vec![Span::raw(indent.clone()), Span::styled(line, muted)]),
+                        None,
+                    ));
+                }
             }
         }
         rows
@@ -784,5 +787,43 @@ mod tests {
         card.show(q);
         let text = screen(&card, 80, 24);
         assert!(text.contains("x·y") && text.contains('…'), "{text}");
+    }
+
+    #[test]
+    fn option_descriptions_wrap_under_the_label() {
+        let q = question(
+            "q1",
+            &[(
+                "Right-rail tabs",
+                Some(
+                    "Tabs inside the right rail (sidebar) to switch between the todo panel, \
+                     fleet/agents view, and the log tail without leaving the layout.",
+                ),
+            )],
+            false,
+        );
+        let mut wrap_card = card();
+        wrap_card.show(q);
+        let text = screen(&wrap_card, 80, 24);
+        assert!(
+            text.contains("1. Right-rail tabs")
+                && text.contains("todo panel")
+                && text.contains("log tail")
+                && !text.contains("fleet/a…"),
+            "description should wrap instead of cutting with …:\n{text}"
+        );
+        // Control characters in a description become dots and still wrap.
+        let q = question(
+            "q2",
+            &[(
+                "A",
+                Some("line\u{7}one and then the rest of a long muted description goes here"),
+            )],
+            false,
+        );
+        let mut ctrl_card = card();
+        ctrl_card.show(q);
+        let text = screen(&ctrl_card, 50, 24);
+        assert!(text.contains("line·one"), "{text}");
     }
 }

@@ -419,13 +419,13 @@ Before executing a tool call or making a design decision, the model evaluates:
 2. Would a wrong guess require significant rework?
 3. Is the missing information something the user can easily provide?
 
-If yes to all three, the model formulates a focused question using `ask` with 2-4 options plus "Other…" and free text.
+If yes to all three, the model formulates a focused question using `ask` (always preferring `ask` over listing numbered options in prose, and asking before creating todos or editing files) with 2-4 concrete options. `allow_free_text` defaults to `true` so the UI automatically appends "Other…" unless the caller explicitly sets `allow_free_text: false`. Plan mode (`PLAN_MODE_NOTE`) likewise instructs the model to clarify ambiguous requirements with `ask` before calling `exit_plan`.
 
 Calibration to avoid over-asking:
 - Questions are only triggered for *actionable* ambiguities (where the answer changes the outcome)
 - Maximum 1 clarification per turn unless the user's answer introduces new ambiguity
 - The model prefers concrete options over open-ended questions
-- A "don't ask again for this session" option is offered for repeated patterns (implemented via `clarification_memory`)
+- Repeated identical non-generic questions are answered transparently from session `clarification_memory` so the user is not re-prompted
 
 Headless/RPC parity: `question`/`answer` events work identically; the model can ask in any mode. The TUI question card (M42) renders the options. No new event types or UI elements.
 
