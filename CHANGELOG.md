@@ -6,6 +6,9 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 
 ## [Unreleased]
 
+### Fixed
+- **TUI**: `Ctrl+V` / `Shift+Insert` paste images into the composer on Windows. Windows Terminal often swallows the Ctrl+V press when the clipboard is image-only; okeanos now also handles the key-up, empty bracketed-paste signals, and the raw Ctrl+V control character. Right-click paste was already working.
+
 ## [0.52.0]
 
 ### Changed

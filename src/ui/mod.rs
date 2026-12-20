@@ -128,6 +128,8 @@ pub struct TerminalApp {
     provider_reload_requested: bool,
     /// Shutdown sender for the current turn (to interrupt model generation)
     pub turn_shutdown_tx: Option<mpsc::Sender<()>>,
+    /// Debounce image paste so a Windows Ctrl+V press+release does not attach twice.
+    last_image_paste_at: Option<Instant>,
 }
 
 impl TerminalApp {
@@ -282,6 +284,7 @@ impl TerminalApp {
             provider_configured: false,
             provider_reload_requested: false,
             turn_shutdown_tx: None,
+            last_image_paste_at: None,
         })
     }
 
@@ -853,7 +856,8 @@ impl TerminalApp {
             if event::poll(Duration::from_millis(16))? {
                 match event::read()? {
                     CrosstermEvent::Key(key)
-                        if key.kind != crossterm::event::KeyEventKind::Release =>
+                        if key.kind != crossterm::event::KeyEventKind::Release
+                            || clipboard::is_paste_key(key) =>
                     {
                         if self.handle_key(key).await? {
                             continue;
@@ -953,7 +957,16 @@ impl TerminalApp {
 
     /// Handle pasted text (bracketed paste). Goes to the overlay that takes text, else the
     /// composer when it is accepting input.
+    ///
+    /// An empty paste is the signal some terminals send when the clipboard holds
+    /// non-text content (typically an image); we then read the image ourselves.
     pub fn handle_paste(&mut self, text: &str) {
+        if text.is_empty() {
+            if let Some(image) = self.clipboard.get_image() {
+                self.handle_image_paste(image);
+            }
+            return;
+        }
         if self.config_modal.is_visible() {
             self.config_modal.paste(text);
         } else if self.model_picker.is_visible() {
@@ -974,8 +987,24 @@ impl TerminalApp {
         }
     }
 
+    /// Paste text or an image from the system clipboard (Ctrl+V / Shift+Insert / right-click).
+    pub fn paste_from_clipboard(&mut self) {
+        if let Some(text) = self.clipboard.get_text() {
+            self.handle_paste(&text);
+        } else if let Some(image) = self.clipboard.get_image() {
+            self.handle_image_paste(image);
+        }
+    }
+
     /// Paste an image into the composer only when no modal or overlay is active.
     pub fn handle_image_paste(&mut self, image: crate::model::ImagePart) {
+        // Press+release both reach us on Windows; skip a duplicate within a short window.
+        if self
+            .last_image_paste_at
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(250))
+        {
+            return;
+        }
         if !self.welcome_screen.is_visible()
             && !self.config_modal.is_visible()
             && !self.model_picker.is_visible()
@@ -987,6 +1016,7 @@ impl TerminalApp {
             && !self.command_palette.is_visible()
             && !self.status_bar.is_popup_open()
         {
+            self.last_image_paste_at = Some(Instant::now());
             self.input_composer.paste_image(image);
         }
     }
@@ -1096,11 +1126,7 @@ impl TerminalApp {
                 return;
             }
             ComposerMouse::Paste => {
-                if let Some(text) = self.clipboard.get_text() {
-                    self.input_composer.paste(&text);
-                } else if let Some(image) = self.clipboard.get_image() {
-                    self.input_composer.paste_image(image);
-                }
+                self.paste_from_clipboard();
                 return;
             }
         }
@@ -1140,10 +1166,17 @@ impl TerminalApp {
         }
 
         if !self.welcome_screen.is_visible() && clipboard::is_paste_key(key) {
-            if let Some(text) = self.clipboard.get_text() {
-                self.handle_paste(&text);
-            } else if let Some(image) = self.clipboard.get_image() {
-                self.handle_image_paste(image);
+            // On Windows, a Ctrl+V *release* may be the only event that arrives when the
+            // clipboard is image-only (the terminal ate the press for its own paste). Probe
+            // for an image on release; on press (and Shift+Insert) paste text or image.
+            if key.kind == crossterm::event::KeyEventKind::Release {
+                if self.clipboard.get_text().is_none()
+                    && let Some(image) = self.clipboard.get_image()
+                {
+                    self.handle_image_paste(image);
+                }
+            } else {
+                self.paste_from_clipboard();
             }
             return Ok(true);
         }

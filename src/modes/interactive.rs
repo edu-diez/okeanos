@@ -1063,7 +1063,12 @@ async fn pump_ui(
     // Everything that arrived since the last frame (a burst of keys is a paste).
     while poll(std::time::Duration::ZERO)? {
         match read()? {
-            Term::Key(key) if key.kind != KeyEventKind::Release => {
+            // Keep paste-key releases: Windows Terminal may swallow Ctrl+V press when the
+            // clipboard is image-only and only deliver the key-up.
+            Term::Key(key)
+                if key.kind != KeyEventKind::Release
+                    || okeanos::ui::clipboard::is_paste_key(key) =>
+            {
                 tui_app.handle_key(key).await?;
             }
             Term::Mouse(mouse) => tui_app.handle_mouse(mouse).await,
