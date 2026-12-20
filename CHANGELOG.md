@@ -6,6 +6,9 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 
 ## [Unreleased]
 
+### Changed
+- **TUI**: Activity grouping now collapses consecutive `edit`/`write`/`delete` into `Edited` and consecutive `run` into `Ran` (same expand/collapse UX as `Explored` for `read`/`grep`/`glob`), including across empty assistant turns. Prior thinking on successful Explore/Edit/Run turns is hidden once the next assistant message arrives, so the feed no longer alternates `thinking → one tool` for edits and commands.
+
 ### Fixed
 - **TUI**: `Ctrl+V` / `Shift+Insert` paste images into the composer on Windows. Windows Terminal often swallows the Ctrl+V press when the clipboard is image-only; okeanos now also handles the key-up, empty bracketed-paste signals, and the raw Ctrl+V control character. Right-click paste was already working.
 

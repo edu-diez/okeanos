@@ -357,14 +357,40 @@ pub struct ConversationPane {
     show_thinking: ShowThinking,
     #[cfg(feature = "markdown")]
     render_mode: RenderMode,
-    /// Cross-message groups of consecutive single read-only calls found in the last render.
+    /// Cross-message activity groups found in the last render.
     cross_groups: Vec<CrossGroup>,
     /// The kind of each rendered unit (single message or cross-group), parallel to `headers`.
     unit_kinds: Vec<UnitKind>,
 }
 
-/// A cross-message group of consecutive assistant messages, each with exactly one
-/// completed read-only tool call (read/grep/glob).
+/// Collapsible activity families that share the Explored/Edited/Ran row UX.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActivityFamily {
+    Explore,
+    Edit,
+    Run,
+}
+
+impl ActivityFamily {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Explore => "Explored",
+            Self::Edit => "Edited",
+            Self::Run => "Ran",
+        }
+    }
+
+    fn kind_names(self) -> &'static [&'static str] {
+        match self {
+            Self::Explore => &["read", "grep", "glob"],
+            Self::Edit => &["edit", "write", "delete"],
+            Self::Run => &["run"],
+        }
+    }
+}
+
+/// A cross-message group of consecutive empty assistant messages whose completed
+/// tool calls all belong to one [`ActivityFamily`].
 #[derive(Debug, Clone)]
 struct CrossGroup {
     /// Index of the first message in the group (in `self.messages`).
@@ -373,8 +399,10 @@ struct CrossGroup {
     end: usize,
     /// The tool call id of the first message's first call (used as the group id for open/close).
     group_id: String,
-    /// Counts of `[read, grep, glob]` calls in the group (canonical display order).
-    counts: [usize; 3],
+    /// Which activity family this group collapses.
+    family: ActivityFamily,
+    /// Per-kind counts in the family's canonical display order.
+    counts: Vec<usize>,
     /// Number of failed calls in the group.
     failed: usize,
 }
@@ -496,7 +524,7 @@ impl ConversationPane {
     }
 
     /// Rebuild the pane from a resumed session's durable events. Tool calls and results go
-    /// through the ordinary event path so their collapsed rows and exploration groups match a
+    /// through the ordinary event path so their collapsed rows and activity groups match a
     /// live transcript. Stream-only thinking, diffs and live tool output are intentionally not
     /// replayed; final assistant messages and tool results are authoritative.
     pub fn load_events(&mut self, events: &[Event]) {
@@ -676,7 +704,7 @@ impl ConversationPane {
         };
 
         // Remove any streaming/thinking placeholder for this model call BEFORE checking
-        // the previous completed message for inspection-thinking cleanup.
+        // the previous completed message for activity-thinking cleanup.
         if rendered.message.role == MessageRole::Assistant
             && let Some(idx) = self.last_message_index()
             && (self.messages[idx].thinking_pending || self.messages[idx].is_streaming)
@@ -685,14 +713,14 @@ impl ConversationPane {
             rendered.thinking_open = pending.thinking_open;
         }
 
-        self.hide_completed_inspection_thinking(&rendered.message);
+        self.hide_completed_activity_thinking(&rendered.message);
         self.push_item(rendered);
     }
 
-    /// Hide the reasoning from a completed inspection iteration once the next assistant
+    /// Hide the reasoning from a completed Explore/Edit/Run turn once the next assistant
     /// message arrives. This is deliberately limited to presentation; both assistant entries
     /// and all tool events remain independently addressable in the transcript and session log.
-    fn hide_completed_inspection_thinking(&mut self, message: &Message) {
+    fn hide_completed_activity_thinking(&mut self, message: &Message) {
         if message.role != MessageRole::Assistant {
             return;
         }
@@ -708,7 +736,7 @@ impl ConversationPane {
             || previous.thinking_pending
             || previous.tool_calls.is_empty()
             || !previous.tool_calls.iter().all(|tc| {
-                is_read_only_call(&tc.call)
+                activity_family(&tc.call).is_some()
                     && previous
                         .tool_results
                         .iter()
@@ -1149,8 +1177,8 @@ impl ConversationPane {
                         self.toggle_thinking(*msg_idx);
                         return;
                     }
-                    let groups = Self::read_only_groups(msg);
-                    if let Some(&(start, _)) = groups.iter().find(|&&(start, _)| {
+                    let groups = Self::activity_groups(msg);
+                    if let Some(&(start, _, _)) = groups.iter().find(|&&(start, _, _)| {
                         !self
                             .open_groups
                             .contains(&self.messages[*msg_idx].tool_calls[start].call.id)
@@ -1185,8 +1213,8 @@ impl ConversationPane {
                 self.toggle_thinking(selected_idx);
                 return;
             }
-            let groups = Self::read_only_groups(msg);
-            if let Some(&(start, _)) = groups.iter().find(|&&(start, _)| {
+            let groups = Self::activity_groups(msg);
+            if let Some(&(start, _, _)) = groups.iter().find(|&&(start, _, _)| {
                 !self
                     .open_groups
                     .contains(&self.messages[selected_idx].tool_calls[start].call.id)
@@ -1825,17 +1853,17 @@ impl ConversationPane {
         }
 
         // Tool calls, each with its result on the same row
-        let groups = Self::read_only_groups(msg);
+        let groups = Self::activity_groups(msg);
         for (tc_idx, tc) in msg.tool_calls.iter().enumerate() {
-            if let Some(&(start, end)) = groups
+            if let Some(&(start, end, family)) = groups
                 .iter()
-                .find(|&&(start, end)| tc_idx >= start && tc_idx < end)
+                .find(|&&(start, end, _)| tc_idx >= start && tc_idx < end)
             {
                 let open = self.open_groups.contains(&msg.tool_calls[start].call.id);
                 if tc_idx == start {
                     headers.push((lines.len(), HeaderKind::Group, start));
                     lines.extend(wrap_block(
-                        vec![self.group_row(msg, start, end, open)],
+                        vec![self.group_row(msg, start, end, family, open)],
                         width,
                         false,
                     ));
@@ -1907,14 +1935,15 @@ impl ConversationPane {
         msg: &RenderedMessage,
         start: usize,
         end: usize,
+        family: ActivityFamily,
         open: bool,
     ) -> Line<'static> {
         let calls = &msg.tool_calls[start..end];
         let mut pending = 0;
         let mut failed = 0;
         let mut kinds = Vec::new();
-        for name in ["read", "grep", "glob"] {
-            let count = calls.iter().filter(|tc| tc.call.name == name).count();
+        for name in family.kind_names() {
+            let count = calls.iter().filter(|tc| tc.call.name == *name).count();
             if count > 0 {
                 kinds.push(format!("{count} {name}"));
             }
@@ -1950,7 +1979,7 @@ impl ConversationPane {
             ),
             Span::styled(glyph.to_string(), self.theme.style(role)),
             Span::styled(
-                format!(" Explored · {}", kinds.join(", ")),
+                format!(" {} · {}", family.label(), kinds.join(", ")),
                 self.theme.style(SemanticRole::Tool),
             ),
             Span::styled(status, self.theme.style(role)),
@@ -1962,12 +1991,14 @@ impl ConversationPane {
         Span::styled(indent, self.theme.style(SemanticRole::Faint))
     }
 
-    /// Row for a cross-message group of read-only calls.
+    /// Row for a cross-message activity group.
     fn cross_group_row(&self, group: &CrossGroup, open: bool) -> Line<'static> {
-        let kinds: Vec<String> = ["read", "grep", "glob"]
-            .into_iter()
-            .zip(group.counts)
-            .filter(|&(_, count)| count > 0)
+        let kinds: Vec<String> = group
+            .family
+            .kind_names()
+            .iter()
+            .zip(group.counts.iter())
+            .filter(|&(_, count)| *count > 0)
             .map(|(name, count)| format!("{count} {name}"))
             .collect();
         let (glyph, role) = if group.failed > 0 {
@@ -1988,7 +2019,7 @@ impl ConversationPane {
             ),
             Span::styled(glyph.to_string(), self.theme.style(role)),
             Span::styled(
-                format!(" Explored · {}", kinds.join(", ")),
+                format!(" {} · {}", group.family.label(), kinds.join(", ")),
                 self.theme.style(SemanticRole::Tool),
             ),
             Span::styled(status, self.theme.style(role)),
@@ -2373,21 +2404,23 @@ impl ConversationPane {
         self.theme.style(role)
     }
 
-    /// Only known read-only local tools are grouped; writes, processes and MCP calls stay visible.
-    fn read_only_groups(msg: &RenderedMessage) -> Vec<(usize, usize)> {
+    /// Consecutive same-family activity calls collapse; other tools stay as their own rows.
+    fn activity_groups(msg: &RenderedMessage) -> Vec<(usize, usize, ActivityFamily)> {
         let mut groups = Vec::new();
         let mut start = 0;
         while start < msg.tool_calls.len() {
-            if !is_read_only_call(&msg.tool_calls[start].call) {
+            let Some(family) = activity_family(&msg.tool_calls[start].call) else {
                 start += 1;
                 continue;
-            }
+            };
             let mut end = start + 1;
-            while end < msg.tool_calls.len() && is_read_only_call(&msg.tool_calls[end].call) {
+            while end < msg.tool_calls.len()
+                && activity_family(&msg.tool_calls[end].call) == Some(family)
+            {
                 end += 1;
             }
             if end - start > 1 {
-                groups.push((start, end));
+                groups.push((start, end, family));
             }
             start = end;
         }
@@ -2395,27 +2428,25 @@ impl ConversationPane {
     }
 
     /// Find cross-message groups of consecutive empty-content assistant messages whose
-    /// completed tool calls are all local read-only calls (`read`/`grep`/`glob`).
+    /// completed tool calls all belong to one activity family.
     fn find_cross_groups(&self) -> Vec<CrossGroup> {
         let mut groups = Vec::new();
         let mut start = 0;
         while start < self.messages.len() {
-            if !self.is_cross_group_candidate(start) {
+            let Some(family) = self.cross_group_family(start) else {
                 start += 1;
                 continue;
-            }
+            };
+            let kind_names = family.kind_names();
             let mut end = start;
-            let mut counts = [0usize; 3];
+            let mut counts = vec![0usize; kind_names.len()];
             let mut failed = 0;
 
-            while end < self.messages.len() && self.is_cross_group_candidate(end) {
+            while end < self.messages.len() && self.cross_group_family(end) == Some(family) {
                 let msg = &self.messages[end];
                 for tc in &msg.tool_calls {
-                    match tc.call.name.as_str() {
-                        "read" => counts[0] += 1,
-                        "grep" => counts[1] += 1,
-                        "glob" => counts[2] += 1,
-                        _ => {}
+                    if let Some(idx) = kind_names.iter().position(|n| *n == tc.call.name.as_str()) {
+                        counts[idx] += 1;
                     }
                     let result = msg.tool_results.iter().find(|r| r.result.id == tc.call.id);
                     match result {
@@ -2433,6 +2464,7 @@ impl ConversationPane {
                     start,
                     end: end - 1,
                     group_id,
+                    family,
                     counts,
                     failed,
                 });
@@ -2442,41 +2474,48 @@ impl ConversationPane {
         groups
     }
 
-    /// Check if a message at the given index is a candidate for cross-message grouping:
-    /// empty-content assistant message with one or more completed read-only tool calls,
-    /// not streaming/thinking-pending, no notice, and no visible thinking block.
-    fn is_cross_group_candidate(&self, idx: usize) -> bool {
+    /// Family of a cross-message grouping candidate, if this message qualifies:
+    /// empty-content assistant message with one or more completed same-family activity
+    /// calls, not streaming/thinking-pending, no notice, and no visible thinking block.
+    fn cross_group_family(&self, idx: usize) -> Option<ActivityFamily> {
         if idx >= self.messages.len() {
-            return false;
+            return None;
         }
         let msg = &self.messages[idx];
         if msg.notice.is_some() {
-            return false;
+            return None;
         }
         if msg.message.role != MessageRole::Assistant {
-            return false;
+            return None;
         }
         if msg.is_streaming || msg.thinking_pending {
-            return false;
+            return None;
         }
         if !msg.message.content.trim().is_empty() {
-            return false;
+            return None;
         }
         if msg.tool_calls.is_empty() {
-            return false;
+            return None;
         }
+        let mut family = None;
         for tc in &msg.tool_calls {
-            if !is_read_only_call(&tc.call) {
-                return false;
+            let call_family = activity_family(&tc.call)?;
+            match family {
+                None => family = Some(call_family),
+                Some(existing) if existing != call_family => return None,
+                _ => {}
             }
             let has_result = msg.tool_results.iter().any(|r| r.result.id == tc.call.id);
             let is_completed =
                 has_result || tc.status == ToolCallStatus::Ok || tc.status == ToolCallStatus::Error;
             if !is_completed {
-                return false;
+                return None;
             }
         }
-        !(thinking_text(msg).is_some() && self.show_thinking != ShowThinking::Hidden)
+        if thinking_text(msg).is_some() && self.show_thinking != ShowThinking::Hidden {
+            return None;
+        }
+        family
     }
 
     /// Get the number of messages.
@@ -2516,9 +2555,14 @@ impl ConversationPane {
     }
 }
 
-/// Whether a call is a local, read-only inspection operation eligible for exploration grouping.
-fn is_read_only_call(call: &ToolCall) -> bool {
-    matches!(call.name.as_str(), "read" | "grep" | "glob")
+/// Activity family for a call, if it participates in Explored/Edited/Ran grouping.
+fn activity_family(call: &ToolCall) -> Option<ActivityFamily> {
+    match call.name.as_str() {
+        "read" | "grep" | "glob" => Some(ActivityFamily::Explore),
+        "edit" | "write" | "delete" => Some(ActivityFamily::Edit),
+        "run" => Some(ActivityFamily::Run),
+        _ => None,
+    }
 }
 
 /// The readable thinking of a message, if it has any.
@@ -3420,6 +3464,90 @@ mod tests {
     }
 
     #[test]
+    fn completed_edit_turn_hides_the_previous_thinking_block() {
+        let mut pane = ConversationPane::new(test_theme());
+        pane.set_reduced_motion(true);
+        pane.handle_event(&Event::Message(Message {
+            role: MessageRole::Assistant,
+            content: String::new(),
+            tool_calls: None,
+            tool_call_id: None,
+            ts: 1,
+            thinking: Some("patch the file".to_string()),
+            extras: Default::default(),
+        }));
+        running_call(
+            &mut pane,
+            "e1",
+            "edit",
+            serde_json::json!({"path": "src/a.rs"}),
+        );
+        pane.handle_event(&finished("e1", "edit", true, "patched", 12));
+        pane.handle_event(&Event::Message(Message {
+            role: MessageRole::Assistant,
+            content: String::new(),
+            tool_calls: Some(vec![ToolCall {
+                id: "e2".to_string(),
+                name: "edit".to_string(),
+                args: serde_json::json!({"path": "src/b.rs"}),
+                status: ToolCallStatus::Pending,
+            }]),
+            tool_call_id: None,
+            ts: 2,
+            thinking: Some("next file".to_string()),
+            extras: Default::default(),
+        }));
+
+        assert!(pane.messages[0].message.thinking.is_none());
+        assert_eq!(
+            pane.messages[1].message.thinking.as_deref(),
+            Some("next file")
+        );
+    }
+
+    #[test]
+    fn completed_run_turn_hides_the_previous_thinking_block() {
+        let mut pane = ConversationPane::new(test_theme());
+        pane.set_reduced_motion(true);
+        pane.handle_event(&Event::Message(Message {
+            role: MessageRole::Assistant,
+            content: String::new(),
+            tool_calls: None,
+            tool_call_id: None,
+            ts: 1,
+            thinking: Some("run the checks".to_string()),
+            extras: Default::default(),
+        }));
+        running_call(
+            &mut pane,
+            "r1",
+            "run",
+            serde_json::json!({"command": "cargo", "args": ["test"]}),
+        );
+        pane.handle_event(&finished("r1", "run", true, "ok", 1200));
+        pane.handle_event(&Event::Message(Message {
+            role: MessageRole::Assistant,
+            content: String::new(),
+            tool_calls: Some(vec![ToolCall {
+                id: "r2".to_string(),
+                name: "run".to_string(),
+                args: serde_json::json!({"command": "cargo", "args": ["clippy"]}),
+                status: ToolCallStatus::Pending,
+            }]),
+            tool_call_id: None,
+            ts: 2,
+            thinking: Some("now clippy".to_string()),
+            extras: Default::default(),
+        }));
+
+        assert!(pane.messages[0].message.thinking.is_none());
+        assert_eq!(
+            pane.messages[1].message.thinking.as_deref(),
+            Some("now clippy")
+        );
+    }
+
+    #[test]
     fn read_only_activity_groups_expand_and_preserve_failures_and_results() {
         let mut pane = assistant_pane();
         for (id, name) in [("r", "read"), ("g", "grep"), ("l", "glob")] {
@@ -3489,6 +3617,102 @@ mod tests {
         pane.toggle_selected();
         assert!(pane.open_groups.is_empty());
         assert!(pane.messages[0].tool_calls.iter().all(|tc| !tc.expanded));
+    }
+
+    #[test]
+    fn edit_activity_groups_collapse_consecutive_calls() {
+        let mut pane = assistant_pane();
+        for (id, name, path) in [
+            ("e1", "edit", "src/a.rs"),
+            ("e2", "write", "src/b.rs"),
+            ("e3", "delete", "src/c.rs"),
+        ] {
+            running_call(&mut pane, id, name, serde_json::json!({"path": path}));
+            pane.handle_event(&finished(id, name, true, "ok", 8));
+        }
+        let text = screen_text(&mut pane, 18);
+        assert!(
+            text.contains("▶ ✓ Edited · 1 edit, 1 write, 1 delete"),
+            "{text}"
+        );
+        assert!(!text.contains("▶ ✓ edit src/a.rs"), "{text}");
+        assert!(!text.contains("▶ ✓ write src/b.rs"), "{text}");
+    }
+
+    #[test]
+    fn run_activity_groups_preserve_failures_and_running_counts() {
+        let mut pane = assistant_pane();
+        running_call(
+            &mut pane,
+            "r1",
+            "run",
+            serde_json::json!({"command": "cargo", "args": ["test"]}),
+        );
+        running_call(
+            &mut pane,
+            "r2",
+            "run",
+            serde_json::json!({"command": "cargo", "args": ["clippy"]}),
+        );
+        running_call(
+            &mut pane,
+            "r3",
+            "run",
+            serde_json::json!({"command": "cargo", "args": ["fmt"]}),
+        );
+        pane.handle_event(&finished("r1", "run", true, "ok", 100));
+        pane.handle_event(&finished("r2", "run", false, "error: bad", 50));
+        let text = screen_text(&mut pane, 18);
+        assert!(
+            text.contains("▶ ✗ Ran · 3 run · 1 running · 1 failed"),
+            "{text}"
+        );
+        assert!(!text.contains("error: bad"), "{text}");
+        pane.toggle_group(0, 0);
+        let text = screen_text(&mut pane, 18);
+        assert!(text.contains("▼ ✗ Ran"), "{text}");
+        assert!(text.contains("error: bad"), "{text}");
+    }
+
+    #[test]
+    fn mixed_activity_families_do_not_merge_into_one_group() {
+        let mut pane = assistant_pane();
+        running_call(&mut pane, "e1", "edit", serde_json::json!({"path": "a.rs"}));
+        running_call(&mut pane, "e2", "edit", serde_json::json!({"path": "b.rs"}));
+        running_call(
+            &mut pane,
+            "r1",
+            "run",
+            serde_json::json!({"command": "cargo", "args": ["test"]}),
+        );
+        running_call(
+            &mut pane,
+            "r2",
+            "run",
+            serde_json::json!({"command": "cargo", "args": ["check"]}),
+        );
+        for id in ["e1", "e2", "r1", "r2"] {
+            let name = if id.starts_with('e') { "edit" } else { "run" };
+            pane.handle_event(&finished(id, name, true, "ok", 5));
+        }
+        let text = screen_text(&mut pane, 18);
+        assert!(text.contains("▶ ✓ Edited · 2 edit"), "{text}");
+        assert!(text.contains("▶ ✓ Ran · 2 run"), "{text}");
+        assert!(!text.contains("Explored"), "{text}");
+    }
+
+    #[test]
+    fn a_single_edit_or_run_stays_as_its_own_row() {
+        let mut pane = assistant_pane();
+        running_call(&mut pane, "e1", "edit", serde_json::json!({"path": "a.rs"}));
+        pane.handle_event(&finished("e1", "edit", true, "ok", 5));
+        running_call(&mut pane, "r1", "run", serde_json::json!({"command": "ls"}));
+        pane.handle_event(&finished("r1", "run", true, "ok", 5));
+        let text = screen_text(&mut pane, 18);
+        assert!(!text.contains("Edited"), "{text}");
+        assert!(!text.contains("Ran"), "{text}");
+        assert!(text.contains("▶ ✓ edit"), "{text}");
+        assert!(text.contains("▶ ✓ run"), "{text}");
     }
 
     #[test]
@@ -5110,6 +5334,163 @@ mod tests {
             assert!(text.matches("Explored").count() == 2, "two groups: {text}");
             assert!(text.contains("2 read"), "{text}"); // intra-group
             assert!(text.contains("1 grep, 1 glob"), "{text}"); // cross-group
+        }
+
+        #[test]
+        fn cross_message_edited_group_forms_from_consecutive_edits() {
+            let mut pane = assistant_pane();
+            running_call(&mut pane, "c1", "edit", serde_json::json!({"path": "a.rs"}));
+            pane.handle_event(&finished("c1", "edit", true, "ok", 10));
+            add_assistant_with_call(
+                &mut pane,
+                "c2",
+                "edit",
+                serde_json::json!({"path": "b.rs"}),
+                "ok",
+                5,
+            );
+            add_assistant_with_call(
+                &mut pane,
+                "c3",
+                "write",
+                serde_json::json!({"path": "c.rs"}),
+                "ok",
+                3,
+            );
+
+            let text = screen_text(&mut pane, 100, 20);
+            // First message has content "On it", so only c2+c3 form the cross-group.
+            assert!(text.contains("▶ ✓ Edited · 1 edit, 1 write"), "{text}");
+            assert!(text.contains("▶ ✓ edit a.rs"), "{text}");
+            assert!(!text.contains("▶ ✓ edit b.rs"), "{text}");
+        }
+
+        #[test]
+        fn cross_message_ran_group_forms_from_consecutive_runs() {
+            let mut pane = assistant_pane();
+            running_call(
+                &mut pane,
+                "c1",
+                "run",
+                serde_json::json!({"command": "cargo", "args": ["test"]}),
+            );
+            pane.handle_event(&finished("c1", "run", true, "ok", 100));
+            add_assistant_with_call(
+                &mut pane,
+                "c2",
+                "run",
+                serde_json::json!({"command": "cargo", "args": ["clippy"]}),
+                "ok",
+                50,
+            );
+            add_assistant_with_call(
+                &mut pane,
+                "c3",
+                "run",
+                serde_json::json!({"command": "cargo", "args": ["fmt"]}),
+                "ok",
+                20,
+            );
+
+            let text = screen_text(&mut pane, 100, 20);
+            assert!(text.contains("▶ ✓ Ran · 2 run"), "{text}");
+            assert!(text.contains("▶ ✓ run cargo test"), "{text}");
+        }
+
+        #[test]
+        fn cross_message_groups_do_not_merge_different_families() {
+            let mut pane = ConversationPane::new(Theme::default_dark());
+            pane.set_reduced_motion(true);
+            pane.handle_event(&Event::Message(Message {
+                role: MessageRole::Assistant,
+                content: String::new(),
+                tool_calls: None,
+                tool_call_id: None,
+                ts: 1,
+                thinking: None,
+                extras: Default::default(),
+            }));
+            running_call(&mut pane, "c1", "edit", serde_json::json!({"path": "a.rs"}));
+            pane.handle_event(&finished("c1", "edit", true, "ok", 10));
+            add_assistant_with_call(
+                &mut pane,
+                "c2",
+                "run",
+                serde_json::json!({"command": "cargo", "args": ["test"]}),
+                "ok",
+                5,
+            );
+
+            let text = screen_text(&mut pane, 100, 20);
+            assert!(!text.contains("Edited"), "{text}");
+            assert!(!text.contains("Ran"), "{text}");
+            assert!(text.contains("▶ ✓ edit"), "{text}");
+            assert!(text.contains("▶ ✓ run"), "{text}");
+        }
+
+        #[test]
+        fn streaming_thinking_edit_turns_collapse_into_cross_group() {
+            let mut pane = ConversationPane::new(Theme::default_dark());
+            pane.set_show_thinking(ShowThinking::Collapsed);
+            pane.handle_event(&Event::Message(Message {
+                role: MessageRole::User,
+                content: "fix the bugs".to_string(),
+                tool_calls: None,
+                tool_call_id: None,
+                ts: 0,
+                thinking: None,
+                extras: Default::default(),
+            }));
+
+            pane.handle_event(&Event::Thinking(crate::events::Thinking {
+                content: "edit a.rs".to_string(),
+                ts: 1,
+            }));
+            pane.handle_event(&Event::Message(Message {
+                role: MessageRole::Assistant,
+                content: String::new(),
+                tool_calls: None,
+                tool_call_id: None,
+                ts: 1,
+                thinking: Some("edit a.rs".to_string()),
+                extras: Default::default(),
+            }));
+            running_call(&mut pane, "c1", "edit", serde_json::json!({"path": "a.rs"}));
+            pane.handle_event(&finished("c1", "edit", true, "ok", 10));
+
+            pane.handle_event(&Event::Thinking(crate::events::Thinking {
+                content: "edit b.rs".to_string(),
+                ts: 2,
+            }));
+            pane.handle_event(&Event::Message(Message {
+                role: MessageRole::Assistant,
+                content: String::new(),
+                tool_calls: None,
+                tool_call_id: None,
+                ts: 2,
+                thinking: Some("edit b.rs".to_string()),
+                extras: Default::default(),
+            }));
+            running_call(&mut pane, "c2", "edit", serde_json::json!({"path": "b.rs"}));
+            pane.handle_event(&finished("c2", "edit", true, "ok", 5));
+
+            pane.handle_event(&Event::Message(Message {
+                role: MessageRole::Assistant,
+                content: "Done.".to_string(),
+                tool_calls: None,
+                tool_call_id: None,
+                ts: 3,
+                thinking: None,
+                extras: Default::default(),
+            }));
+
+            let text = screen_text(&mut pane, 100, 20);
+            assert!(
+                text.contains("▶ ✓ Edited · 2 edit"),
+                "streamed thinking edit turns should collapse: {text}"
+            );
+            assert!(text.contains("Done."), "{text}");
+            assert!(!text.contains("thinking"), "{text}");
         }
 
         fn drag_select(pane: &mut ConversationPane, from: (u16, u16), to: (u16, u16)) {
