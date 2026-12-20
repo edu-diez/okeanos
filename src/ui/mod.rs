@@ -870,7 +870,8 @@ impl TerminalApp {
             if let Some(ref mut rx) = self.composer_rx
                 && let Ok(submission) = rx.try_recv()
             {
-                self.handle_user_prompt(submission.text).await;
+                self.handle_user_prompt(submission.text, submission.images)
+                    .await;
             }
 
             // Check for command palette actions
@@ -925,7 +926,7 @@ impl TerminalApp {
     }
 
     /// Handle a user prompt from the input composer.
-    async fn handle_user_prompt(&mut self, prompt: String) {
+    async fn handle_user_prompt(&mut self, prompt: String, images: Vec<crate::model::ImagePart>) {
         // Hide welcome screen on first user input
         if self.welcome_screen.is_visible() {
             self.welcome_screen.hide();
@@ -939,7 +940,10 @@ impl TerminalApp {
             tool_call_id: None,
             ts: current_timestamp(),
             thinking: None,
-            extras: Default::default(),
+            extras: crate::model::MessageExtras {
+                images: images.clone(),
+                ..Default::default()
+            },
         };
         let _ = self.event_tx.send(crate::events::Event::Message(user_msg));
 
