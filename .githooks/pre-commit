@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Pre-commit hook: run the same checks CI runs so a bad commit never reaches the remote.
+set -euo pipefail
+
+echo "Running cargo fmt --check --all ..."
+cargo fmt --check --all
+
+echo "Running cargo clippy --all-targets --all-features -- -D warnings ..."
+cargo clippy --all-targets --all-features -- -D warnings
+
+echo "Pre-commit checks passed."
