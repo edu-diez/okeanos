@@ -34,7 +34,10 @@ pub enum ComposerMouse {
 }
 
 /// Keys closer together than this are treated as a paste, not typing.
-const PASTE_BURST: std::time::Duration = std::time::Duration::from_millis(20);
+/// On Windows bracketed paste is unavailable, so pasted text arrives as
+/// keystrokes; the window must be wide enough for a terminal emulator to
+/// deliver a whole multi-line paste.
+const PASTE_BURST: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// A position in the text: (line, char column).
 type Pos = (usize, usize);
