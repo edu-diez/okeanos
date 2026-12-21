@@ -962,7 +962,7 @@ impl TerminalApp {
     /// non-text content (typically an image); we then read the image ourselves.
     pub fn handle_paste(&mut self, text: &str) {
         if text.is_empty() {
-            if let Some(image) = self.clipboard.get_image() {
+            if let Some(image) = self.clipboard_image_with_retry() {
                 self.handle_image_paste(image);
             }
             return;
@@ -988,20 +988,37 @@ impl TerminalApp {
     }
 
     /// Paste text or an image from the system clipboard (Ctrl+V / Shift+Insert / right-click).
+    ///
+    /// Prefers an image when both are present so a screenshot that also carries
+    /// incidental text (HTML/URL) still attaches as `[Image N]`.
     pub fn paste_from_clipboard(&mut self) {
-        if let Some(text) = self.clipboard.get_text() {
-            self.handle_paste(&text);
-        } else if let Some(image) = self.clipboard.get_image() {
+        if let Some(image) = self.clipboard_image_with_retry() {
             self.handle_image_paste(image);
+        } else if let Some(text) = self.clipboard.get_text() {
+            self.handle_paste(&text);
         }
+    }
+
+    /// Read a clipboard image, retrying briefly when the terminal still holds the lock
+    /// (common on Windows right as Ctrl+V is handled).
+    fn clipboard_image_with_retry(&mut self) -> Option<crate::model::ImagePart> {
+        for attempt in 0..4 {
+            if let Some(image) = self.clipboard.get_image() {
+                return Some(image);
+            }
+            if attempt + 1 < 4 {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+        None
     }
 
     /// Paste an image into the composer only when no modal or overlay is active.
     pub fn handle_image_paste(&mut self, image: crate::model::ImagePart) {
-        // Press+release both reach us on Windows; skip a duplicate within a short window.
+        // Press+release (or a retried read) can fire twice; skip a duplicate chord.
         if self
             .last_image_paste_at
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(250))
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(400))
         {
             return;
         }
@@ -1166,17 +1183,22 @@ impl TerminalApp {
         }
 
         if !self.welcome_screen.is_visible() && clipboard::is_paste_key(key) {
-            // On Windows, a Ctrl+V *release* may be the only event that arrives when the
-            // clipboard is image-only (the terminal ate the press for its own paste). Probe
-            // for an image on release; on press (and Shift+Insert) paste text or image.
-            if key.kind == crossterm::event::KeyEventKind::Release {
-                if self.clipboard.get_text().is_none()
-                    && let Some(image) = self.clipboard.get_image()
-                {
-                    self.handle_image_paste(image);
+            // Windows Terminal races the clipboard on Ctrl+V press (and also injects
+            // text keystrokes). Act on key-*up* only: image paste after the lock is
+            // free, and never arboard-paste text for Ctrl+V (that would duplicate the
+            // terminal's injection). Shift+Insert still pastes text or image on release.
+            #[cfg(windows)]
+            let fire = key.kind == crossterm::event::KeyEventKind::Release;
+            #[cfg(not(windows))]
+            let fire = key.kind != crossterm::event::KeyEventKind::Release;
+            if fire {
+                if cfg!(windows) && clipboard::is_ctrl_v(key) {
+                    if let Some(image) = self.clipboard_image_with_retry() {
+                        self.handle_image_paste(image);
+                    }
+                } else {
+                    self.paste_from_clipboard();
                 }
-            } else {
-                self.paste_from_clipboard();
             }
             return Ok(true);
         }

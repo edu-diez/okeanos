@@ -14,14 +14,23 @@ use base64::Engine as _;
 /// matches on press *or* release: Windows Terminal often swallows the Ctrl+V
 /// press when the clipboard is image-only and only leaks the release.
 pub fn is_paste_key(key: crossterm::event::KeyEvent) -> bool {
+    is_ctrl_v(key) || is_shift_insert(key)
+}
+
+/// `Ctrl+V` (including the raw SYN byte some consoles emit).
+pub fn is_ctrl_v(key: crossterm::event::KeyEvent) -> bool {
     use crossterm::event::{KeyCode, KeyModifiers};
     match key.code {
         KeyCode::Char('v' | 'V') if key.modifiers.contains(KeyModifiers::CONTROL) => true,
-        // Raw Ctrl+V control character (no separate CONTROL modifier).
         KeyCode::Char('\u{16}') => true,
-        KeyCode::Insert if key.modifiers == KeyModifiers::SHIFT => true,
         _ => false,
     }
+}
+
+/// `Shift+Insert`.
+pub fn is_shift_insert(key: crossterm::event::KeyEvent) -> bool {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    key.code == KeyCode::Insert && key.modifiers == KeyModifiers::SHIFT
 }
 
 /// Clipboard with an in-process fallback.
@@ -270,16 +279,18 @@ mod tests {
     fn paste_key_matches_ctrl_v_and_shift_insert() {
         let ctrl_v = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL);
         assert!(is_paste_key(ctrl_v));
+        assert!(is_ctrl_v(ctrl_v));
+        assert!(!is_shift_insert(ctrl_v));
         assert!(is_paste_key(KeyEvent::new(
             KeyCode::Char('V'),
             KeyModifiers::CONTROL
         )));
-        assert!(is_paste_key(KeyEvent::new(
-            KeyCode::Insert,
-            KeyModifiers::SHIFT
-        )));
+        let shift_ins = KeyEvent::new(KeyCode::Insert, KeyModifiers::SHIFT);
+        assert!(is_paste_key(shift_ins));
+        assert!(is_shift_insert(shift_ins));
+        assert!(!is_ctrl_v(shift_ins));
         // Raw SYN byte some consoles emit for Ctrl+V.
-        assert!(is_paste_key(KeyEvent::new(
+        assert!(is_ctrl_v(KeyEvent::new(
             KeyCode::Char('\u{16}'),
             KeyModifiers::NONE
         )));
