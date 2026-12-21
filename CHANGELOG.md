@@ -6,13 +6,6 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 
 ## [Unreleased]
 
-### Changed
-- **TUI**: Activity grouping now collapses consecutive `edit`/`write`/`delete` into `Edited` and consecutive `run` into `Ran` (same expand/collapse UX as `Explored` for `read`/`grep`/`glob`), including across empty assistant turns. Prior thinking on successful Explore/Edit/Run turns is hidden once the next assistant message arrives, so the feed no longer alternates `thinking → one tool` for edits and commands.
-
-### Fixed
-- **TUI**: `Ctrl+V` image paste on Windows no longer needs two presses, and no longer doubles pasted text. Paste runs on key-up (after Windows Terminal releases the clipboard), prefers an image when both text and image are present, and for `Ctrl+V` attaches images only so the terminal's text injection is not duplicated. `Shift+Insert` and right-click still paste text or image.
-- **TUI**: Backspace/Delete removes a whole `[Image N]` marker (and its attachment) in one step instead of character by character.
-
 ## [0.52.0]
 
 ### Changed
@@ -20,6 +13,11 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 - The model asks before it guesses on an ambiguous request: the mid and frontier prompts, the `ask` tool description and plan mode now say to call `ask` when a request has several valid product or design interpretations, before it creates todos or edits files, and to use `ask` instead of listing options in plain text.
 - The `ask` tool offers "Other…" by default, even when `options` are given. Set `allow_free_text: false` to accept only the listed options.
 - Question-card option descriptions wrap under the label instead of being cut with `…`.
+- **TUI**: Activity grouping now collapses consecutive `edit`/`write`/`delete` into `Edited` and consecutive `run` into `Ran` (same expand/collapse UX as `Explored` for `read`/`grep`/`glob`), including across empty assistant turns. Prior thinking on successful Explore/Edit/Run turns is hidden once the next assistant message arrives, so the feed no longer alternates `thinking → one tool` for edits and commands.
+
+### Fixed
+- **TUI**: `Ctrl+V` image paste on Windows no longer needs two presses, and no longer doubles pasted text. Paste runs on key-up (after Windows Terminal releases the clipboard), prefers an image when both text and image are present, and for `Ctrl+V` attaches images only so the terminal's text injection is not duplicated. `Shift+Insert` and right-click still paste text or image.
+- **TUI**: Backspace/Delete removes a whole `[Image N]` marker (and its attachment) in one step instead of character by character.
 
 ## [0.51.0]
 
