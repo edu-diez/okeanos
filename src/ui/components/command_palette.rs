@@ -100,15 +100,13 @@ impl CommandAction {
             return Some(CommandAction::Provider);
         }
         let typed = format!("/{name}");
-        Self::all().into_iter().find(|a| a.command() == typed)
+        Self::all(true).into_iter().find(|a| a.command() == typed)
     }
 
     /// Get all built-in commands.
-    pub fn all() -> Vec<CommandAction> {
-        vec![
+    pub fn all(snapshots_enabled: bool) -> Vec<CommandAction> {
+        let mut commands = vec![
             CommandAction::Help,
-            CommandAction::Undo,
-            CommandAction::Redo,
             CommandAction::Permissions,
             CommandAction::Sidebar,
             CommandAction::Todos,
@@ -122,7 +120,12 @@ impl CommandAction {
             CommandAction::Thinking,
             CommandAction::Tier,
             CommandAction::Sessions,
-        ]
+        ];
+        if snapshots_enabled {
+            commands.insert(1, CommandAction::Undo);
+            commands.insert(2, CommandAction::Redo);
+        }
+        commands
     }
 }
 
@@ -140,11 +143,12 @@ pub struct CommandPalette {
     panel_area: Cell<RRect>,
     list_area: Cell<RRect>,
     list_offset: Cell<usize>,
+    snapshots_enabled: bool,
 }
 
 impl CommandPalette {
-    pub fn new(theme: Arc<Theme>) -> Self {
-        let all = CommandAction::all();
+    pub fn new(theme: Arc<Theme>, snapshots_enabled: bool) -> Self {
+        let all = CommandAction::all(snapshots_enabled);
         let reduced_motion = theme.reduced_motion.enabled;
         Self {
             query: String::new(),
@@ -158,6 +162,7 @@ impl CommandPalette {
             panel_area: Cell::new(RRect::default()),
             list_area: Cell::new(RRect::default()),
             list_offset: Cell::new(0),
+            snapshots_enabled,
         }
     }
 
@@ -224,7 +229,7 @@ impl CommandPalette {
         self.visible = true;
         self.current_permission = None;
         self.query.clear();
-        self.filtered = CommandAction::all();
+        self.filtered = CommandAction::all(self.snapshots_enabled);
         self.list_state.select(Some(0));
     }
 
@@ -259,7 +264,7 @@ impl CommandPalette {
         self.visible = false;
         self.current_permission = None;
         self.query.clear();
-        self.filtered = CommandAction::all();
+        self.filtered = CommandAction::all(self.snapshots_enabled);
         self.list_state.select(None);
     }
 
@@ -358,9 +363,9 @@ impl CommandPalette {
     fn filter(&mut self) {
         let query = self.query.to_lowercase();
         if query.is_empty() {
-            self.filtered = CommandAction::all();
+            self.filtered = CommandAction::all(self.snapshots_enabled);
         } else {
-            self.filtered = CommandAction::all()
+            self.filtered = CommandAction::all(self.snapshots_enabled)
                 .into_iter()
                 .filter(|a| {
                     let cmd = a.command().to_lowercase();
@@ -542,7 +547,7 @@ impl CommandPalette {
 
 impl Default for CommandPalette {
     fn default() -> Self {
-        Self::new(Theme::default_dark())
+        Self::new(Theme::default_dark(), true)
     }
 }
 
@@ -558,7 +563,7 @@ mod tests {
 
     #[test]
     fn long_descriptions_end_with_an_ellipsis_inside_their_row() {
-        let mut palette = CommandPalette::new(test_theme());
+        let mut palette = CommandPalette::new(test_theme(), true);
         palette.show();
         for width in [40u16, 60, 80] {
             let area = RRect::new(0, 0, width, 24);
@@ -580,14 +585,14 @@ mod tests {
 
     #[test]
     fn test_command_palette_new() {
-        let palette = CommandPalette::new(test_theme());
+        let palette = CommandPalette::new(test_theme(), true);
         assert!(!palette.is_visible());
         assert_eq!(palette.query(), "");
     }
 
     #[test]
     fn permissions_replaces_approval_shortcuts_in_palette_and_composer() {
-        let mut palette = CommandPalette::new(test_theme());
+        let mut palette = CommandPalette::new(test_theme(), true);
         palette.show();
         for command in ["/permissions", "/approve", "/deny"] {
             let expected = (command == "/permissions").then_some(CommandAction::Permissions);
@@ -600,7 +605,7 @@ mod tests {
 
     #[test]
     fn permission_picker_starts_at_current_mode_and_only_commits_on_confirmation() {
-        let mut palette = CommandPalette::new(test_theme());
+        let mut palette = CommandPalette::new(test_theme(), true);
         let (tx, rx) = std::sync::mpsc::channel();
         palette.on_execute(move |action| tx.send(action).unwrap());
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
@@ -632,7 +637,7 @@ mod tests {
 
     #[test]
     fn permission_picker_marks_current_mode_and_accepts_mouse_selection() {
-        let mut palette = CommandPalette::new(test_theme());
+        let mut palette = CommandPalette::new(test_theme(), true);
         let (tx, rx) = std::sync::mpsc::channel();
         palette.on_execute(move |action| tx.send(action).unwrap());
         for (width, height) in [(80, 24), (120, 40)] {
@@ -664,7 +669,7 @@ mod tests {
             Some(CommandAction::Sessions)
         );
         assert_eq!(CommandAction::Sessions.command(), "/sessions");
-        assert!(CommandAction::all().contains(&CommandAction::Sessions));
+        assert!(CommandAction::all(true).contains(&CommandAction::Sessions));
         assert!(!CommandAction::Sessions.description().is_empty());
     }
 
@@ -688,7 +693,7 @@ mod tests {
 
     #[test]
     fn test_show_hide() {
-        let mut palette = CommandPalette::new(test_theme());
+        let mut palette = CommandPalette::new(test_theme(), true);
         palette.show();
         assert!(palette.is_visible());
         assert_eq!(palette.list_state.selected(), Some(0));
@@ -700,7 +705,7 @@ mod tests {
 
     #[test]
     fn test_toggle() {
-        let mut palette = CommandPalette::new(test_theme());
+        let mut palette = CommandPalette::new(test_theme(), true);
         palette.toggle();
         assert!(palette.is_visible());
         palette.toggle();
@@ -709,7 +714,7 @@ mod tests {
 
     #[test]
     fn test_filter() {
-        let mut palette = CommandPalette::new(test_theme());
+        let mut palette = CommandPalette::new(test_theme(), true);
         palette.show();
 
         // Type "/un" should match /undo
@@ -735,7 +740,7 @@ mod tests {
 
     #[test]
     fn test_key_navigation() {
-        let mut palette = CommandPalette::new(test_theme());
+        let mut palette = CommandPalette::new(test_theme(), true);
         palette.show();
 
         // Down arrow selects next
@@ -784,7 +789,7 @@ mod tests {
 
     #[test]
     fn test_on_execute_callback() {
-        let mut palette = CommandPalette::new(test_theme());
+        let mut palette = CommandPalette::new(test_theme(), true);
         let executed = std::sync::Arc::new(std::sync::Mutex::new(None));
         let executed_clone = executed.clone();
         palette.on_execute(move |action| {
@@ -813,7 +818,7 @@ mod tests {
     }
 
     fn rendered_palette() -> CommandPalette {
-        let mut palette = CommandPalette::new(test_theme());
+        let mut palette = CommandPalette::new(test_theme(), true);
         palette.show();
         let area = RRect::new(0, 0, 100, 30);
         palette.render(area, &mut Buffer::empty(area));

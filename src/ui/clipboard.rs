@@ -8,10 +8,29 @@
 use crate::model::ImagePart;
 use base64::Engine as _;
 
+/// Keys that mean "paste from the clipboard" rather than type a character.
+///
+/// Includes the ASCII SYN (`\\x16`) form some terminals emit for Ctrl+V, and
+/// matches on press *or* release: Windows Terminal often swallows the Ctrl+V
+/// press when the clipboard is image-only and only leaks the release.
 pub fn is_paste_key(key: crossterm::event::KeyEvent) -> bool {
+    is_ctrl_v(key) || is_shift_insert(key)
+}
+
+/// `Ctrl+V` (including the raw SYN byte some consoles emit).
+pub fn is_ctrl_v(key: crossterm::event::KeyEvent) -> bool {
     use crossterm::event::{KeyCode, KeyModifiers};
-    matches!(key.code, KeyCode::Char('v' | 'V')) && key.modifiers.contains(KeyModifiers::CONTROL)
-        || key.code == KeyCode::Insert && key.modifiers == KeyModifiers::SHIFT
+    match key.code {
+        KeyCode::Char('v' | 'V') if key.modifiers.contains(KeyModifiers::CONTROL) => true,
+        KeyCode::Char('\u{16}') => true,
+        _ => false,
+    }
+}
+
+/// `Shift+Insert`.
+pub fn is_shift_insert(key: crossterm::event::KeyEvent) -> bool {
+    use crossterm::event::{KeyCode, KeyModifiers};
+    key.code == KeyCode::Insert && key.modifiers == KeyModifiers::SHIFT
 }
 
 /// Clipboard with an in-process fallback.
@@ -246,6 +265,7 @@ impl Clipboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
     #[test]
     fn in_memory_roundtrip() {
@@ -253,6 +273,42 @@ mod tests {
         assert_eq!(clipboard.get_text(), None);
         clipboard.set_text("hello\nworld").unwrap();
         assert_eq!(clipboard.get_text().as_deref(), Some("hello\nworld"));
+    }
+
+    #[test]
+    fn paste_key_matches_ctrl_v_and_shift_insert() {
+        let ctrl_v = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL);
+        assert!(is_paste_key(ctrl_v));
+        assert!(is_ctrl_v(ctrl_v));
+        assert!(!is_shift_insert(ctrl_v));
+        assert!(is_paste_key(KeyEvent::new(
+            KeyCode::Char('V'),
+            KeyModifiers::CONTROL
+        )));
+        let shift_ins = KeyEvent::new(KeyCode::Insert, KeyModifiers::SHIFT);
+        assert!(is_paste_key(shift_ins));
+        assert!(is_shift_insert(shift_ins));
+        assert!(!is_ctrl_v(shift_ins));
+        // Raw SYN byte some consoles emit for Ctrl+V.
+        assert!(is_ctrl_v(KeyEvent::new(
+            KeyCode::Char('\u{16}'),
+            KeyModifiers::NONE
+        )));
+        // Release still counts: Windows Terminal may only leak the key-up.
+        let release = KeyEvent::new_with_kind(
+            KeyCode::Char('v'),
+            KeyModifiers::CONTROL,
+            KeyEventKind::Release,
+        );
+        assert!(is_paste_key(release));
+        assert!(!is_paste_key(KeyEvent::new(
+            KeyCode::Char('v'),
+            KeyModifiers::NONE
+        )));
+        assert!(!is_paste_key(KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL
+        )));
     }
 
     #[test]

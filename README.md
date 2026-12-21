@@ -13,7 +13,7 @@
 ## Why okeanos
 
 - **One binary, two front ends.** A terminal TUI and a headless/RPC mode share one code path and one JSON event stream.
-- **Safe by default.** Writes, deletes and network calls need approval (allow / deny / allow-always). Every destructive step is preceded by a git snapshot, so `/undo` and `/redo` work.
+- **Safe by default.** Writes, deletes and network calls need approval (allow / deny / allow-always). In a git repository, every destructive step is preceded by a git snapshot (auto-enabled), so `/undo` and `/redo` work. Outside a git repo, enable snapshots with `[snapshots] enabled = true` or `--snapshots`.
 - **Model-agnostic.** OpenAI-compatible endpoints (e.g. OpenRouter), Anthropic, OpenAI and Google, with named providers. Weak and local models are supported through tiered prompts, text-based tool calling and lenient tool-call parsing.
 - **No silent magic.** Hard context cap with a clear error instead of silent truncation. Optional USD budget cap. Token and cost estimates in the status bar.
 - **Inspectable.** Every message, tool call, approval and snapshot is appended to a JSONL session log you can resume, replay, export or get stats from.
@@ -122,7 +122,7 @@ Run `okeanos --help` for the full flag list.
 
 | Want to… | Use |
 |---|---|
-| Undo or redo the agent's last change | `/undo`, `/redo` |
+| Undo or redo the agent's last change | `/undo`, `/redo` (auto-enabled in git repos; otherwise `[snapshots] enabled = true` or `--snapshots`) |
 | See the plan and logs | `/todos`, `/logs` |
 | List, inspect or replay sessions | `okeanos sessions`, `stats`, `export`, `replay` |
 | Trust a project's config and MCP servers | `okeanos trust` |

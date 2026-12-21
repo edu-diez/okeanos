@@ -34,7 +34,10 @@ pub enum ComposerMouse {
 }
 
 /// Keys closer together than this are treated as a paste, not typing.
-const PASTE_BURST: std::time::Duration = std::time::Duration::from_millis(20);
+/// On Windows bracketed paste is unavailable, so pasted text arrives as
+/// keystrokes; the window must be wide enough for a terminal emulator to
+/// deliver a whole multi-line paste.
+const PASTE_BURST: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// A position in the text: (line, char column).
 type Pos = (usize, usize);
@@ -42,6 +45,41 @@ type Pos = (usize, usize);
 /// Byte offset of char column `col` in `line` (end of line if past it).
 fn byte_at(line: &str, col: usize) -> usize {
     line.char_indices().nth(col).map_or(line.len(), |(i, _)| i)
+}
+
+/// Char-column spans of `[Image N]` markers on a line: `(start, end, id)`.
+fn image_marker_spans(line: &str) -> Vec<(usize, usize, usize)> {
+    let mut spans = Vec::new();
+    let mut search_from = 0;
+    while let Some(rel) = line[search_from..].find("[Image ") {
+        let byte_start = search_from + rel;
+        let after_prefix = byte_start + "[Image ".len();
+        let rest = &line[after_prefix..];
+        let digit_len = rest.chars().take_while(|c| c.is_ascii_digit()).count();
+        if digit_len == 0 {
+            search_from = after_prefix;
+            continue;
+        }
+        let id: usize = rest[..digit_len].parse().unwrap_or(0);
+        let byte_end = after_prefix + digit_len;
+        if line.as_bytes().get(byte_end) != Some(&b']') {
+            search_from = after_prefix;
+            continue;
+        }
+        let byte_end = byte_end + 1;
+        let start = line[..byte_start].chars().count();
+        let end = line[..byte_end].chars().count();
+        spans.push((start, end, id));
+        search_from = byte_end;
+    }
+    spans
+}
+
+/// Marker that contains char column `col` (half-open `[start, end)`).
+fn marker_at(line: &str, col: usize) -> Option<(usize, usize, usize)> {
+    image_marker_spans(line)
+        .into_iter()
+        .find(|(start, end, _)| col >= *start && col < *end)
 }
 
 /// Braille frames of the "working" indicator, advanced every [`SPINNER_MS`].
@@ -848,11 +886,32 @@ impl InputComposer {
         true
     }
 
+    /// Remove the `[Image N]` marker spanning `start..end` on the current line and drop its image.
+    fn delete_marker_span(&mut self, start: usize, end: usize, id: usize) {
+        let line = &mut self.lines[self.cursor_line];
+        let from = byte_at(line, start);
+        let to = byte_at(line, end);
+        line.drain(from..to);
+        self.cursor_col = start;
+        self.pending_images.retain(|(marker, _)| *marker != id);
+        if self.pending_images.is_empty() {
+            self.next_image_marker = 1;
+        }
+        self.sync_pending_images();
+    }
+
     fn handle_backspace(&mut self) {
         if self.delete_selection() {
             return;
         }
         if self.cursor_col > 0 {
+            let line = &self.lines[self.cursor_line];
+            // Backspace deletes the char before the cursor; if that char is inside an
+            // `[Image N]` marker, remove the whole marker in one step.
+            if let Some((start, end, id)) = marker_at(line, self.cursor_col - 1) {
+                self.delete_marker_span(start, end, id);
+                return;
+            }
             if let Some(line) = self.lines.get_mut(self.cursor_line) {
                 let end = byte_at(line, self.cursor_col);
                 let start = byte_at(line, self.cursor_col - 1);
@@ -874,7 +933,12 @@ impl InputComposer {
             return;
         }
         if self.cursor_col < self.line_len(self.cursor_line) {
-            // Delete character at cursor
+            let line = &self.lines[self.cursor_line];
+            // Delete removes the char at the cursor; take the whole `[Image N]` if hit.
+            if let Some((start, end, id)) = marker_at(line, self.cursor_col) {
+                self.delete_marker_span(start, end, id);
+                return;
+            }
             let line = &mut self.lines[self.cursor_line];
             let start = byte_at(line, self.cursor_col);
             let end = byte_at(line, self.cursor_col + 1);
@@ -2116,17 +2180,63 @@ mod tests {
     }
 
     #[test]
-    fn test_backspace_deleting_marker_prunes_pending_image() {
+    fn test_backspace_deletes_whole_image_marker() {
+        let mut composer = InputComposer::new(test_theme());
+        let image = crate::model::ImagePart {
+            media_type: "image/png".to_string(),
+            data: "base64data".to_string(),
+        };
+        composer.insert_text("hi ");
+        composer.paste_image(image);
+        assert_eq!(composer.get_input(), "hi [Image 1]");
+        assert!(composer.has_pending_images());
+        // One Backspace at the end removes the whole marker, not just `]`.
+        composer.handle_backspace();
+        assert_eq!(composer.get_input(), "hi ");
+        assert!(!composer.has_pending_images());
+        assert_eq!(composer.cursor_col, 3);
+    }
+
+    #[test]
+    fn test_delete_removes_whole_image_marker() {
         let mut composer = InputComposer::new(test_theme());
         let image = crate::model::ImagePart {
             media_type: "image/png".to_string(),
             data: "base64data".to_string(),
         };
         composer.paste_image(image);
-        assert!(composer.has_pending_images());
-        // Backspace corrupts `[Image 1]` -> `[Image 1` so the image is detached.
-        composer.handle_backspace();
+        composer.insert_text(" x");
+        assert_eq!(composer.get_input(), "[Image 1] x");
+        // Place cursor on the `[` and Delete once.
+        composer.cursor_col = 0;
+        composer.handle_delete();
+        assert_eq!(composer.get_input(), " x");
         assert!(!composer.has_pending_images());
+    }
+
+    #[test]
+    fn test_backspace_inside_marker_removes_whole_marker() {
+        let mut composer = InputComposer::new(test_theme());
+        composer.paste_image(crate::model::ImagePart {
+            media_type: "image/png".to_string(),
+            data: "base64data".to_string(),
+        });
+        // Cursor in the middle of `[Image 1]` (after "Image").
+        composer.cursor_col = 6;
+        composer.handle_backspace();
+        assert_eq!(composer.get_input(), "");
+        assert!(!composer.has_pending_images());
+    }
+
+    #[test]
+    fn test_image_marker_spans_finds_markers() {
+        assert_eq!(image_marker_spans(""), &[]);
+        assert_eq!(image_marker_spans("nope"), &[]);
+        assert_eq!(image_marker_spans("[Image 1]"), &[(0, 9, 1)]);
+        assert_eq!(
+            image_marker_spans("a [Image 2] b [Image 10]"),
+            &[(2, 11, 2), (14, 24, 10)]
+        );
     }
 
     #[test]

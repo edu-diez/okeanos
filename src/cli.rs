@@ -428,7 +428,7 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub dry_run: bool,
 
-    /// Enable git snapshots (opt-in, default: false).
+    /// Enable git snapshots (auto-enabled when .git directory exists).
     #[arg(long, global = true)]
     pub snapshots: bool,
 }

@@ -128,6 +128,8 @@ pub struct TerminalApp {
     provider_reload_requested: bool,
     /// Shutdown sender for the current turn (to interrupt model generation)
     pub turn_shutdown_tx: Option<mpsc::Sender<()>>,
+    /// Debounce image paste so a Windows Ctrl+V press+release does not attach twice.
+    last_image_paste_at: Option<Instant>,
 }
 
 impl TerminalApp {
@@ -137,6 +139,7 @@ impl TerminalApp {
         session_manager: Option<
             std::sync::Arc<tokio::sync::Mutex<crate::session::log::SessionManager>>,
         >,
+        snapshots_enabled: bool,
         #[cfg(feature = "markdown")] render_mode: crate::ui::components::markdown::RenderMode,
     ) -> Result<Self> {
         let theme_manager = ThemeManager::new(theme_variant)?;
@@ -198,7 +201,7 @@ impl TerminalApp {
         let status_bar = StatusBar::new(theme.clone());
         let log_tail = LogTailPanel::new(theme.clone());
         let approval_modal = ApprovalModal::new(theme.clone());
-        let command_palette = CommandPalette::new(theme.clone());
+        let command_palette = CommandPalette::new(theme.clone(), snapshots_enabled);
         let input_composer = InputComposer::new(theme.clone());
         let welcome_screen =
             WelcomeScreen::new(theme.clone(), env!("CARGO_PKG_VERSION").to_string());
@@ -281,6 +284,7 @@ impl TerminalApp {
             provider_configured: false,
             provider_reload_requested: false,
             turn_shutdown_tx: None,
+            last_image_paste_at: None,
         })
     }
 
@@ -852,7 +856,8 @@ impl TerminalApp {
             if event::poll(Duration::from_millis(16))? {
                 match event::read()? {
                     CrosstermEvent::Key(key)
-                        if key.kind != crossterm::event::KeyEventKind::Release =>
+                        if key.kind != crossterm::event::KeyEventKind::Release
+                            || clipboard::is_paste_key(key) =>
                     {
                         if self.handle_key(key).await? {
                             continue;
@@ -869,7 +874,8 @@ impl TerminalApp {
             if let Some(ref mut rx) = self.composer_rx
                 && let Ok(submission) = rx.try_recv()
             {
-                self.handle_user_prompt(submission.text).await;
+                self.handle_user_prompt(submission.text, submission.images)
+                    .await;
             }
 
             // Check for command palette actions
@@ -924,7 +930,7 @@ impl TerminalApp {
     }
 
     /// Handle a user prompt from the input composer.
-    async fn handle_user_prompt(&mut self, prompt: String) {
+    async fn handle_user_prompt(&mut self, prompt: String, images: Vec<crate::model::ImagePart>) {
         // Hide welcome screen on first user input
         if self.welcome_screen.is_visible() {
             self.welcome_screen.hide();
@@ -938,7 +944,10 @@ impl TerminalApp {
             tool_call_id: None,
             ts: current_timestamp(),
             thinking: None,
-            extras: Default::default(),
+            extras: crate::model::MessageExtras {
+                images: images.clone(),
+                ..Default::default()
+            },
         };
         let _ = self.event_tx.send(crate::events::Event::Message(user_msg));
 
@@ -948,7 +957,16 @@ impl TerminalApp {
 
     /// Handle pasted text (bracketed paste). Goes to the overlay that takes text, else the
     /// composer when it is accepting input.
+    ///
+    /// An empty paste is the signal some terminals send when the clipboard holds
+    /// non-text content (typically an image); we then read the image ourselves.
     pub fn handle_paste(&mut self, text: &str) {
+        if text.is_empty() {
+            if let Some(image) = self.clipboard_image_with_retry() {
+                self.handle_image_paste(image);
+            }
+            return;
+        }
         if self.config_modal.is_visible() {
             self.config_modal.paste(text);
         } else if self.model_picker.is_visible() {
@@ -969,8 +987,41 @@ impl TerminalApp {
         }
     }
 
+    /// Paste text or an image from the system clipboard (Ctrl+V / Shift+Insert / right-click).
+    ///
+    /// Prefers an image when both are present so a screenshot that also carries
+    /// incidental text (HTML/URL) still attaches as `[Image N]`.
+    pub fn paste_from_clipboard(&mut self) {
+        if let Some(image) = self.clipboard_image_with_retry() {
+            self.handle_image_paste(image);
+        } else if let Some(text) = self.clipboard.get_text() {
+            self.handle_paste(&text);
+        }
+    }
+
+    /// Read a clipboard image, retrying briefly when the terminal still holds the lock
+    /// (common on Windows right as Ctrl+V is handled).
+    fn clipboard_image_with_retry(&mut self) -> Option<crate::model::ImagePart> {
+        for attempt in 0..4 {
+            if let Some(image) = self.clipboard.get_image() {
+                return Some(image);
+            }
+            if attempt + 1 < 4 {
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }
+        None
+    }
+
     /// Paste an image into the composer only when no modal or overlay is active.
     pub fn handle_image_paste(&mut self, image: crate::model::ImagePart) {
+        // Press+release (or a retried read) can fire twice; skip a duplicate chord.
+        if self
+            .last_image_paste_at
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(400))
+        {
+            return;
+        }
         if !self.welcome_screen.is_visible()
             && !self.config_modal.is_visible()
             && !self.model_picker.is_visible()
@@ -982,6 +1033,7 @@ impl TerminalApp {
             && !self.command_palette.is_visible()
             && !self.status_bar.is_popup_open()
         {
+            self.last_image_paste_at = Some(Instant::now());
             self.input_composer.paste_image(image);
         }
     }
@@ -1091,11 +1143,7 @@ impl TerminalApp {
                 return;
             }
             ComposerMouse::Paste => {
-                if let Some(text) = self.clipboard.get_text() {
-                    self.input_composer.paste(&text);
-                } else if let Some(image) = self.clipboard.get_image() {
-                    self.input_composer.paste_image(image);
-                }
+                self.paste_from_clipboard();
                 return;
             }
         }
@@ -1135,10 +1183,22 @@ impl TerminalApp {
         }
 
         if !self.welcome_screen.is_visible() && clipboard::is_paste_key(key) {
-            if let Some(text) = self.clipboard.get_text() {
-                self.handle_paste(&text);
-            } else if let Some(image) = self.clipboard.get_image() {
-                self.handle_image_paste(image);
+            // Windows Terminal races the clipboard on Ctrl+V press (and also injects
+            // text keystrokes). Act on key-*up* only: image paste after the lock is
+            // free, and never arboard-paste text for Ctrl+V (that would duplicate the
+            // terminal's injection). Shift+Insert still pastes text or image on release.
+            #[cfg(windows)]
+            let fire = key.kind == crossterm::event::KeyEventKind::Release;
+            #[cfg(not(windows))]
+            let fire = key.kind != crossterm::event::KeyEventKind::Release;
+            if fire {
+                if cfg!(windows) && clipboard::is_ctrl_v(key) {
+                    if let Some(image) = self.clipboard_image_with_retry() {
+                        self.handle_image_paste(image);
+                    }
+                } else {
+                    self.paste_from_clipboard();
+                }
             }
             return Ok(true);
         }
@@ -1809,7 +1869,7 @@ mod tests {
                         &mut logs,
                         &ApprovalModal::new(theme.clone()),
                         &QuestionCard::new(theme.clone()),
-                        &CommandPalette::new(theme.clone()),
+                        &CommandPalette::new(theme.clone(), true),
                         &mut composer,
                         &welcome,
                         &ConfigModal::new(theme.clone()),

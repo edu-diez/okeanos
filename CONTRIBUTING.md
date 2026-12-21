@@ -20,6 +20,12 @@ just check   # cargo fmt --check, cargo clippy -- -D warnings, cargo test
 
 CI additionally runs clippy with `--all-targets --all-features` on several operating systems, so consider running that locally too.
 
+A pre-commit hook lives in [`.githooks/pre-commit`](.githooks/pre-commit) and runs `cargo fmt --check --all` and `cargo clippy` on every commit. Enable it once:
+
+```sh
+git config core.hooksPath .githooks
+```
+
 ## Guidelines
 
 - Read [docs/architecture.md](docs/architecture.md) first. Key rule: the harness library never depends on `ui`, `headless` or `cli`.

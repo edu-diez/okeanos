@@ -6,10 +6,18 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 
 ## [Unreleased]
 
+## [0.52.0]
+
 ### Changed
+- **Git snapshots auto-enabled in git repos**: Snapshots (for `/undo` and `/redo`) are now automatically enabled when the project root contains a `.git` directory. They can still be explicitly controlled via `[snapshots] enabled = true/false` in config or the `--snapshots` CLI flag. When snapshots are disabled, `/undo` and `/redo` no longer appear in the command palette.
 - The model asks before it guesses on an ambiguous request: the mid and frontier prompts, the `ask` tool description and plan mode now say to call `ask` when a request has several valid product or design interpretations, before it creates todos or edits files, and to use `ask` instead of listing options in plain text.
 - The `ask` tool offers "Other…" by default, even when `options` are given. Set `allow_free_text: false` to accept only the listed options.
 - Question-card option descriptions wrap under the label instead of being cut with `…`.
+- **TUI**: Activity grouping now collapses consecutive `edit`/`write`/`delete` into `Edited` and consecutive `run` into `Ran` (same expand/collapse UX as `Explored` for `read`/`grep`/`glob`), including across empty assistant turns. Prior thinking on successful Explore/Edit/Run turns is hidden once the next assistant message arrives, so the feed no longer alternates `thinking → one tool` for edits and commands.
+
+### Fixed
+- **TUI**: `Ctrl+V` image paste on Windows no longer needs two presses, and no longer doubles pasted text. Paste runs on key-up (after Windows Terminal releases the clipboard), prefers an image when both text and image are present, and for `Ctrl+V` attaches images only so the terminal's text injection is not duplicated. `Shift+Insert` and right-click still paste text or image.
+- **TUI**: Backspace/Delete removes a whole `[Image N]` marker (and its attachment) in one step instead of character by character.
 
 ## [0.51.0]
 
