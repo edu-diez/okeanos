@@ -382,8 +382,8 @@ impl TerminalApp {
         }
     }
 
-    pub fn set_workspace(&mut self, cwd: std::path::PathBuf) {
-        self.project = project::ProjectWatcher::new(cwd);
+    pub fn set_workspace(&mut self, cwd: std::path::PathBuf, project_name: Option<String>) {
+        self.project = project::ProjectWatcher::with_name(cwd, project_name);
         self.input_composer.set_project(self.project.info().clone());
     }
 

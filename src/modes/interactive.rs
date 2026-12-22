@@ -260,7 +260,7 @@ pub(crate) async fn run_interactive_tui(
     )
     .context("failed to create TUI app")?;
 
-    tui_app.set_workspace(cwd.clone());
+    tui_app.set_workspace(cwd.clone(), None);
 
     // Set provider/model configuration status for welcome screen
     let show_thinking = config

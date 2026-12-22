@@ -11,6 +11,7 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 
 ### Fixed
 - Switching TUI tabs now redraws the screen correctly instead of leaving missing characters or stale content.
+- Isolated tabs show the project name and current branch instead of repeating the session ID as the folder name.
 
 ## [0.52.0]
 

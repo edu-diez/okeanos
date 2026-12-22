@@ -33,15 +33,24 @@ impl ProjectInfo {
 #[derive(Debug)]
 pub struct ProjectWatcher {
     dir: PathBuf,
+    name: Option<String>,
     info: ProjectInfo,
     read_at: Instant,
 }
 
 impl ProjectWatcher {
     pub fn new(dir: PathBuf) -> Self {
-        let info = ProjectInfo::read(&dir);
+        Self::with_name(dir, None)
+    }
+
+    pub fn with_name(dir: PathBuf, name: Option<String>) -> Self {
+        let mut info = ProjectInfo::read(&dir);
+        if let Some(name) = &name {
+            info.name.clone_from(name);
+        }
         Self {
             dir,
+            name,
             info,
             read_at: Instant::now(),
         }
@@ -57,7 +66,10 @@ impl ProjectWatcher {
             return None;
         }
         self.read_at = now;
-        let info = ProjectInfo::read(&self.dir);
+        let mut info = ProjectInfo::read(&self.dir);
+        if let Some(name) = &self.name {
+            info.name.clone_from(name);
+        }
         if info == self.info {
             return None;
         }
@@ -164,5 +176,22 @@ mod tests {
         let changed = watcher.poll(start + REFRESH).cloned();
         assert_eq!(changed.and_then(|i| i.branch).as_deref(), Some("next"));
         assert!(watcher.poll(start + REFRESH * 2).is_none(), "unchanged");
+    }
+
+    #[test]
+    fn watcher_keeps_project_name_and_reads_workspace_branch() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join(".git")).unwrap();
+        let head = root.path().join(".git/HEAD");
+        std::fs::write(&head, "ref: refs/heads/okeanos/session/id\n").unwrap();
+        let mut watcher =
+            ProjectWatcher::with_name(root.path().to_path_buf(), Some("project".into()));
+        assert_eq!(watcher.info().name, "project");
+        assert_eq!(watcher.info().branch.as_deref(), Some("okeanos/session/id"));
+
+        std::fs::write(&head, "ref: refs/heads/topic\n").unwrap();
+        let changed = watcher.poll(watcher.read_at + REFRESH).unwrap();
+        assert_eq!(changed.name, "project");
+        assert_eq!(changed.branch.as_deref(), Some("topic"));
     }
 }

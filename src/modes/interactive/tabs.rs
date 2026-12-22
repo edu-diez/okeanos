@@ -644,7 +644,9 @@ async fn create_session_in_workspace(
         Some(previous.get_current_model()),
     );
     app.set_current_model(&previous.get_current_model());
-    app.set_workspace(cwd.to_path_buf());
+    let worktrees = okeanos::session::session_storage_root(root).join("worktrees");
+    let project_name = workspace_project_name(cwd, root, &worktrees);
+    app.set_workspace(cwd.to_path_buf(), project_name);
     let (messages, todos) = replay_events(&events);
     let mut selected_config = Config::load_raw(cli.root.as_deref())?;
     let name = previous.get_current_model();
@@ -832,6 +834,16 @@ pub(super) fn workspace_scope(
     .map_err(anyhow::Error::msg)
 }
 
+fn workspace_project_name(cwd: &Path, root: &Path, worktrees: &Path) -> Option<String> {
+    let cwd = std::fs::canonicalize(cwd).ok()?;
+    let worktrees = std::fs::canonicalize(worktrees).ok()?;
+    if !cwd.starts_with(worktrees) {
+        return None;
+    }
+    root.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -839,6 +851,23 @@ mod tests {
     use okeanos::model::mock::MockResponse;
     use okeanos::tool::{Tool, ToolError, ToolExecutionResult, ToolSpec};
     use tokio::sync::{Notify, Semaphore};
+
+    #[test]
+    fn managed_workspaces_use_project_name_without_changing_shared_workspace_labels() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        let worktrees = temp.path().join("worktrees");
+        let workspace = worktrees.join("session-id");
+        let shared = temp.path().join("other");
+        for path in [&root, &workspace, &shared] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        assert_eq!(
+            workspace_project_name(&workspace, &root, &worktrees).as_deref(),
+            Some("project")
+        );
+        assert_eq!(workspace_project_name(&shared, &root, &worktrees), None);
+    }
 
     struct Gate {
         started: Arc<Notify>,
