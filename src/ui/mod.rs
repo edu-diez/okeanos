@@ -389,8 +389,13 @@ impl TerminalApp {
 
     pub fn swap_terminal(&mut self, other: &mut Self) -> Result<()> {
         let area = ratatui::layout::Rect::new(0, 0, other.width, other.height);
-        std::mem::swap(&mut self.terminal_owned, &mut other.terminal_owned);
-        let result = exchange_and_resize(&mut self.terminal, &mut other.terminal, area);
+        let result = exchange_and_resize(
+            &mut self.terminal,
+            &mut other.terminal,
+            &mut self.terminal_owned,
+            &mut other.terminal_owned,
+            area,
+        );
         self.resize_view(area.width, area.height);
         result?;
         Ok(())
@@ -1986,10 +1991,16 @@ fn set_bracketed_paste(enable: bool) {
 fn exchange_and_resize<B: ratatui::backend::Backend>(
     next: &mut Terminal<B>,
     active: &mut Terminal<B>,
+    next_owned: &mut bool,
+    active_owned: &mut bool,
     area: ratatui::layout::Rect,
 ) -> std::result::Result<(), B::Error> {
     std::mem::swap(next, active);
-    next.resize(area)
+    std::mem::swap(next_owned, active_owned);
+    if *next_owned {
+        next.resize(area)?;
+    }
+    Ok(())
 }
 
 impl Drop for TerminalApp {
@@ -2014,23 +2025,45 @@ mod tests {
 
     #[test]
     fn terminal_ownership_follows_focused_session() {
-        let make_app = || {
-            TerminalApp::new_session(
-                ThemeVariant::Dark,
-                None,
-                false,
-                #[cfg(feature = "markdown")]
-                crate::ui::components::RenderMode::Auto,
-            )
-            .unwrap()
-        };
-        let mut first = make_app();
-        let mut second = make_app();
-        first.terminal_owned = true;
-        first.swap_terminal(&mut second).unwrap();
-        assert!(!first.terminal_owned);
-        assert!(second.terminal_owned);
-        second.terminal_owned = false;
+        use ratatui::{backend::TestBackend, layout::Rect};
+
+        let mut active = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut parked = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut active_owned = true;
+        let mut parked_owned = false;
+        exchange_and_resize(
+            &mut parked,
+            &mut active,
+            &mut parked_owned,
+            &mut active_owned,
+            Rect::new(0, 0, 80, 24),
+        )
+        .unwrap();
+        assert!(parked_owned);
+        assert!(!active_owned);
+    }
+
+    #[test]
+    fn exchanging_unowned_views_does_not_clear_a_terminal() {
+        use ratatui::{backend::TestBackend, layout::Rect, widgets::Paragraph};
+
+        let area = Rect::new(0, 0, 80, 24);
+        let mut active = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut parked = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut active_owned = false;
+        let mut parked_owned = false;
+        active
+            .draw(|frame| frame.render_widget(Paragraph::new("keep"), area))
+            .unwrap();
+        exchange_and_resize(
+            &mut parked,
+            &mut active,
+            &mut parked_owned,
+            &mut active_owned,
+            area,
+        )
+        .unwrap();
+        assert_eq!(parked.backend().buffer()[(0, 0)].symbol(), "k");
     }
 
     #[test]
@@ -2044,12 +2077,21 @@ mod tests {
             let area = Rect::new(0, 0, width, height);
             let mut active = Terminal::new(TestBackend::new(width, height)).unwrap();
             let mut parked = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut active_owned = true;
+            let mut parked_owned = false;
             active
                 .draw(|frame| frame.render_widget(Paragraph::new("Shared text in tab one"), area))
                 .unwrap();
 
             active.backend_mut().clear().unwrap();
-            exchange_and_resize(&mut parked, &mut active, area).unwrap();
+            exchange_and_resize(
+                &mut parked,
+                &mut active,
+                &mut parked_owned,
+                &mut active_owned,
+                area,
+            )
+            .unwrap();
             parked
                 .draw(|frame| frame.render_widget(Paragraph::new("Shared text in tab two"), area))
                 .unwrap();
@@ -2059,7 +2101,14 @@ mod tests {
             assert!(row.starts_with("Shared text in tab two"), "{row}");
 
             parked.backend_mut().clear().unwrap();
-            exchange_and_resize(&mut active, &mut parked, area).unwrap();
+            exchange_and_resize(
+                &mut active,
+                &mut parked,
+                &mut active_owned,
+                &mut parked_owned,
+                area,
+            )
+            .unwrap();
             active
                 .draw(|frame| frame.render_widget(Paragraph::new("Shared text in tab one"), area))
                 .unwrap();
