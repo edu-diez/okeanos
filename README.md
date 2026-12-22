@@ -10,6 +10,8 @@
 
 Give okeanos a task in your repository: it can explore code, edit files and run commands while you follow along. Use it interactively in the TUI or connect it to scripts and editors through its headless interfaces.
 
+Under the hood, its model-agnostic [agent harness](docs/architecture.md) coordinates the model, tools, permissions and session state.
+
 > **Status:** early and fast-moving (v0.x). Interfaces, config keys and the event schema may change between releases.
 
 ## Why okeanos
