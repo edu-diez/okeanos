@@ -122,12 +122,23 @@ Run `okeanos --help` for the full flag list.
 
 | Want to… | Use |
 |---|---|
+| Open the TUI command palette | `Ctrl+P` |
+| Create, switch or close a TUI tab | `Ctrl+N`, `Ctrl+Tab` (or `/tabs`), `Ctrl+W` |
+| Restore an earlier session in the TUI | `/sessions` when the current tab is idle |
+| Change provider or model in the TUI | `/provider`, `/model` |
+| Inspect or compact the context | `/context`, `/compact` |
+| Steer a running turn or queue the next prompt | `Enter` or `Alt+Enter` in the TUI composer |
+| Cancel the current turn or quit | `Esc` or `Ctrl+C` (outside dialogs); `Ctrl+Q` quits the TUI |
 | Undo or redo the agent's last change | `/undo`, `/redo` (auto-enabled in git repos; otherwise `[snapshots] enabled = true` or `--snapshots`) |
 | See the plan and logs | `/todos`, `/logs` |
 | List, inspect or replay sessions | `okeanos sessions`, `stats`, `export`, `replay` |
 | Trust a project's config and MCP servers | `okeanos trust` |
 | Drive it from an editor | `okeanos --acp` |
 | Drive it from your own program | `okeanos --rpc` or `--headless` |
+
+TUI tabs run independently, including while unfocused. In a Git project, a new tab defaults to a persistent isolated worktree starting at `HEAD`; uncommitted and ignored files are not copied. You can explicitly use a shared checkout instead, but concurrent edits can conflict. Closing a tab preserves its worktree by default; optional cleanup refuses dirty worktrees.
+
+By default, session logs are stored in the user's data directory, outside the project. Set `OKEANOS_SESSIONS_DIR` to choose another location.
 
 Project-local config (`okeanos.toml`, `.mcp.json`, `.okeanos/agents/*.toml`) is only honored after `okeanos trust`.
 
