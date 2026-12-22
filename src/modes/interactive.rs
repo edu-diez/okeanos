@@ -1,5 +1,8 @@
 use crate::prelude::*;
 
+#[cfg(feature = "tui")]
+mod tabs;
+
 pub(crate) async fn run_interactive(
     cli: &Cli,
     config: &Config,
@@ -52,7 +55,11 @@ pub(crate) async fn run_interactive_tui(
         std::fs::canonicalize(project_root).context("failed to resolve project root")?;
 
     // Determine CWD
-    let cwd = std::env::current_dir().context("failed to get CWD")?;
+    let mut cwd = if cli.root.is_some() {
+        project_root.clone()
+    } else {
+        std::env::current_dir().context("failed to get CWD")?
+    };
 
     // Create session manager with rotation config
     let mut session_manager =
@@ -64,6 +71,9 @@ pub(crate) async fn run_interactive_tui(
         if let Some(resume_id) = &cli.resume {
             // Resume existing session
             eprintln!("Resuming session: {}", resume_id);
+            let (header, _, _) = session_manager.load_session(resume_id)?;
+            cwd = std::fs::canonicalize(&header.cwd)
+                .context("session workspace is missing; restore its worktree before resuming")?;
             // The new session's log starts with a copy of the resumed one's events.
             let resumed = session_manager
                 .resume_session(resume_id, &cwd, &project_root)
@@ -137,7 +147,10 @@ pub(crate) async fn run_interactive_tui(
         || project_root.join(".git").exists();
 
     let snapshot_store = if snapshots_enabled {
-        Some(SnapshotStore::new(&project_root).context("failed to create snapshot store")?)
+        Some(
+            SnapshotStore::for_session(&cwd, &session_id)
+                .context("failed to create snapshot store")?,
+        )
     } else {
         None
     };
@@ -164,7 +177,7 @@ pub(crate) async fn run_interactive_tui(
         config,
         model_capabilities,
         generation_params,
-        &project_root,
+        &cwd,
         &cwd,
         &model_tools.todos,
     )?;
@@ -247,6 +260,8 @@ pub(crate) async fn run_interactive_tui(
     )
     .context("failed to create TUI app")?;
 
+    tui_app.set_workspace(cwd.clone());
+
     // Set provider/model configuration status for welcome screen
     let show_thinking = config
         .ui
@@ -258,7 +273,21 @@ pub(crate) async fn run_interactive_tui(
         })
         .unwrap_or_default();
     tui_app.conversation.set_show_thinking(show_thinking);
-    tui_app.conversation.load_events(&restored_events);
+    if cli.resume.is_some() {
+        tui_app.show_restored_session(
+            &restored_events,
+            model_tools
+                .todos
+                .list()
+                .into_iter()
+                .map(|item| okeanos::events::Todo {
+                    id: item.id,
+                    title: item.title,
+                    done: item.done,
+                })
+                .collect(),
+        );
+    }
     tui_app.set_permission_mode(permission_mode);
     tui_app.set_current_model(&model_name);
     let config_root = cli.root.clone();
@@ -305,11 +334,12 @@ pub(crate) async fn run_interactive_tui(
         tui_app.event_sender(),
     )
     .with_policy(policy)
-    .with_hooks(build_hooks(config, &project_root))
+    .with_hooks(build_hooks(config, &cwd))
     .with_approval_receiver(approval_rx)
     .with_answer_receiver(answer_rx)
     .with_steering(tui_app.steer_inbox())
-    .with_project_root(project_root.clone())
+    .with_project_root(cwd.clone())
+    .with_workspace_scope(tabs::workspace_scope(config, &cwd)?)
     .with_compaction(okeanos::context::CompactionConfig::from_section(
         config.compaction.as_ref(),
     ))
@@ -342,8 +372,10 @@ pub(crate) async fn run_interactive_tui(
     // Run the combined TUI + ReAct loop (single task). A prompt given on the command line
     // is submitted like one typed into the composer, so the UI is live while it runs.
     let initial_prompt = (!initial_prompt.is_empty()).then_some(initial_prompt);
-    run_tui_and_loop(
+    tabs::run(
         cli,
+        config,
+        project_root,
         tui_app,
         loop_,
         composer_rx,
@@ -390,6 +422,7 @@ fn interactive_model_settings(
         .max(1);
     let mut tools =
         okeanos::tool::builtin_registry(caps.tier, caps.max_context, caps.edit_format, todos);
+    tools.rebind_workspace_scope(tabs::workspace_scope(config, cwd)?);
     register_memory_tool(&mut tools, &memory_cfg, resource_tier, project_root);
     register_skill_tool(&mut tools, skills_dir, project_root);
     Ok(okeanos::harness::react::ProviderModelSettings {
@@ -665,7 +698,7 @@ mod tests {
 
 /// Replace the loop's history and the shared todo list with a restored session's. Returns how
 /// many messages did not fit under the context cap.
-#[cfg(feature = "tui")]
+#[cfg(all(test, feature = "tui"))]
 fn apply_restored_history(
     loop_: &mut okeanos::harness::react::ReactLoop<ActiveModel>,
     model_tools: &InteractiveModelTools,
@@ -675,374 +708,6 @@ fn apply_restored_history(
     // The todo list first: the loop copies it into its compaction state.
     model_tools.todos.replace(todos.list());
     loop_.restore_history(messages)
-}
-
-/// Restore an earlier session into the running TUI (`/sessions`, FR-86).
-///
-/// Like `--resume` at startup, the running session's log is closed and a new one starts. The
-/// loop keeps its model, tools, snapshots and cost total; its history, the shared todo list
-/// and the panes are replaced. Nothing changes when the session cannot be read or the new log
-/// cannot be started.
-#[cfg(feature = "tui")]
-async fn restore_session(
-    loop_: &mut okeanos::harness::react::ReactLoop<ActiveModel>,
-    tui_app: &mut okeanos::ui::TerminalApp,
-    model_tools: &InteractiveModelTools,
-    session_manager: &std::sync::Arc<tokio::sync::Mutex<okeanos::session::log::SessionManager>>,
-    id: &str,
-) {
-    use okeanos::events::LogLevel;
-
-    let cwd = match std::env::current_dir() {
-        Ok(cwd) => cwd,
-        Err(error) => {
-            tui_app
-                .emit_log(
-                    LogLevel::Error,
-                    format!("Could not restore session {id}: failed to get CWD: {error}"),
-                )
-                .await;
-            return;
-        }
-    };
-    let project_root = loop_.project_root().cloned().unwrap_or_else(|| cwd.clone());
-
-    let started = {
-        let mut manager = session_manager.lock().await;
-        // The new log starts with a copy of the restored events; the running one is flushed
-        // and closed.
-        manager
-            .resume_session(id, &cwd, &project_root)
-            .map(|resumed| (resumed.events, resumed.warnings))
-    };
-    let (events, warnings) = match started {
-        Ok(loaded) => loaded,
-        Err(error) => {
-            tui_app
-                .emit_log(
-                    LogLevel::Error,
-                    format!("Could not restore session {id}: {error}"),
-                )
-                .await;
-            return;
-        }
-    };
-
-    let (messages, todos) = replay_events(&events);
-    let message_count = messages.len();
-    let left_out = apply_restored_history(loop_, model_tools, messages, &todos);
-    tui_app.show_restored_session(
-        &events,
-        todos
-            .list()
-            .into_iter()
-            .map(|item| okeanos::events::Todo {
-                id: item.id,
-                title: item.title,
-                done: item.done,
-            })
-            .collect(),
-    );
-
-    tui_app
-        .emit_log(
-            LogLevel::Info,
-            format!("Restored session {id} ({message_count} messages)."),
-        )
-        .await;
-    for warning in warnings {
-        tui_app
-            .emit_log(LogLevel::Warn, format!("Session load: {warning}"))
-            .await;
-    }
-    if left_out > 0 {
-        tui_app
-            .emit_log(
-                LogLevel::Warn,
-                format!(
-                    "{left_out} messages did not fit the context window and were left out. Use /compact or a larger context."
-                ),
-            )
-            .await;
-    }
-}
-
-/// Run the TUI and ReAct loop in a single task.
-///
-/// The UI keeps rendering and handling input while a turn runs (the turn future is polled
-/// between frames), so tokens stream in, approvals can be answered and Esc/Ctrl+C can
-/// cancel. `initial_prompt` is submitted first, like a typed prompt.
-#[cfg(feature = "tui")]
-#[allow(clippy::too_many_arguments)]
-async fn run_tui_and_loop(
-    cli: &Cli,
-    mut tui_app: okeanos::ui::TerminalApp,
-    mut loop_: okeanos::harness::react::ReactLoop<ActiveModel>,
-    mut composer_rx: tokio::sync::mpsc::Receiver<okeanos::ui::components::ComposerSubmission>,
-    session_manager: std::sync::Arc<tokio::sync::Mutex<okeanos::session::log::SessionManager>>,
-    (initial_prompt, startup_warning): (Option<String>, Option<String>),
-    mut model_tools: InteractiveModelTools,
-) -> anyhow::Result<()> {
-    // Set up signal handling for graceful shutdown
-    let (shutdown_tx, mut shutdown_rx) = tokio::sync::mpsc::channel(1);
-    tokio::spawn(async move {
-        #[cfg(unix)]
-        {
-            let mut sigint =
-                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-                    .expect("failed to install SIGINT handler");
-            sigint.recv().await;
-        }
-        #[cfg(windows)]
-        {
-            let mut ctrl_c =
-                tokio::signal::windows::ctrl_c().expect("failed to install Ctrl-C handler");
-            ctrl_c.recv().await;
-        }
-        let _ = shutdown_tx.send(()).await;
-    });
-
-    // The session log gets its own subscriber, so the UI draining its events doesn't
-    // starve it.
-    let mut log_rx = tui_app.event_sender().subscribe();
-    let had_startup_warning = startup_warning.is_some();
-    if let Some(warning) = startup_warning {
-        tui_app.welcome_screen.hide();
-        tui_app
-            .emit_log(okeanos::events::LogLevel::Warn, warning)
-            .await;
-        if tui_app.provider_configured {
-            tui_app.open_model_picker().await;
-        } else {
-            tui_app.open_config_modal();
-        }
-    }
-    loop_.emit_status().await;
-    // Tier prompts wait for the startup overlays (model picker, config) to close.
-    let mut tier_prompt_due = if !had_startup_warning && tui_app.provider_configured {
-        tier_prompt_for(cli, &loop_, &tui_app.get_current_model())
-    } else {
-        None
-    };
-    let mut tier_prompt_open: Option<String> = None;
-    let mut pending_prompt = initial_prompt;
-
-    loop {
-        // Allow quitting via Ctrl+Q handled in TerminalApp::handle_key,
-        // which sets running = false.
-        if !tui_app.running {
-            break;
-        }
-
-        pump_ui(&mut tui_app, &mut log_rx, &session_manager).await?;
-
-        // Check for shutdown signal
-        if shutdown_rx.try_recv().is_ok() {
-            break;
-        }
-
-        // A provider was just saved in the configuration modal: switch to it.
-        if tui_app.take_provider_reload() {
-            reload_provider(cli, &mut loop_, &mut tui_app, &mut model_tools).await;
-        }
-
-        // A model was picked with `/model`: switch to it.
-        if let Some(name) = tui_app.take_model_switch() {
-            tier_prompt_due =
-                switch_model(cli, &mut loop_, &mut tui_app, &mut model_tools, &name).await;
-        }
-
-        if let Some(level) = tui_app.take_reasoning_selection() {
-            match loop_.set_reasoning(&level).await {
-                Ok(()) => {
-                    tui_app
-                        .emit_log(
-                            okeanos::events::LogLevel::Info,
-                            if level == "default" {
-                                "Thinking set to default.".to_string()
-                            } else {
-                                format!("Thinking set to {level}.")
-                            },
-                        )
-                        .await;
-                }
-                Err(error) => {
-                    tui_app
-                        .emit_log(okeanos::events::LogLevel::Error, error)
-                        .await;
-                }
-            }
-        }
-
-        if let Some(tier) = tui_app.take_tier_selection() {
-            let _ = set_model_tier(cli, &mut loop_, &mut tui_app, &mut model_tools, tier).await;
-        }
-
-        // A session was picked with `/sessions`: restore it into this run.
-        if let Some(id) = tui_app.take_session_restore() {
-            // Events of the conversation being left belong in its log, not the new one.
-            pump_ui(&mut tui_app, &mut log_rx, &session_manager).await?;
-            restore_session(
-                &mut loop_,
-                &mut tui_app,
-                &model_tools,
-                &session_manager,
-                &id,
-            )
-            .await;
-        }
-
-        // Answering or dismissing the offered picker counts as seen for that model, so the
-        // prompt never returns for it (a saved tier also stops it).
-        if !tui_app.tier_picker.is_visible()
-            && let Some(name) = tier_prompt_open.take()
-        {
-            let _ = okeanos::model::profile::mark_prompted(&name);
-        }
-        // Offer the tier picker once no other overlay is open.
-        if !tui_app.tier_picker.is_visible()
-            && !tui_app.reasoning_picker.is_visible()
-            && let Some((name, suggested)) = tier_prompt_due.take()
-        {
-            if tui_app.offer_tier_picker(suggested) {
-                tier_prompt_open = Some(name);
-            } else {
-                tier_prompt_due = Some((name, suggested));
-            }
-        }
-
-        // Check for undo/redo actions from command palette
-        if let Ok(action) = tui_app.undo_redo_rx.try_recv() {
-            match action {
-                okeanos::ui::UndoRedoAction::Undo => {
-                    if loop_.can_undo() {
-                        if let Err(e) = loop_.undo() {
-                            eprintln!("Undo failed: {}", e);
-                            let _ = loop_.event_tx().send(okeanos::events::Event::Log(
-                                okeanos::events::Log {
-                                    level: okeanos::events::LogLevel::Error,
-                                    message: format!("Undo failed: {}", e),
-                                },
-                            ));
-                        } else {
-                            let _ = loop_.event_tx().send(okeanos::events::Event::Log(
-                                okeanos::events::Log {
-                                    level: okeanos::events::LogLevel::Info,
-                                    message: "Undo completed".to_string(),
-                                },
-                            ));
-                        }
-                    } else {
-                        let _ = loop_.event_tx().send(okeanos::events::Event::Log(
-                            okeanos::events::Log {
-                                level: okeanos::events::LogLevel::Warn,
-                                message: "Nothing to undo".to_string(),
-                            },
-                        ));
-                    }
-                }
-                okeanos::ui::UndoRedoAction::Redo => {
-                    if loop_.can_redo() {
-                        if let Err(e) = loop_.redo() {
-                            eprintln!("Redo failed: {}", e);
-                            let _ = loop_.event_tx().send(okeanos::events::Event::Log(
-                                okeanos::events::Log {
-                                    level: okeanos::events::LogLevel::Error,
-                                    message: format!("Redo failed: {}", e),
-                                },
-                            ));
-                        } else {
-                            let _ = loop_.event_tx().send(okeanos::events::Event::Log(
-                                okeanos::events::Log {
-                                    level: okeanos::events::LogLevel::Info,
-                                    message: "Redo completed".to_string(),
-                                },
-                            ));
-                        }
-                    } else {
-                        let _ = loop_.event_tx().send(okeanos::events::Event::Log(
-                            okeanos::events::Log {
-                                level: okeanos::events::LogLevel::Warn,
-                                message: "Nothing to redo".to_string(),
-                            },
-                        ));
-                    }
-                }
-            }
-        }
-
-        // Check for compaction actions from command palette
-        if let Ok(action) = tui_app.compaction_rx.try_recv() {
-            match action {
-                okeanos::ui::CompactionAction::Compact => match loop_.compact_context().await {
-                    Ok(Some(result)) => {
-                        let _ = loop_.event_tx().send(okeanos::events::Event::Log(
-                            okeanos::events::Log {
-                                level: okeanos::events::LogLevel::Info,
-                                message: format!(
-                                    "Compaction complete: {} -> {} tokens ({} msgs removed)",
-                                    result.tokens_before,
-                                    result.tokens_after,
-                                    result.messages_removed
-                                ),
-                            },
-                        ));
-                    }
-                    Ok(None) => {
-                        let _ = loop_.event_tx().send(okeanos::events::Event::Log(
-                            okeanos::events::Log {
-                                level: okeanos::events::LogLevel::Warn,
-                                message: "Compaction not available (no compaction manager)"
-                                    .to_string(),
-                            },
-                        ));
-                    }
-                    Err(e) => {
-                        let _ = loop_.event_tx().send(okeanos::events::Event::Log(
-                            okeanos::events::Log {
-                                level: okeanos::events::LogLevel::Error,
-                                message: format!("Compaction failed: {}", e),
-                            },
-                        ));
-                    }
-                },
-            }
-        }
-
-        // A prompt from the command line goes first, then whatever the composer submits,
-        // then the oldest prompt queued during the last turn (held back after a cancelled
-        // or failed turn).
-        let submission = pending_prompt
-            .take()
-            .map(okeanos::ui::components::ComposerSubmission::text)
-            .or_else(|| composer_rx.try_recv().ok())
-            .or_else(|| tui_app.take_next_queued());
-        if let Some(submission) = submission {
-            run_turn(
-                &mut tui_app,
-                &mut loop_,
-                &session_manager,
-                &mut log_rx,
-                &mut shutdown_rx,
-                submission.text,
-                submission.images,
-            )
-            .await?;
-        }
-
-        // Cap frame rate
-        tokio::time::sleep(FRAME).await;
-    }
-
-    // Cleanup
-    tui_app.cleanup()?;
-    // Flush session log on exit
-    {
-        let sm = session_manager.clone();
-        let mut sm = sm.lock().await;
-        sm.end_session().context("failed to end session")?;
-    }
-    Ok(())
 }
 
 /// Frame interval of the TUI loop.
@@ -1087,9 +752,12 @@ async fn pump_ui(
         loop {
             match log_rx.try_recv() {
                 Ok(event) => {
-                    sm.log_event(event).ok();
+                    sm.log_event(event)
+                        .context("failed to append session event")?;
                 }
-                Err(TryRecvError::Lagged(_)) => continue,
+                Err(TryRecvError::Lagged(count)) => {
+                    anyhow::bail!("session log lagged by {count} events")
+                }
                 Err(_) => break,
             }
         }
@@ -1103,7 +771,15 @@ async fn pump_ui(
 
     // Render - extract values to avoid borrow issues
     let theme = tui_app.theme_manager.current();
-    let layout = &tui_app.layout;
+    let mut layout = tui_app.layout.clone();
+    if !tui_app.tab_labels.is_empty() {
+        layout.conversation.y = layout.conversation.y.saturating_add(1);
+        layout.conversation.height = layout.conversation.height.saturating_sub(1);
+        if let Some(rail) = &mut layout.right_rail {
+            rail.y = rail.y.saturating_add(1);
+            rail.height = rail.height.saturating_sub(1);
+        }
+    }
     let welcome_screen = &tui_app.welcome_screen;
     let approval_modal = &tui_app.approval_modal;
     let question_card = &tui_app.question_card;
@@ -1112,7 +788,7 @@ async fn pump_ui(
     tui_app.terminal.draw(|frame| {
         okeanos::ui::TerminalApp::render_ui(
             frame,
-            layout,
+            &layout,
             &mut tui_app.header,
             &mut tui_app.conversation,
             &mut tui_app.todo_panel,
@@ -1130,102 +806,12 @@ async fn pump_ui(
             &tui_app.tier_picker,
             &tui_app.sessions_picker,
             &theme,
-        )
+            Some((&tui_app.tab_labels, tui_app.selected_tab)),
+        );
+        if let Some(dialog) = &tui_app.tab_dialog {
+            dialog.render(frame.area(), frame.buffer_mut(), &theme);
+        }
     })?;
-    Ok(())
-}
-
-/// Run one user turn while keeping the UI responsive.
-#[cfg(feature = "tui")]
-async fn run_turn(
-    tui_app: &mut okeanos::ui::TerminalApp,
-    loop_: &mut okeanos::harness::react::ReactLoop<ActiveModel>,
-    session_manager: &std::sync::Arc<tokio::sync::Mutex<okeanos::session::log::SessionManager>>,
-    log_rx: &mut tokio::sync::broadcast::Receiver<okeanos::events::Event>,
-    shutdown_rx: &mut tokio::sync::mpsc::Receiver<()>,
-    user_prompt: String,
-    images: Vec<okeanos::model::ImagePart>,
-) -> anyhow::Result<()> {
-    use okeanos::events::{Event, LogLevel, Message, MessageRole};
-    use okeanos::harness::react::{LoopDecision, ReactError};
-
-    // Without a provider the loop would answer from the offline mock model. Send the
-    // user to the setup instead of pretending the task ran.
-    if loop_.model().is_unavailable()
-        || (loop_.model().is_mock() && std::env::var_os("OKEANOS_REPLAY_SESSION").is_none())
-    {
-        tui_app
-            .input_composer
-            .set_input_with_images(&user_prompt, images);
-        if tui_app.provider_configured {
-            tui_app
-                .emit_log(
-                    LogLevel::Warn,
-                    "No usable model is selected. Choose one with /model or save a new default with /provider."
-                        .to_string(),
-                )
-                .await;
-            tui_app.open_model_picker().await;
-            return Ok(());
-        }
-        tui_app
-            .emit_log(
-                LogLevel::Warn,
-                "No provider is configured yet. Set one up to continue (type /provider to reopen this)."
-                    .to_string(),
-            )
-            .await;
-        tui_app.open_config_modal();
-        return Ok(());
-    }
-
-    let _ = loop_.event_tx().send(Event::Message(Message {
-        role: MessageRole::User,
-        content: user_prompt.clone(),
-        tool_calls: None,
-        tool_call_id: None,
-        ts: current_timestamp(),
-        thinking: None,
-        extras: okeanos::model::MessageExtras {
-            images: images.clone(),
-            ..Default::default()
-        },
-    }));
-
-    tui_app.set_turn_in_progress(true);
-
-    // Esc / Ctrl+C in the UI fire this to interrupt model generation.
-    let (turn_shutdown_tx, turn_shutdown_rx) = tokio::sync::mpsc::channel(1);
-    tui_app.turn_shutdown_tx = Some(turn_shutdown_tx);
-
-    let result = {
-        let turn = loop_.run_turn_with_images(user_prompt, images, turn_shutdown_rx);
-        tokio::pin!(turn);
-        loop {
-            tokio::select! {
-                result = &mut turn => break Some(result),
-                () = tokio::time::sleep(FRAME) => {
-                    pump_ui(tui_app, log_rx, session_manager).await?;
-                    // Quitting abandons the turn (dropping the future cancels it).
-                    if !tui_app.running || shutdown_rx.try_recv().is_ok() {
-                        tui_app.running = false;
-                        break None;
-                    }
-                }
-            }
-        }
-    };
-    tui_app.turn_shutdown_tx = None;
-
-    match result {
-        Some(Ok(decision)) => tui_app.set_pending_decision(decision),
-        Some(Err(ReactError::Interrupted)) => {
-            let _ = loop_.event_tx().send(Event::interrupted(true));
-            tui_app.set_pending_decision(LoopDecision::Stop("Turn cancelled by user".into()));
-        }
-        Some(Err(e)) => tui_app.set_pending_decision(LoopDecision::Stop(e.to_string())),
-        None => tui_app.set_pending_decision(LoopDecision::Stop("Quit during a turn".into())),
-    }
     Ok(())
 }
 
@@ -1284,7 +870,12 @@ fn apply_saved_provider(
     );
     let model = build_active_model(config, &name, &caps);
     anyhow::ensure!(!model.is_mock(), "no usable provider (is an API key set?)");
-    let cwd = std::env::current_dir().context("failed to get CWD")?;
+    let cwd = loop_
+        .project_root()
+        .cloned()
+        .map(Ok)
+        .unwrap_or_else(std::env::current_dir)
+        .context("failed to get session CWD")?;
     let root = loop_
         .project_root()
         .map_or(cwd.as_path(), |path| path.as_path());
@@ -1345,7 +936,9 @@ async fn switch_model(
             if model.is_mock() {
                 return Err("no usable provider (is an API key set?)".to_string());
             }
-            let cwd = std::env::current_dir().map_err(|e| format!("failed to get CWD: {e}"))?;
+            let cwd = loop_.project_root().cloned()
+                .map(Ok).unwrap_or_else(std::env::current_dir)
+                .map_err(|e| format!("failed to get session CWD: {e}"))?;
             let root = loop_
                 .project_root()
                 .map_or(cwd.as_path(), |path| path.as_path());
@@ -1490,7 +1083,12 @@ async fn set_model_tier(
             if model.is_mock() {
                 return Err("no usable provider (is an API key set?)".to_string());
             }
-            let cwd = std::env::current_dir().map_err(|e| format!("failed to get CWD: {e}"))?;
+            let cwd = loop_
+                .project_root()
+                .cloned()
+                .map(Ok)
+                .unwrap_or_else(std::env::current_dir)
+                .map_err(|e| format!("failed to get session CWD: {e}"))?;
             let root = loop_
                 .project_root()
                 .map_or(cwd.as_path(), |path| path.as_path());

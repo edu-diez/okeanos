@@ -6,6 +6,7 @@
 pub mod header;
 pub mod log;
 pub mod resume;
+pub mod worktree;
 
 pub use header::{
     SESSION_FORMAT_VERSION, SessionEntry, SessionError, SessionHeader, SessionInfo,

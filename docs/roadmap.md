@@ -83,6 +83,8 @@ Where okeanos is, how work is organized, and what is next. For the full release 
 
 ## Next
 
+M58, concurrent TUI tabs with persistent worktree isolation, is implemented and awaiting release.
+
 The conversation-pane milestones (M40, M41, M42, M43) have all shipped, and so have M44–M50. The pane now renders user and assistant messages, thinking, diffs, notices, questions, queued prompts, tool calls and results. Other work starts from the ideas further down or from a fresh roadmap entry, following the usual rules: update `tui-design.md` (and `product-spec.md` with new `FR-*`, each mapped to a test) in the same change, keep headless/RPC event parity (tui-design §7), and finish with `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings` and `cargo test`. Visual changes need design review (AGENTS.md).
 
 ### Shipped: minimal TUI revamp (M57 in 0.51.0)

@@ -6,6 +6,9 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 
 ## [Unreleased]
 
+### Added
+- **Concurrent TUI tabs**: Create independent sessions with `Ctrl+N`, switch with `Ctrl+Tab` or `/tabs`, and close with `Ctrl+W`. Background turns continue running, with per-tab attention indicators. New Git tabs default to persistent isolated worktrees; shared workspaces require confirmation, and changes are never automatically committed or removed.
+
 ## [0.52.0]
 
 ### Changed
