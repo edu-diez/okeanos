@@ -387,9 +387,13 @@ impl TerminalApp {
         self.input_composer.set_project(self.project.info().clone());
     }
 
-    pub fn swap_terminal(&mut self, other: &mut Self) {
-        std::mem::swap(&mut self.terminal, &mut other.terminal);
+    pub fn swap_terminal(&mut self, other: &mut Self) -> Result<()> {
+        let area = ratatui::layout::Rect::new(0, 0, other.width, other.height);
         std::mem::swap(&mut self.terminal_owned, &mut other.terminal_owned);
+        let result = exchange_and_resize(&mut self.terminal, &mut other.terminal, area);
+        self.resize_view(area.width, area.height);
+        result?;
+        Ok(())
     }
 
     /// Get the approval sender for the harness to send approval decisions.
@@ -1675,6 +1679,13 @@ impl TerminalApp {
 
     /// Handle terminal resize.
     pub fn handle_resize(&mut self, width: u16, height: u16) -> Result<()> {
+        self.resize_view(width, height);
+        let area = ratatui::layout::Rect::new(0, 0, width, height);
+        self.terminal.resize(area)?;
+        Ok(())
+    }
+
+    fn resize_view(&mut self, width: u16, height: u16) {
         self.width = width;
         self.height = height;
 
@@ -1688,10 +1699,6 @@ impl TerminalApp {
         // Update component widths
         self.status_bar.set_width(width);
         self.input_composer.set_max_width(width);
-
-        // Resize terminal
-        self.terminal.resize(area)?;
-        Ok(())
     }
 
     /// Toggle theme.
@@ -1976,6 +1983,15 @@ fn set_bracketed_paste(enable: bool) {
     let _ = enable;
 }
 
+fn exchange_and_resize<B: ratatui::backend::Backend>(
+    next: &mut Terminal<B>,
+    active: &mut Terminal<B>,
+    area: ratatui::layout::Rect,
+) -> std::result::Result<(), B::Error> {
+    std::mem::swap(next, active);
+    next.resize(area)
+}
+
 impl Drop for TerminalApp {
     fn drop(&mut self) {
         let _ = self.cleanup();
@@ -2011,10 +2027,47 @@ mod tests {
         let mut first = make_app();
         let mut second = make_app();
         first.terminal_owned = true;
-        first.swap_terminal(&mut second);
+        first.swap_terminal(&mut second).unwrap();
         assert!(!first.terminal_owned);
         assert!(second.terminal_owned);
         second.terminal_owned = false;
+    }
+
+    #[test]
+    fn tab_handoff_repaints_unchanged_cells_after_screen_clear() {
+        use ratatui::{
+            backend::{Backend, TestBackend},
+            layout::Rect,
+            widgets::Paragraph,
+        };
+        for (width, height) in [(80, 24), (120, 40)] {
+            let area = Rect::new(0, 0, width, height);
+            let mut active = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut parked = Terminal::new(TestBackend::new(width, height)).unwrap();
+            active
+                .draw(|frame| frame.render_widget(Paragraph::new("Shared text in tab one"), area))
+                .unwrap();
+
+            active.backend_mut().clear().unwrap();
+            exchange_and_resize(&mut parked, &mut active, area).unwrap();
+            parked
+                .draw(|frame| frame.render_widget(Paragraph::new("Shared text in tab two"), area))
+                .unwrap();
+            let row = (0..width)
+                .map(|x| parked.backend().buffer()[(x, 0)].symbol())
+                .collect::<String>();
+            assert!(row.starts_with("Shared text in tab two"), "{row}");
+
+            parked.backend_mut().clear().unwrap();
+            exchange_and_resize(&mut active, &mut parked, area).unwrap();
+            active
+                .draw(|frame| frame.render_widget(Paragraph::new("Shared text in tab one"), area))
+                .unwrap();
+            let row = (0..width)
+                .map(|x| active.backend().buffer()[(x, 0)].symbol())
+                .collect::<String>();
+            assert!(row.starts_with("Shared text in tab one"), "{row}");
+        }
     }
 
     #[tokio::test]

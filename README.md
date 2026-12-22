@@ -5,19 +5,20 @@
 <h1 align="center">okeanos</h1>
 
 <p align="center">
-  A fast, safe-by-default autonomous coding agent in a single Rust binary.
+  A coding agent for your terminal, with your choice of models and control over its actions.
 </p>
+
+Give okeanos a task in your repository: it can explore code, edit files and run commands while you follow along. Use it interactively in the TUI or connect it to scripts and editors through its headless interfaces.
 
 > **Status:** early and fast-moving (v0.x). Interfaces, config keys and the event schema may change between releases.
 
 ## Why okeanos
 
-- **One binary, two front ends.** A terminal TUI and a headless/RPC mode share one code path and one JSON event stream.
-- **Safe by default.** Writes, deletes and network calls need approval (allow / deny / allow-always). In a git repository, every destructive step is preceded by a git snapshot (auto-enabled), so `/undo` and `/redo` work. Outside a git repo, enable snapshots with `[snapshots] enabled = true` or `--snapshots`.
-- **Model-agnostic.** OpenAI-compatible endpoints (e.g. OpenRouter), Anthropic, OpenAI and Google, with named providers. Weak and local models are supported through tiered prompts, text-based tool calling and lenient tool-call parsing.
-- **No silent magic.** Hard context cap with a clear error instead of silent truncation. Optional USD budget cap. Token and cost estimates in the status bar.
-- **Inspectable.** Every message, tool call, approval and snapshot is appended to a JSONL session log you can resume, replay, export or get stats from.
-- **Extensible.** MCP servers (stdio and Streamable HTTP, with OAuth), skills, hooks, agent profiles and sub-agents, and ACP for editor integration.
+- **Your models.** Connect OpenAI-compatible endpoints (such as OpenRouter), Anthropic, OpenAI or Google. Tiered prompts and text-based tool calling also support weaker and local models.
+- **Parallel sessions.** Run independent tasks in TUI tabs, even while you switch between them. New Git tabs default to isolated worktrees.
+- **Control over changes.** Privileged actions go through a permission policy, and Git snapshots enable `/undo` and `/redo`. Outside a Git repository, opt in with `[snapshots] enabled = true` or `--snapshots`.
+- **Visible limits and history.** A hard context cap fails clearly rather than truncating silently; an optional budget caps estimated session cost. Resume, replay or export JSONL session logs.
+- **One binary, multiple interfaces.** Use the terminal TUI, headless/RPC modes for automation, or ACP for editors. Extend the agent with MCP servers, skills, hooks and sub-agents.
 
 ## Install
 

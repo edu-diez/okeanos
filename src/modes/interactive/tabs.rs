@@ -262,7 +262,7 @@ pub(super) async fn run(
                                     session.app = Some(new_app);
                                     sessions.push(session);
                                     let index = sessions.len() - 1;
-                                    select(&mut sessions, &mut app, &mut active, index);
+                                    select(&mut sessions, &mut app, &mut active, index)?;
                                 }
                                 Err(error) => show_notice(&mut app, "Could not create tab", format!("{error:#}")),
                             }
@@ -274,7 +274,7 @@ pub(super) async fn run(
                         }
                         Some(DialogPurpose::Select) => {
                             if choice < sessions.len() {
-                                select(&mut sessions, &mut app, &mut active, choice);
+                                select(&mut sessions, &mut app, &mut active, choice)?;
                             }
                         }
                         Some(DialogPurpose::Restore { id }) if choice == 0 => {
@@ -283,7 +283,7 @@ pub(super) async fn run(
                                     session.app = Some(new_app);
                                     sessions.push(session);
                                     let index = sessions.len() - 1;
-                                    select(&mut sessions, &mut app, &mut active, index);
+                                    select(&mut sessions, &mut app, &mut active, index)?;
                                 }
                                 Err(error) => show_notice(&mut app, "Could not restore session", format!("{error:#}")),
                             }
@@ -304,10 +304,10 @@ pub(super) async fn run(
                     TabAction::Next | TabAction::Previous => {
                         let delta = if matches!(action, TabAction::Next) { 1 } else { sessions.len() - 1 };
                         let index = (active + delta) % sessions.len();
-                        select(&mut sessions, &mut app, &mut active, index);
+                        select(&mut sessions, &mut app, &mut active, index)?;
                     }
                     TabAction::Select(index) if index < sessions.len() =>
-                        select(&mut sessions, &mut app, &mut active, index),
+                        select(&mut sessions, &mut app, &mut active, index)?,
                     TabAction::New => {
                         if sessions.len() >= MAX_SESSIONS {
                             show_notice(&mut app, "Session limit", "The session limit (8) has been reached.".into());
@@ -407,19 +407,22 @@ pub(super) async fn run(
     result.and(cleanup).and(terminal)
 }
 
-fn select(sessions: &mut [Session], app: &mut TerminalApp, active: &mut usize, index: usize) {
+fn select(
+    sessions: &mut [Session],
+    app: &mut TerminalApp,
+    active: &mut usize,
+    index: usize,
+) -> anyhow::Result<()> {
     if index == *active {
-        return;
+        return Ok(());
     }
     let mut next = sessions[index].app.take().expect("parked tab");
-    let (width, height) = (app.width, app.height);
-    let _ = next.handle_resize(width, height);
-    // The actual terminal stays with the focused view.
-    next.swap_terminal(app);
+    let result = next.swap_terminal(app);
     std::mem::swap(&mut next, app);
     sessions[*active].app = Some(next);
     sessions[index].unseen = false;
     *active = index;
+    result.context("failed to redraw selected tab")
 }
 
 fn show_notice(app: &mut TerminalApp, title: &str, message: String) {
@@ -529,7 +532,7 @@ async fn close_session(
         None
     };
     let next = if index == 0 { 1 } else { index - 1 };
-    select(sessions, app, active, next);
+    select(sessions, app, active, next)?;
     sessions.remove(index);
     if *active > index {
         *active -= 1;
@@ -952,7 +955,7 @@ mod tests {
         two.app = Some(second_app);
         let mut sessions = vec![one, two];
         let mut active = 0;
-        select(&mut sessions, &mut app, &mut active, 1);
+        select(&mut sessions, &mut app, &mut active, 1).unwrap();
         assert_eq!(app.input_composer.get_input(), "draft two");
         assert!(!sessions[0].task.as_ref().unwrap().is_finished());
         sessions[1].start(
@@ -981,7 +984,7 @@ mod tests {
         sessions[0].poll(&mut parked, false).await.unwrap();
         assert!(sessions[0].unseen);
         sessions[0].app = Some(parked);
-        select(&mut sessions, &mut app, &mut active, 0);
+        select(&mut sessions, &mut app, &mut active, 0).unwrap();
         assert_eq!(app.input_composer.get_input(), "draft one");
         assert!(!sessions[0].unseen);
         shutdown(&mut sessions, &mut app, active).await.unwrap();
@@ -1028,7 +1031,7 @@ mod tests {
         two.app = Some(second_app);
         let mut sessions = vec![one, two];
         let mut active = 0;
-        select(&mut sessions, &mut app, &mut active, 1);
+        select(&mut sessions, &mut app, &mut active, 1).unwrap();
         assert!(!app.question_card.is_visible());
         assert!(sessions[0].app.as_ref().unwrap().question_card.is_visible());
         app.answer_tx
@@ -1037,7 +1040,7 @@ mod tests {
             .unwrap();
         assert_eq!(answer_two.try_recv().unwrap().id, "q-two");
         assert!(answer_one.try_recv().is_err());
-        select(&mut sessions, &mut app, &mut active, 0);
+        select(&mut sessions, &mut app, &mut active, 0).unwrap();
         assert!(app.question_card.is_visible());
         app.answer_tx
             .send(okeanos::events::Answer::text("q-one", "one"))
@@ -1069,7 +1072,7 @@ mod tests {
         two.app = Some(other);
         let mut sessions = vec![one, two];
         let mut active = 0;
-        select(&mut sessions, &mut app, &mut active, 1);
+        select(&mut sessions, &mut app, &mut active, 1).unwrap();
         tokio::time::timeout(
             std::time::Duration::from_secs(7),
             shutdown(&mut sessions, &mut app, active),
