@@ -14,6 +14,14 @@ Under the hood, its model-agnostic [agent harness](docs/architecture.md) coordin
 
 > **Status:** early and fast-moving (v0.x). Interfaces, config keys and the event schema may change between releases.
 
+## Demo
+
+Run tasks in parallel TUI tabs, create an isolated Git worktree, and switch between sessions while the agent keeps working.
+
+https://github.com/user-attachments/assets/506ce8cc-fb45-4c84-bef4-67f07d82de92
+
+*43-second demo; waiting periods shortened.*
+
 ## Why okeanos
 
 - **Your models.** Connect OpenAI-compatible endpoints (such as OpenRouter), Anthropic, OpenAI or Google. Tiered prompts and text-based tool calling also support weaker and local models.
