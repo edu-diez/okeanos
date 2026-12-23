@@ -292,6 +292,9 @@ pub struct Config {
     pub agents: Option<AgentsSection>,
     #[serde(default)]
     pub memory: Option<MemorySection>,
+    /// Git remote tracking ([[git]]).
+    #[serde(default)]
+    pub git: Option<GitSection>,
     /// Lifecycle hooks ([[hooks]]).
     #[serde(default)]
     pub hooks: Vec<crate::harness::hooks::HookConfig>,
@@ -679,6 +682,25 @@ pub struct CompactionModelOverride {
 }
 
 /// Session log rotation and compression configuration.
+/// Git remote tracking configuration.
+///
+/// When the project root is a git repository, okeanos can fetch from its
+/// remotes in the background so branch and remote state stays current while
+/// the session runs. Fetches are best-effort: failures are logged and never
+/// surface to the user, and no network happens at all when `auto_fetch` is
+/// disabled or the host is offline.
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub struct GitSection {
+    /// Automatically `git fetch` from configured remotes in the background
+    /// while okeanos runs inside a git repository (default: false).
+    pub auto_fetch: Option<bool>,
+    /// How long a remote-tracking ref is considered fresh before it is
+    /// fetched again, in seconds (default: 300 = 5 minutes).
+    pub refresh_secs: Option<u64>,
+    /// Maximum time a single `git fetch` is allowed to run (default: 30).
+    pub timeout_secs: Option<u64>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct RotationSection {
     /// Enable session log rotation (default: true)
@@ -1176,6 +1198,24 @@ impl Config {
                         ),
                     });
                 }
+            }
+        }
+
+        // Validate git section
+        if let Some(git) = &self.git {
+            if let Some(refresh) = git.refresh_secs
+                && refresh == 0
+            {
+                return Err(ConfigError::Validation {
+                    message: "git.refresh_secs must be > 0".to_string(),
+                });
+            }
+            if let Some(timeout) = git.timeout_secs
+                && timeout == 0
+            {
+                return Err(ConfigError::Validation {
+                    message: "git.timeout_secs must be > 0".to_string(),
+                });
             }
         }
 

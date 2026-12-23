@@ -516,6 +516,17 @@ Headless/RPC parity: `question`/`answer` events work identically; the model can 
 - **Layering rule:** `src/lib` (harness) depends only on model/tool/perm/context/session/snapshot/events — never on `ui`, `headless`, or `cli`. UI and headless depend on the harness, not vice versa. Sub-agent delegation (`src/harness/subagent.rs`) is part of the harness lib; it uses `ReactLoop`, `ToolRegistry`, `Policy`, `CostTracker`, `Conversation`, `SnapshotStore` — all harness-internal.
 - **No circular dependencies** between subsystems.
 
+## Background git fetch
+
+When okeanos runs inside a git repository, `[git] auto_fetch` can start a
+background task that runs `git fetch` from each configured remote on a
+refresh interval (default 5 minutes). Fetches are best-effort: failures are
+logged at debug level and never surface to the user, and no network happens at
+all when `auto_fetch` is disabled or the host is offline. The `git` CLI is used
+(as a child process), keeping the tree pure-Rust and musl-friendly. This keeps
+remote-tracking refs current so the branch label in the TUI and any
+remote-aware tooling stays up to date during a session.
+
 ## Distribution
 
 The npm package is a dependency-free Node.js launcher plus version-pinned optional platform packages; it does not change the Rust binary or its dependency tree. npm installs only the package matching the host OS and architecture, with no install script. `npm/cli.js` inherits streams, forwards arguments and termination, and mirrors the native exit status. The release workflow checks that Cargo, npm and tag versions agree, publishes the GitHub Release, then packages the same build artifacts for npm. Platform packages publish before the main package using the `NPM_TOKEN` Actions secret; retries skip an already-published version only if its package integrity matches.

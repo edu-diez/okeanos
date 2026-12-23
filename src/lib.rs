@@ -10,6 +10,7 @@ pub mod context;
 pub mod cost;
 pub mod eval;
 pub mod events;
+pub mod git;
 pub mod harness;
 pub mod headless;
 pub mod model;
