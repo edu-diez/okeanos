@@ -366,14 +366,14 @@ pub(super) async fn run(
                             dialog_purpose = Some(DialogPurpose::New { git });
                         }
                     }
-                    TabAction::Close => {
+                    TabAction::Close(index) => {
                         if sessions.len() == 1 {
                             app.emit_log(LogLevel::Info, "Keep one tab open; Ctrl+Q exits all sessions.".into()).await;
-                        } else {
+                        } else if index < sessions.len() {
                             app.tab_dialog = Some(TabDialog::new("Close session",
                                 "Closing interrupts this session. Keep preserves its worktree and history.\nCleanup removes only a clean worktree; dirty worktrees are retained.".into(),
                                 &["Close and keep workspace", "Close and remove clean worktree", "Cancel"]));
-                            dialog_purpose = Some(DialogPurpose::Close { index: active });
+                            dialog_purpose = Some(DialogPurpose::Close { index });
                         }
                     }
                     _ => {}

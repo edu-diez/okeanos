@@ -6,6 +6,8 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 
 ## [Unreleased]
 
+### Added
+- **Close tabs with the mouse**: Each tab in the wide tab strip now shows a `×` close button, and middle-clicking any tab closes it. Closing a tab still prompts for confirmation, and `Ctrl+W` closes the current tab.
 ## [0.53.0]
 
 ### Added

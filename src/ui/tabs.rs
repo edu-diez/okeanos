@@ -125,10 +125,10 @@ pub fn render_strip(
         return;
     }
 
-    let width = (area.width as usize / (labels.len() + 1)).clamp(3, 24);
+    let width = (area.width as usize / (labels.len() + 1)).clamp(4, 24);
     let mut spans = Vec::new();
     for (index, label) in labels.iter().enumerate() {
-        let text = crate::ui::components::ellipsize(label, width.saturating_sub(1));
+        let text = crate::ui::components::ellipsize(label, width.saturating_sub(2));
         let role = if index == selected {
             SemanticRole::Accent
         } else {
@@ -139,7 +139,11 @@ pub fn render_strip(
         } else {
             theme.style(role)
         };
-        spans.push(Span::styled(format!("{text:<width$}"), style));
+        spans.push(Span::styled(
+            format!("{text:<pad$}", pad = width.saturating_sub(2)),
+            style,
+        ));
+        spans.push(Span::styled(" ×", theme.style(SemanticRole::CanvasFg)));
     }
     spans.push(Span::styled(" + ", theme.style(SemanticRole::Accent)));
     Line::from(spans).render(area, buf);

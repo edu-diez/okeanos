@@ -52,7 +52,7 @@ pub type ModelSourcesFn = Arc<dyn Fn() -> Vec<ModelSource> + Send + Sync>;
 #[derive(Debug, Clone, Copy)]
 pub enum TabAction {
     New,
-    Close,
+    Close(usize),
     Next,
     Previous,
     Select(usize),
@@ -1198,20 +1198,34 @@ impl TerminalApp {
         }
         if mouse.row == 1
             && !self.tab_labels.is_empty()
-            && mouse.kind
-                == crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left)
+            && matches!(
+                mouse.kind,
+                MouseEventKind::Down(crossterm::event::MouseButton::Left)
+                    | MouseEventKind::Down(crossterm::event::MouseButton::Middle)
+            )
         {
             if self.width < 100 {
                 self.tab_action = Some(TabAction::List);
                 return;
             }
-            let width = (self.width as usize / (self.tab_labels.len() + 1)).clamp(3, 24);
+            let width = (self.width as usize / (self.tab_labels.len() + 1)).clamp(4, 24);
             let index = mouse.column as usize / width;
-            self.tab_action = Some(if index < self.tab_labels.len() {
-                TabAction::Select(index)
-            } else {
-                TabAction::New
-            });
+            let is_middle = matches!(
+                mouse.kind,
+                MouseEventKind::Down(crossterm::event::MouseButton::Middle)
+            );
+            // The close button " ×" occupies the last two cells of each tab slot.
+            let close_start = index * width + width.saturating_sub(2);
+            let is_close = mouse.column as usize >= close_start;
+            self.tab_action = Some(
+                if (is_middle || is_close) && index < self.tab_labels.len() {
+                    TabAction::Close(index)
+                } else if index < self.tab_labels.len() {
+                    TabAction::Select(index)
+                } else {
+                    TabAction::New
+                },
+            );
             return;
         }
         use crossterm::event::MouseEventKind;
@@ -1344,7 +1358,9 @@ impl TerminalApp {
         if !self.config_modal.is_visible() && !self.welcome_screen.is_visible() {
             let action = match (key.code, key.modifiers) {
                 (KeyCode::Char('n'), KeyModifiers::CONTROL) => Some(TabAction::New),
-                (KeyCode::Char('w'), KeyModifiers::CONTROL) => Some(TabAction::Close),
+                (KeyCode::Char('w'), KeyModifiers::CONTROL) => {
+                    Some(TabAction::Close(self.selected_tab))
+                }
                 (KeyCode::Tab, KeyModifiers::CONTROL) => Some(TabAction::Next),
                 (KeyCode::BackTab, modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
                     Some(TabAction::Previous)
