@@ -29,7 +29,7 @@ How okeanos is structured: subsystems, data flow, boundaries and dependency rule
 | **Session log** (`src/session/`) | Append-only JSONL log of messages, tool calls, results, approvals, snapshot events; session header with id/cwd/version; resume by session ID; storage per project in the user data dir, never in the repository. | `SessionLog`, `SessionHeader`, `ResumeStore` |
 | **Git snapshots** (`src/snapshot/`) | Git snapshots (via the `git` CLI) before destructive actions and on `/undo`/`/redo` boundaries; auto-enabled when the project root contains a `.git` directory; configurable via `[snapshots] enabled` or `--snapshots` CLI flag; snapshot store. | `SnapshotStore`, `UndoRedo` |
 | **Sub-agent delegation** (`src/harness/subagent.rs`, `src/tool/agent.rs`) | Dedicated `agent` / `wait_agent` / `exit_plan` tools (schemas in `src/tool/agent.rs`, handled by `ReactLoop`); `todo.delegate` kept as a background-spawn alias. Built-in `explore`/`plan`/`general` profiles (overridable via user/project profiles). Per-sub-agent ReAct loop with isolated context, tool subset, real model resolution, turn/token limits, depth limit; concurrency cap (4); approval routing by `<subagent_id>/` id prefix; worktree cleanup (changed `branch` worktrees are committed to `okeanos/<id>` first); foreground results returned as the tool result, background results delivered as `<subagent-result>` user messages and awaited before a turn completes; child spend charged to the parent's `CostTracker`. | `SubAgent`, `AgentProfile`, `AgentRegistry`, `SubAgentHandle`, `SubAgentProgress`, `SubAgentComplete`, `WorkspaceHandle` |
-| **TUI** (`src/ui/`) | Terminal rendering per tui-design.md; ratatui + crossterm; themes from `assets/themes/`. | `TerminalApp`, `Theme`, components (conversation, modal, status bar, FleetView, …) |
+| **TUI** (`src/ui/`) | Terminal rendering per tui-design.md; ratatui + crossterm; themes from `assets/themes/`. M58 owns a bounded set of interactive sessions; each owns its ReAct loop, session log, event stream, approval/answer/steering routes and immutable workspace scope. Per-session views and channels retain composer and rendering state; tab switching changes focus only. Additional Git tabs use persistent worktrees; user changes are never auto-committed or discarded. | `TerminalApp`, `Theme`, components (conversation, modal, status bar, FleetView, …) |
 | **Headless/RPC** (`src/headless.rs`) | JSON event emitter shared with TUI; stdio or JSON-RPC transport; identical event stream to TUI (tui-design.md §7). | `HeadlessDriver`, `JsonRpcServer` (feature-gated) |
 | **Logging** | `tracing` spans/events; JSON subscriber via tracing-subscriber; `RUST_LOG` filtering. | — |
 
@@ -515,6 +515,17 @@ Headless/RPC parity: `question`/`answer` events work identically; the model can 
 - **Config crate rule:** `toml` is added only for config parsing; it sits in the CLI/config layer, never in the harness `lib`.
 - **Layering rule:** `src/lib` (harness) depends only on model/tool/perm/context/session/snapshot/events — never on `ui`, `headless`, or `cli`. UI and headless depend on the harness, not vice versa. Sub-agent delegation (`src/harness/subagent.rs`) is part of the harness lib; it uses `ReactLoop`, `ToolRegistry`, `Policy`, `CostTracker`, `Conversation`, `SnapshotStore` — all harness-internal.
 - **No circular dependencies** between subsystems.
+
+## Background git fetch
+
+When okeanos runs inside a git repository, `[git] auto_fetch` can start a
+background task that runs `git fetch` from each configured remote on a
+refresh interval (default 5 minutes). Fetches are best-effort: failures are
+logged at debug level and never surface to the user, and no network happens at
+all when `auto_fetch` is disabled or the host is offline. The `git` CLI is used
+(as a child process), keeping the tree pure-Rust and musl-friendly. This keeps
+remote-tracking refs current so the branch label in the TUI and any
+remote-aware tooling stays up to date during a session.
 
 ## Distribution
 

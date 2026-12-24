@@ -6,6 +6,16 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 
 ## [Unreleased]
 
+## [0.53.0]
+
+### Added
+- **Concurrent TUI tabs**: Create independent sessions with `Ctrl+N`, switch with `Ctrl+Tab` or `/tabs`, and close with `Ctrl+W`. Background turns continue running, with per-tab attention indicators. New Git tabs default to persistent isolated worktrees; shared workspaces require confirmation, and changes are never automatically committed or removed.
+- **Background `git fetch`**: When `[git] auto_fetch = true` and the project root is a git repository, okeanos periodically runs `git fetch` from each configured remote (default every 5 minutes) so remote-tracking refs and the branch label stay current during a session. Fetches are best-effort: failures are logged and never surface to the user. Controlled by `[git] auto_fetch`, `refresh_secs` and `timeout_secs`.
+
+### Fixed
+- Switching TUI tabs now redraws the screen correctly instead of leaving missing characters or stale content.
+- Isolated tabs show the project name and current branch instead of repeating the session ID as the folder name.
+
 ## [0.52.0]
 
 ### Changed

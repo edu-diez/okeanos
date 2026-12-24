@@ -44,6 +44,17 @@ pub(crate) async fn run_with_prompt(cli: &Cli, prompt: Option<String>) -> anyhow
     if refresh && std::env::var_os("OKEANOS_OFFLINE").is_none() {
         okeanos::model::catalog::spawn_background_refresh();
     }
+    // Background `git fetch` so remote-tracking refs stay current while the
+    // session runs inside a git repository. Best-effort: failures are logged
+    // and never surface to the user.
+    if let Some(git) = &config.git {
+        okeanos::git::start_background_fetch(
+            &cli.root
+                .clone()
+                .unwrap_or_else(|| std::path::PathBuf::from(".")),
+            git,
+        );
+    }
     okeanos::tool::workspace::set_protect_secrets(
         config
             .permissions

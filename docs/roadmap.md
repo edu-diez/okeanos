@@ -2,7 +2,7 @@
 
 Where okeanos is, how work is organized, and what is next. For the full release history see [CHANGELOG.md](../CHANGELOG.md); for requirements see [design/product-spec.md](design/product-spec.md).
 
-**Current version:** `0.52.0` (pre-1.0: any minor release may contain breaking changes).
+**Current version:** `0.53.0` (pre-1.0: any minor release may contain breaking changes).
 
 ## How we work
 
@@ -82,6 +82,16 @@ Where okeanos is, how work is organized, and what is next. For the full release 
 | 0.50.0 | — | Dependency cleanup: unused and C crates removed (gix, zstd), gzip session segments, reqwest 0.13 on the OS certificate verifier, ratatui 0.30, chrono replaced by jiff, cargo-deny in CI; session rotation no longer overwrites segments and compression runs |
 
 ## Next
+
+M58, concurrent TUI tabs with persistent worktree isolation, is implemented and awaiting release.
+
+### Shipped: background `git fetch`
+
+The `[git]` config section (`auto_fetch`, `refresh_secs`, `timeout_secs`) starts a
+background task that runs `git fetch` from each configured remote while okeanos
+runs inside a git repository. Fetches are best-effort and never surface to the
+user. Code map: `src/git/mod.rs`, `src/config/mod.rs` (`GitSection`), wired into
+startup in `src/modes/mod.rs`.
 
 The conversation-pane milestones (M40, M41, M42, M43) have all shipped, and so have M44–M50. The pane now renders user and assistant messages, thinking, diffs, notices, questions, queued prompts, tool calls and results. Other work starts from the ideas further down or from a fresh roadmap entry, following the usual rules: update `tui-design.md` (and `product-spec.md` with new `FR-*`, each mapped to a test) in the same change, keep headless/RPC event parity (tui-design §7), and finish with `cargo fmt --check`, `cargo clippy --all-targets --all-features -- -D warnings` and `cargo test`. Visual changes need design review (AGENTS.md).
 

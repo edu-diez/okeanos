@@ -89,8 +89,19 @@ impl SnapshotStore {
     /// until the first snapshot is actually taken, or when snapshots are
     /// explicitly enabled via config/CLI.
     pub fn new(project_root: &Path) -> Result<Self, SnapshotError> {
+        Self::with_ref(project_root, "refs/okeanos/snapshots/HEAD".into())
+    }
+
+    /// Separate undo history for an interactive tab, including tabs in Git worktrees.
+    pub fn for_session(project_root: &Path, session_id: &str) -> Result<Self, SnapshotError> {
+        Self::with_ref(
+            project_root,
+            format!("refs/okeanos/snapshots/session-{session_id}"),
+        )
+    }
+
+    fn with_ref(project_root: &Path, snapshot_ref: String) -> Result<Self, SnapshotError> {
         let repo_path = project_root.to_path_buf();
-        let snapshot_ref = "refs/okeanos/snapshots/HEAD".to_string();
 
         let mut store = Self {
             repo_path,
@@ -556,6 +567,25 @@ mod tests {
         assert!(!store.can_undo());
         assert!(!store.can_redo());
         assert!(!store.is_initialized());
+    }
+
+    #[test]
+    fn session_snapshot_histories_are_independent() {
+        let dir = tempdir().unwrap();
+        let mut first = SnapshotStore::for_session(dir.path(), "first").unwrap();
+        std::fs::write(dir.path().join("file.txt"), "first").unwrap();
+        let first_id = first.snapshot("first", 0).unwrap();
+        let mut second = SnapshotStore::for_session(dir.path(), "second").unwrap();
+        assert!(second.is_empty());
+        std::fs::write(dir.path().join("file.txt"), "second").unwrap();
+        let second_id = second.snapshot("second", 0).unwrap();
+        let first_reopened = SnapshotStore::for_session(dir.path(), "first").unwrap();
+        let second_reopened = SnapshotStore::for_session(dir.path(), "second").unwrap();
+        assert!(first_id.starts_with(&first_reopened.snapshots()[0].id));
+        assert!(second_id.starts_with(&second_reopened.snapshots()[0].id));
+        assert_ne!(first_id, second_id);
+        assert_eq!(first_reopened.len(), 1);
+        assert_eq!(second_reopened.len(), 1);
     }
 
     #[test]

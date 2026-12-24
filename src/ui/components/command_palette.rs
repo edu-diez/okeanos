@@ -39,6 +39,7 @@ pub enum CommandAction {
     Thinking,
     Tier,
     Sessions,
+    Tabs,
 }
 
 impl CommandAction {
@@ -62,6 +63,7 @@ impl CommandAction {
             CommandAction::Thinking => "/thinking",
             CommandAction::Tier => "/tier",
             CommandAction::Sessions => "/sessions",
+            CommandAction::Tabs => "/tabs",
         }
     }
 
@@ -90,6 +92,7 @@ impl CommandAction {
             CommandAction::Thinking => "Set this session's reasoning level",
             CommandAction::Tier => "Set model tier (small/mid/frontier)",
             CommandAction::Sessions => "Restore an earlier session of this project",
+            CommandAction::Tabs => "Switch between live sessions",
         }
     }
 
@@ -120,6 +123,7 @@ impl CommandAction {
             CommandAction::Thinking,
             CommandAction::Tier,
             CommandAction::Sessions,
+            CommandAction::Tabs,
         ];
         if snapshots_enabled {
             commands.insert(1, CommandAction::Undo);

@@ -10,6 +10,7 @@ mod golden_frames;
 pub mod layout;
 pub mod project;
 pub mod prompt_queue;
+pub mod tabs;
 pub mod theme;
 
 use crate::events::{Event, EventReceiver, EventSender, event_channel};
@@ -47,6 +48,16 @@ pub enum CompactionAction {
 
 /// Supplies the providers the model picker lists.
 pub type ModelSourcesFn = Arc<dyn Fn() -> Vec<ModelSource> + Send + Sync>;
+
+#[derive(Debug, Clone, Copy)]
+pub enum TabAction {
+    New,
+    Close,
+    Next,
+    Previous,
+    Select(usize),
+    List,
+}
 
 /// TUI application state for single-turn interactive mode.
 pub struct TerminalApp {
@@ -110,7 +121,12 @@ pub struct TerminalApp {
     /// Session manager for log rotation (shared with harness)
     pub session_manager:
         Option<std::sync::Arc<tokio::sync::Mutex<crate::session::log::SessionManager>>>,
+    pub tab_action: Option<TabAction>,
+    pub tab_labels: Vec<String>,
+    pub selected_tab: usize,
+    pub tab_dialog: Option<tabs::TabDialog>,
     pub terminal: Terminal<CrosstermBackend<io::Stdout>>,
+    terminal_owned: bool,
     pub last_tick: Instant,
     /// Folder and git branch for the composer's top border, re-read every few seconds.
     project: project::ProjectWatcher,
@@ -142,35 +158,79 @@ impl TerminalApp {
         snapshots_enabled: bool,
         #[cfg(feature = "markdown")] render_mode: crate::ui::components::markdown::RenderMode,
     ) -> Result<Self> {
+        Self::create(
+            theme_variant,
+            session_manager,
+            snapshots_enabled,
+            #[cfg(feature = "markdown")]
+            render_mode,
+            true,
+        )
+    }
+
+    /// Build another session without taking ownership of terminal initialization.
+    pub fn new_session(
+        theme_variant: ThemeVariant,
+        session_manager: Option<Arc<tokio::sync::Mutex<crate::session::SessionManager>>>,
+        snapshots_enabled: bool,
+        #[cfg(feature = "markdown")] render_mode: crate::ui::components::markdown::RenderMode,
+    ) -> Result<Self> {
+        Self::create(
+            theme_variant,
+            session_manager,
+            snapshots_enabled,
+            #[cfg(feature = "markdown")]
+            render_mode,
+            false,
+        )
+    }
+
+    fn create(
+        theme_variant: ThemeVariant,
+        session_manager: Option<Arc<tokio::sync::Mutex<crate::session::SessionManager>>>,
+        snapshots_enabled: bool,
+        #[cfg(feature = "markdown")] render_mode: crate::ui::components::markdown::RenderMode,
+        initialize: bool,
+    ) -> Result<Self> {
         let theme_manager = ThemeManager::new(theme_variant)?;
         let theme = theme_manager.current();
 
         // Initialize crossterm backend
         let backend = CrosstermBackend::new(io::stdout());
-        let terminal = Terminal::new(backend)
-            .map_err(|e| anyhow::anyhow!("failed to create terminal backend: {}", e))?;
+        let terminal = if initialize {
+            Terminal::new(backend)
+        } else {
+            let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
+            Terminal::with_options(
+                backend,
+                ratatui::TerminalOptions {
+                    viewport: ratatui::Viewport::Fixed(ratatui::layout::Rect::new(
+                        0, 0, width, height,
+                    )),
+                },
+            )
+        }
+        .map_err(|e| anyhow::anyhow!("failed to create terminal backend: {}", e))?;
 
         // Enable raw mode and alternate screen
         // Check if stdout is a TTY first for better error message
-        if !io::stdout().is_terminal() {
+        if initialize && !io::stdout().is_terminal() {
             return Err(anyhow::anyhow!(
                 "stdout is not a TTY (is it redirected?). Interactive TUI requires a real terminal."
             ));
         }
-        crossterm::terminal::enable_raw_mode()
-            .map_err(|e| anyhow::anyhow!("failed to enable raw mode: {}", e))?;
-        crossterm::execute!(io::stdout(), crossterm::terminal::EnterAlternateScreen)
-            .map_err(|e| anyhow::anyhow!("failed to enter alternate screen: {}", e))?;
-        crossterm::execute!(io::stdout(), crossterm::event::EnableMouseCapture)
-            .map_err(|e| anyhow::anyhow!("failed to enable mouse capture: {}", e))?;
-        set_bracketed_paste(true);
+        if initialize {
+            crossterm::terminal::enable_raw_mode()
+                .map_err(|e| anyhow::anyhow!("failed to enable raw mode: {}", e))?;
+            crossterm::execute!(io::stdout(), crossterm::terminal::EnterAlternateScreen)
+                .map_err(|e| anyhow::anyhow!("failed to enter alternate screen: {}", e))?;
+            crossterm::execute!(io::stdout(), crossterm::event::EnableMouseCapture)
+                .map_err(|e| anyhow::anyhow!("failed to enable mouse capture: {}", e))?;
+            set_bracketed_paste(true);
+        }
 
         // Get initial terminal size
-        let size = terminal
-            .size()
-            .map_err(|e| anyhow::anyhow!("failed to get terminal size: {}", e))?;
-        let width = size.width;
-        let height = size.height;
+        let (width, height) = crossterm::terminal::size().unwrap_or((80, 24));
 
         // Create event channel (shared with harness)
         let (event_tx, event_rx) = event_channel();
@@ -272,7 +332,12 @@ impl TerminalApp {
             compaction_rx,
             context_snapshot: None,
             session_manager,
+            tab_action: None,
+            tab_labels: Vec::new(),
+            selected_tab: 0,
+            tab_dialog: None,
             terminal,
+            terminal_owned: initialize,
             last_tick: Instant::now(),
             project,
             running: true,
@@ -291,6 +356,49 @@ impl TerminalApp {
     /// Get the event sender for the harness to emit events.
     pub fn event_sender(&self) -> EventSender {
         self.event_tx.clone()
+    }
+
+    /// Bind the initial interactive tab to its isolated event and response channels.
+    pub fn set_session_channels(
+        &mut self,
+        event_tx: EventSender,
+        event_rx: EventReceiver,
+        approval_tx: mpsc::Sender<crate::events::Approval>,
+        approval_rx: mpsc::Receiver<crate::events::Approval>,
+        answer_tx: mpsc::Sender<crate::events::Answer>,
+        answer_rx: mpsc::Receiver<crate::events::Answer>,
+    ) {
+        self.event_tx = event_tx;
+        self.event_rx = event_rx;
+        self.approval_tx = approval_tx;
+        self.approval_rx = Some(approval_rx);
+        self.answer_tx = answer_tx;
+        self.answer_rx = Some(answer_rx);
+    }
+
+    pub fn inherit_session_preferences(&mut self, previous: &Self) {
+        if let Some(sources) = &previous.model_sources {
+            self.set_model_sources(sources.clone());
+        }
+    }
+
+    pub fn set_workspace(&mut self, cwd: std::path::PathBuf, project_name: Option<String>) {
+        self.project = project::ProjectWatcher::with_name(cwd, project_name);
+        self.input_composer.set_project(self.project.info().clone());
+    }
+
+    pub fn swap_terminal(&mut self, other: &mut Self) -> Result<()> {
+        let area = ratatui::layout::Rect::new(0, 0, other.width, other.height);
+        let result = exchange_and_resize(
+            &mut self.terminal,
+            &mut other.terminal,
+            &mut self.terminal_owned,
+            &mut other.terminal_owned,
+            area,
+        );
+        self.resize_view(area.width, area.height);
+        result?;
+        Ok(())
     }
 
     /// Get the approval sender for the harness to send approval decisions.
@@ -515,6 +623,10 @@ impl TerminalApp {
     /// Get the current model name.
     pub fn get_current_model(&self) -> String {
         self.current_model.clone()
+    }
+
+    pub fn current_reasoning(&self) -> Option<&str> {
+        self.current_reasoning.as_deref()
     }
 
     pub fn set_reasoning_options(
@@ -792,6 +904,7 @@ impl TerminalApp {
     pub async fn on_turn_complete(&mut self) {
         if let Some(decision) = self.take_pending_decision() {
             self.set_turn_in_progress(false);
+            self.approval_modal.hide();
             self.question_card.dismiss_all();
             self.drain_queue_input();
             self.reclaim_unsent_steering();
@@ -841,11 +954,16 @@ impl TerminalApp {
 
     /// Cleanup terminal state.
     pub fn cleanup(&mut self) -> Result<()> {
+        if !self.terminal_owned {
+            return Ok(());
+        }
+        self.terminal_owned = false;
         set_bracketed_paste(false);
-        crossterm::execute!(io::stdout(), crossterm::event::DisableMouseCapture)?;
-        crossterm::execute!(io::stdout(), crossterm::terminal::LeaveAlternateScreen)?;
-        crossterm::terminal::disable_raw_mode()?;
-        self.terminal.show_cursor()?;
+        let mouse = crossterm::execute!(io::stdout(), crossterm::event::DisableMouseCapture);
+        let screen = crossterm::execute!(io::stdout(), crossterm::terminal::LeaveAlternateScreen);
+        let raw = crossterm::terminal::disable_raw_mode();
+        let cursor = self.terminal.show_cursor();
+        mouse.and(screen).and(raw).and(cursor)?;
         Ok(())
     }
 
@@ -917,6 +1035,7 @@ impl TerminalApp {
                     &self.tier_picker,
                     &self.sessions_picker,
                     &theme,
+                    None,
                 )
             })?;
 
@@ -961,6 +1080,9 @@ impl TerminalApp {
     /// An empty paste is the signal some terminals send when the clipboard holds
     /// non-text content (typically an image); we then read the image ourselves.
     pub fn handle_paste(&mut self, text: &str) {
+        if self.tab_dialog.is_some() {
+            return;
+        }
         if text.is_empty() {
             if let Some(image) = self.clipboard_image_with_retry() {
                 self.handle_image_paste(image);
@@ -1052,6 +1174,27 @@ impl TerminalApp {
     /// Handle a mouse event. Routing mirrors `handle_key`: overlays capture input first;
     /// otherwise the wheel scrolls the conversation.
     pub async fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) {
+        if self.tab_dialog.is_some() {
+            return;
+        }
+        if mouse.row == 1
+            && !self.tab_labels.is_empty()
+            && mouse.kind
+                == crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left)
+        {
+            if self.width < 100 {
+                self.tab_action = Some(TabAction::List);
+                return;
+            }
+            let width = (self.width as usize / (self.tab_labels.len() + 1)).clamp(3, 24);
+            let index = mouse.column as usize / width;
+            self.tab_action = Some(if index < self.tab_labels.len() {
+                TabAction::Select(index)
+            } else {
+                TabAction::New
+            });
+            return;
+        }
         use crossterm::event::MouseEventKind;
 
         self.conversation.update_hover(mouse.column, mouse.row);
@@ -1175,6 +1318,30 @@ impl TerminalApp {
 
     /// Handle a key event.
     pub async fn handle_key(&mut self, key: KeyEvent) -> Result<bool> {
+        if let Some(dialog) = &mut self.tab_dialog {
+            dialog.handle_key(key);
+            return Ok(true);
+        }
+        if !self.config_modal.is_visible() && !self.welcome_screen.is_visible() {
+            let action = match (key.code, key.modifiers) {
+                (KeyCode::Char('n'), KeyModifiers::CONTROL) => Some(TabAction::New),
+                (KeyCode::Char('w'), KeyModifiers::CONTROL) => Some(TabAction::Close),
+                (KeyCode::Tab, KeyModifiers::CONTROL) => Some(TabAction::Next),
+                (KeyCode::BackTab, modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
+                    Some(TabAction::Previous)
+                }
+                (KeyCode::Tab, modifiers)
+                    if modifiers == KeyModifiers::CONTROL | KeyModifiers::SHIFT =>
+                {
+                    Some(TabAction::Previous)
+                }
+                _ => None,
+            };
+            if let Some(action) = action {
+                self.tab_action = Some(action);
+                return Ok(true);
+            }
+        }
         // If config modal is visible, route keys to it first
         if self.config_modal.is_visible() {
             self.config_modal
@@ -1420,6 +1587,7 @@ impl TerminalApp {
     /// Handle a command palette action.
     async fn handle_command_action(&mut self, action: CommandAction) {
         match action {
+            CommandAction::Tabs => self.tab_action = Some(TabAction::List),
             CommandAction::Help => {
                 self.emit_log(
                     crate::events::LogLevel::Info,
@@ -1516,6 +1684,13 @@ impl TerminalApp {
 
     /// Handle terminal resize.
     pub fn handle_resize(&mut self, width: u16, height: u16) -> Result<()> {
+        self.resize_view(width, height);
+        let area = ratatui::layout::Rect::new(0, 0, width, height);
+        self.terminal.resize(area)?;
+        Ok(())
+    }
+
+    fn resize_view(&mut self, width: u16, height: u16) {
         self.width = width;
         self.height = height;
 
@@ -1529,10 +1704,6 @@ impl TerminalApp {
         // Update component widths
         self.status_bar.set_width(width);
         self.input_composer.set_max_width(width);
-
-        // Resize terminal
-        self.terminal.resize(area)?;
-        Ok(())
     }
 
     /// Toggle theme.
@@ -1641,6 +1812,7 @@ impl TerminalApp {
         tier_picker: &TierPicker,
         sessions_picker: &SessionsPicker,
         theme: &Theme,
+        tabs: Option<(&[String], usize)>,
     ) {
         let area = frame.area();
 
@@ -1673,6 +1845,20 @@ impl TerminalApp {
         }
         input_composer.render(layout.composer_area(composer_height), frame.buffer_mut());
         status_bar.render(layout.status_bar, frame.buffer_mut());
+        if let Some((labels, selected)) = tabs {
+            tabs::render_strip(
+                labels,
+                selected,
+                ratatui::layout::Rect::new(
+                    area.x,
+                    area.y.saturating_add(1),
+                    area.width,
+                    area.height.saturating_sub(1).min(1),
+                ),
+                frame.buffer_mut(),
+                theme,
+            );
+        }
 
         let overlay_open = status_bar.is_popup_open()
             || welcome_screen.is_visible()
@@ -1802,6 +1988,21 @@ fn set_bracketed_paste(enable: bool) {
     let _ = enable;
 }
 
+fn exchange_and_resize<B: ratatui::backend::Backend>(
+    next: &mut Terminal<B>,
+    active: &mut Terminal<B>,
+    next_owned: &mut bool,
+    active_owned: &mut bool,
+    area: ratatui::layout::Rect,
+) -> std::result::Result<(), B::Error> {
+    std::mem::swap(next, active);
+    std::mem::swap(next_owned, active_owned);
+    if *next_owned {
+        next.resize(area)?;
+    }
+    Ok(())
+}
+
 impl Drop for TerminalApp {
     fn drop(&mut self) {
         let _ = self.cleanup();
@@ -1821,6 +2022,129 @@ mod tests {
     use super::*;
     use crate::events::{Message, MessageRole};
     use crate::ui::theme::ThemeVariant;
+
+    #[test]
+    fn terminal_ownership_follows_focused_session() {
+        use ratatui::{backend::TestBackend, layout::Rect};
+
+        let mut active = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut parked = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut active_owned = true;
+        let mut parked_owned = false;
+        exchange_and_resize(
+            &mut parked,
+            &mut active,
+            &mut parked_owned,
+            &mut active_owned,
+            Rect::new(0, 0, 80, 24),
+        )
+        .unwrap();
+        assert!(parked_owned);
+        assert!(!active_owned);
+    }
+
+    #[test]
+    fn exchanging_unowned_views_does_not_clear_a_terminal() {
+        use ratatui::{backend::TestBackend, layout::Rect, widgets::Paragraph};
+
+        let area = Rect::new(0, 0, 80, 24);
+        let mut active = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut parked = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        let mut active_owned = false;
+        let mut parked_owned = false;
+        active
+            .draw(|frame| frame.render_widget(Paragraph::new("keep"), area))
+            .unwrap();
+        exchange_and_resize(
+            &mut parked,
+            &mut active,
+            &mut parked_owned,
+            &mut active_owned,
+            area,
+        )
+        .unwrap();
+        assert_eq!(parked.backend().buffer()[(0, 0)].symbol(), "k");
+    }
+
+    #[test]
+    fn tab_handoff_repaints_unchanged_cells_after_screen_clear() {
+        use ratatui::{
+            backend::{Backend, TestBackend},
+            layout::Rect,
+            widgets::Paragraph,
+        };
+        for (width, height) in [(80, 24), (120, 40)] {
+            let area = Rect::new(0, 0, width, height);
+            let mut active = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut parked = Terminal::new(TestBackend::new(width, height)).unwrap();
+            let mut active_owned = true;
+            let mut parked_owned = false;
+            active
+                .draw(|frame| frame.render_widget(Paragraph::new("Shared text in tab one"), area))
+                .unwrap();
+
+            active.backend_mut().clear().unwrap();
+            exchange_and_resize(
+                &mut parked,
+                &mut active,
+                &mut parked_owned,
+                &mut active_owned,
+                area,
+            )
+            .unwrap();
+            parked
+                .draw(|frame| frame.render_widget(Paragraph::new("Shared text in tab two"), area))
+                .unwrap();
+            let row = (0..width)
+                .map(|x| parked.backend().buffer()[(x, 0)].symbol())
+                .collect::<String>();
+            assert!(row.starts_with("Shared text in tab two"), "{row}");
+
+            parked.backend_mut().clear().unwrap();
+            exchange_and_resize(
+                &mut active,
+                &mut parked,
+                &mut active_owned,
+                &mut parked_owned,
+                area,
+            )
+            .unwrap();
+            active
+                .draw(|frame| frame.render_widget(Paragraph::new("Shared text in tab one"), area))
+                .unwrap();
+            let row = (0..width)
+                .map(|x| active.backend().buffer()[(x, 0)].symbol())
+                .collect::<String>();
+            assert!(row.starts_with("Shared text in tab one"), "{row}");
+        }
+    }
+
+    #[tokio::test]
+    async fn tab_shortcuts_work_while_an_approval_is_open() {
+        let mut app = TerminalApp::new_session(
+            ThemeVariant::Dark,
+            None,
+            false,
+            #[cfg(feature = "markdown")]
+            crate::ui::components::RenderMode::Auto,
+        )
+        .unwrap();
+        app.welcome_screen.hide();
+        app.approval_modal.show(crate::events::ApprovalRequest {
+            id: "approval".into(),
+            tool: "write".into(),
+            args: serde_json::json!({}),
+            diff: None,
+        });
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+        assert!(matches!(app.tab_action.take(), Some(TabAction::Next)));
+        app.handle_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+        assert!(matches!(app.tab_action, Some(TabAction::New)));
+    }
 
     #[test]
     fn responsive_frames_keep_conversation_composer_and_rail_disjoint_on_resize() {
@@ -1878,6 +2202,7 @@ mod tests {
                         &TierPicker::new(theme.clone()),
                         &SessionsPicker::new(theme.clone()),
                         &theme,
+                        None,
                     );
                 })
                 .unwrap();

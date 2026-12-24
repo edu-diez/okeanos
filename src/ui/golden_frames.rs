@@ -205,6 +205,7 @@ impl Scene {
                     &TierPicker::new(self.theme.clone()),
                     &SessionsPicker::new(self.theme.clone()),
                     &self.theme,
+                    None,
                 );
             })
             .unwrap();
