@@ -885,6 +885,11 @@ impl TerminalApp {
                 ConfigModalResult::Cancelled => {
                     // Modal cancelled, no state change needed
                 }
+                ConfigModalResult::ProviderRemoved { path: _, name: _ } => {
+                    // The config file was modified; request a reload so the model
+                    // picker and status bar pick up the change.
+                    self.provider_reload_requested = true;
+                }
             }
         }
     }

@@ -147,6 +147,8 @@ pub struct ConfiguredProviderInfo {
 pub enum ConfigModalResult {
     /// User completed the form and config was saved.
     Saved { path: PathBuf, data: ConfigFormData },
+    /// User removed a configured provider from the config file.
+    ProviderRemoved { path: PathBuf, name: String },
     /// User cancelled/aborted the configuration.
     Cancelled,
 }
@@ -598,6 +600,29 @@ impl ConfigModal {
             ConfigStep::ConfiguredProviders => match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => {
                     self.step = ConfigStep::Provider;
+                    true
+                }
+                KeyCode::Char('d') | KeyCode::Delete => {
+                    if self.configured_providers.is_empty() {
+                        return true;
+                    }
+                    let provider = self.configured_providers[self.provider_highlight].clone();
+                    let Some(path) = user_config_path() else {
+                        self.error =
+                            Some("Cannot locate your home directory for the config file.".into());
+                        return true;
+                    };
+                    if let Err(e) = remove_provider_from_config(&path, &provider.name) {
+                        self.error = Some(format!("Could not remove provider: {e}"));
+                        return true;
+                    }
+                    // Reload the list and clamp the highlight.
+                    if let Some(loader) = &self.providers_loader {
+                        self.configured_providers = loader();
+                    }
+                    self.provider_highlight = self
+                        .provider_highlight
+                        .min(self.configured_providers.len().saturating_sub(1));
                     true
                 }
                 _ => true,
@@ -1100,9 +1125,17 @@ impl ConfigModal {
         }
         lines.push(Line::from(""));
         lines.push(Line::from(vec![Span::styled(
-            "Press Esc or q to return.",
+            "Press Esc or q to return. ↑/↓ choose, d or Delete to remove.",
             self.theme.style(SemanticRole::CanvasMuted),
         )]));
+        if let Some(error) = &self.error {
+            lines.push(Line::from(vec![Span::styled(
+                error.clone(),
+                self.theme
+                    .style(SemanticRole::Error)
+                    .add_modifier(Modifier::BOLD),
+            )]));
+        }
     }
 
     fn render_text_field(&self, text: &str, masked: bool) -> Line<'static> {
@@ -1658,6 +1691,57 @@ fn write_config_file(
     }
 
     // Write beside the target and rename, so a crash never leaves a half-written config.
+    let tmp = path.with_extension("toml.tmp");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(out.as_bytes()))
+        .map_err(|e| io("cannot write", e))?;
+    std::fs::rename(&tmp, path).map_err(|e| io("cannot replace", e))
+}
+
+/// Remove the provider section named `name` from the config file at `path`.
+///
+/// Backs up the existing file to `<path>.bak` first and writes atomically. Returns an
+/// error if the file doesn't exist, isn't valid TOML, or has no such provider section.
+fn remove_provider_from_config(path: &std::path::Path, name: &str) -> Result<(), String> {
+    use std::io::Write;
+
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let mut root = text.parse::<toml::Table>().map_err(|e| {
+        format!(
+            "{} is not valid TOML ({e}); fix or remove it first",
+            path.display()
+        )
+    })?;
+
+    let Some(providers) = root.get_mut("providers").and_then(|v| v.as_table_mut()) else {
+        return Err(format!("no [providers] section in {}", path.display()));
+    };
+
+    if providers.remove(name).is_none() {
+        return Err(format!("provider '{name}' is not configured",));
+    }
+
+    // Drop an empty providers table to keep the file tidy.
+    if providers.is_empty() {
+        root.remove("providers");
+    }
+
+    let mut out = String::new();
+    out.push_str(&toml::to_string_pretty(&root).map_err(|e| e.to_string())?);
+
+    let io = |what: &str, e: std::io::Error| format!("{what} {}: {e}", path.display());
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| io("cannot create the directory for", e))?;
+    }
+    let backup = path.with_extension("toml.bak");
+    std::fs::copy(path, &backup).map_err(|e| io("cannot back up", e))?;
+
     let tmp = path.with_extension("toml.tmp");
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
@@ -2454,5 +2538,83 @@ mod tests {
             modal.handle_mouse(mouse(MouseEventKind::ScrollDown, 0, 0));
         }
         assert_eq!(modal.provider_selected, ProviderKind::all().len() - 1);
+    }
+
+    #[cfg(feature = "config-file")]
+    #[test]
+    fn test_remove_provider_from_config() {
+        let (path, dir) = temp_config();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = r#"[providers.openai-compatible]
+kind = "openai-compatible"
+base_url = "https://example.com/v1"
+api_key = "sk-test"
+
+[providers.anthropic]
+kind = "anthropic"
+base_url = "https://api.anthropic.com"
+api_key = "sk-ant-123"
+"#;
+        std::fs::write(&path, original).unwrap();
+
+        remove_provider_from_config(&path, "anthropic").unwrap();
+
+        let merged: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert!(merged["providers"].get("anthropic").is_none());
+        assert!(merged["providers"].get("openai-compatible").is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature = "config-file")]
+    #[test]
+    fn test_remove_provider_from_config_errors_when_missing() {
+        let (path, dir) = temp_config();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "[providers.foo]\nkind = \"openai-compatible\"\n").unwrap();
+
+        let err = remove_provider_from_config(&path, "bar").unwrap_err();
+        assert!(err.contains("not configured"), "{err}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature = "config-file")]
+    #[test]
+    fn test_remove_provider_from_config_errors_when_no_providers_section() {
+        let (path, dir) = temp_config();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "[model]\nname = \"gpt-4o\"\n").unwrap();
+
+        let err = remove_provider_from_config(&path, "foo").unwrap_err();
+        assert!(err.contains("no [providers] section"), "{err}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature = "config-file")]
+    #[test]
+    fn test_remove_provider_from_config_removes_empty_providers_table() {
+        let (path, dir) = temp_config();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "[providers.foo]\nkind = \"openai-compatible\"\n").unwrap();
+
+        remove_provider_from_config(&path, "foo").unwrap();
+
+        let merged: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert!(merged.get("providers").is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature = "config-file")]
+    #[test]
+    fn test_remove_provider_from_config_creates_backup() {
+        let (path, dir) = temp_config();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = "[providers.foo]\nkind = \"openai-compatible\"\n";
+        std::fs::write(&path, original).unwrap();
+
+        remove_provider_from_config(&path, "foo").unwrap();
+
+        let backup = std::fs::read_to_string(path.with_extension("toml.bak")).unwrap();
+        assert_eq!(backup, original);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
