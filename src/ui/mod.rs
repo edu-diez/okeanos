@@ -17,9 +17,9 @@ use crate::events::{Event, EventReceiver, EventSender, event_channel};
 use crate::ui::components::welcome_screen::WelcomeAction;
 use crate::ui::components::{
     ApprovalModal, CommandAction, CommandPalette, ComposerMouse, ConfigModal, ConfigModalResult,
-    ConversationMouse, ConversationPane, FleetView, InputComposer, LogTailPanel, ModelPicker,
-    ModelSource, QuestionCard, ReasoningPicker, SessionsPicker, StatusBar, TierPicker, TodoPanel,
-    WelcomeScreen,
+    ConfiguredProviderInfo, ConversationMouse, ConversationPane, FleetView, InputComposer,
+    LogTailPanel, ModelPicker, ModelSource, QuestionCard, ReasoningPicker, SessionsPicker,
+    StatusBar, TierPicker, TodoPanel, WelcomeScreen,
 };
 use crate::ui::layout::LayoutRects;
 
@@ -86,6 +86,8 @@ pub struct TerminalApp {
     pub sessions_picker: SessionsPicker,
     /// Lists the configured providers when /model opens the picker (reads the config afresh).
     model_sources: Option<ModelSourcesFn>,
+    /// Lists all configured providers (primary + named) for the /provider view step.
+    providers_loader: Option<Arc<dyn Fn() -> Vec<ConfiguredProviderInfo> + Send + Sync>>,
     /// `model.name` of the running model, marked in the picker.
     current_model: String,
     current_reasoning: Option<String>,
@@ -307,6 +309,7 @@ impl TerminalApp {
             tier_picker: TierPicker::new(theme.clone()),
             sessions_picker: SessionsPicker::new(theme.clone()),
             model_sources: None,
+            providers_loader: None,
             current_model: String::new(),
             current_reasoning: None,
             reasoning_levels: Vec::new(),
@@ -614,6 +617,14 @@ impl TerminalApp {
         self.model_sources = Some(sources);
     }
 
+    /// Provide all configured providers for the `/provider` view step.
+    pub fn set_providers_loader(
+        &mut self,
+        loader: Arc<dyn Fn() -> Vec<ConfiguredProviderInfo> + Send + Sync>,
+    ) {
+        self.providers_loader = Some(loader);
+    }
+
     /// Record the running model's `model.name` (marked in the `/model` picker).
     pub fn set_current_model(&mut self, name: &str) {
         self.current_model = name.to_string();
@@ -833,6 +844,9 @@ impl TerminalApp {
     pub fn open_config_modal(&mut self) {
         self.config_modal
             .set_result_tx(self.config_modal_tx.clone());
+        if let Some(loader) = &self.providers_loader {
+            self.config_modal.set_providers_loader(loader.clone());
+        }
         self.config_modal.show();
         // Emit config_modal open event
         let _ = self.event_tx.send(crate::events::Event::config_modal(

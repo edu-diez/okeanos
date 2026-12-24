@@ -835,8 +835,10 @@ mod tests {
             ..Default::default()
         };
         let config = Config {
-            provider: Some(section(&urls[0])),
-            providers: std::collections::HashMap::from([("second".into(), section(&urls[1]))]),
+            providers: std::collections::HashMap::from([
+                ("default".into(), section(&urls[0])),
+                ("second".into(), section(&urls[1])),
+            ]),
             ..Default::default()
         };
         let mut bar = StatusBar::default();
@@ -867,7 +869,7 @@ mod tests {
             assert!(!rendered.contains("Wrong Provider"));
         }
         assert_eq!(bar.status.as_ref().unwrap().model, "opaque-id");
-        bar.set_current_model("opaque-id");
+        bar.set_current_model("default/opaque-id");
         bar.update(s.clone());
         assert!(text(&bar.build_line(&s)).starts_with(" Wrong Provider "));
         s.model = "unknown".into();

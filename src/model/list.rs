@@ -549,17 +549,8 @@ pub fn write_cached_listing(base_url: &str, entries: &[ListedModel]) -> std::io:
 /// its required capabilities cannot be resolved from other sources.
 pub async fn prepare_startup(config: &crate::config::Config, refresh: bool) {
     let offline = std::env::var_os("OKEANOS_OFFLINE").is_some();
-    let mut providers = Vec::new();
-    if let Some(section) = &config.provider {
-        providers.push(("default".to_string(), section));
-    }
-    let mut named: Vec<_> = config.providers.iter().collect();
-    named.sort_by_key(|(name, _)| name.as_str());
-    providers.extend(
-        named
-            .into_iter()
-            .map(|(name, section)| (name.clone(), section)),
-    );
+    let mut providers: Vec<_> = config.providers.iter().collect();
+    providers.sort_by_key(|(name, _)| name.as_str());
 
     if refresh && !offline {
         for (_, section) in &providers {
@@ -624,13 +615,9 @@ pub async fn prepare_startup(config: &crate::config::Config, refresh: bool) {
     if cached_listing(&spec.base_url).is_some() {
         return;
     }
-    let section = if let Some((provider, _)) = name.split_once('/')
-        && let Some(section) = config.providers.get(provider)
-    {
-        Some(section)
-    } else {
-        config.provider.as_ref()
-    };
+    let section = name
+        .split_once('/')
+        .and_then(|(provider, _)| config.providers.get(provider));
     let fields = section.and_then(|section| section.listing_fields.as_ref());
     match fetch_listing_body(
         spec.kind,
@@ -792,10 +779,13 @@ mod tests {
         assert_eq!(old.display_name(), "old");
 
         let config = crate::config::Config {
-            provider: Some(crate::config::ProviderSection {
-                listing_fields: Some(fields),
-                ..Default::default()
-            }),
+            providers: std::collections::HashMap::from([(
+                "default".into(),
+                crate::config::ProviderSection {
+                    listing_fields: Some(fields),
+                    ..Default::default()
+                },
+            )]),
             ..Default::default()
         };
         config.validate().unwrap();
@@ -838,12 +828,15 @@ mod tests {
                     name: Some(id.into()),
                     ..Default::default()
                 }),
-                provider: Some(ProviderSection {
-                    kind: Some("openai-compatible".into()),
-                    base_url: Some(url.clone()),
-                    api_key: Some("test-key".into()),
-                    ..Default::default()
-                }),
+                providers: std::collections::HashMap::from([(
+                    "default".into(),
+                    ProviderSection {
+                        kind: Some("openai-compatible".into()),
+                        base_url: Some(url.clone()),
+                        api_key: Some("test-key".into()),
+                        ..Default::default()
+                    },
+                )]),
                 ..Default::default()
             };
             prepare_startup(&config, true).await;
@@ -1069,15 +1062,18 @@ mod tests {
         write_cached_listing(&base_url, std::slice::from_ref(&entry)).unwrap();
         let base = crate::config::Config {
             model: Some(crate::config::ModelSection {
-                name: Some("gateway-model".into()),
+                name: Some("default/gateway-model".into()),
                 ..Default::default()
             }),
-            provider: Some(crate::config::ProviderSection {
-                kind: Some("openai-compatible".into()),
-                base_url: Some(base_url),
-                api_key: Some("test-key".into()),
-                ..Default::default()
-            }),
+            providers: std::collections::HashMap::from([(
+                "default".into(),
+                crate::config::ProviderSection {
+                    kind: Some("openai-compatible".into()),
+                    base_url: Some(base_url),
+                    api_key: Some("test-key".into()),
+                    ..Default::default()
+                },
+            )]),
             ..Default::default()
         };
         let capabilities = base.to_model_capabilities(None);
@@ -1161,19 +1157,29 @@ mod tests {
         let path = listing_cache_path(&base).unwrap();
         let config = crate::config::Config {
             model: Some(crate::config::ModelSection {
-                name: Some("startup-model".into()),
+                name: Some("default/startup-model".into()),
                 ..Default::default()
             }),
-            provider: Some(crate::config::ProviderSection {
-                kind: Some("openai-compatible".into()),
-                base_url: Some(base.clone()),
-                api_key: Some("test-key".into()),
-                ..Default::default()
-            }),
+            providers: std::collections::HashMap::from([(
+                "default".into(),
+                crate::config::ProviderSection {
+                    kind: Some("openai-compatible".into()),
+                    base_url: Some(base.clone()),
+                    api_key: Some("test-key".into()),
+                    ..Default::default()
+                },
+            )]),
             ..Default::default()
         };
         prepare_startup(&config, true).await;
         server.await.unwrap();
+        // Wait for the async fetch task to write the cache.
+        for _ in 0..500 {
+            if cached_listing(&base).is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
         assert!(config.validate().is_ok());
         let entry = cached_entry(&base, "startup-model").unwrap();
         assert_eq!(entry.context, Some(64_000));

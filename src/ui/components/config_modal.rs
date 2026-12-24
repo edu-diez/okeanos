@@ -108,6 +108,8 @@ pub enum ConfigStep {
     ProviderLabel = 5,
     Model = 6,
     Confirm = 7,
+    /// Lists all currently configured providers (primary + named).
+    ConfiguredProviders = 8,
 }
 
 impl ConfigStep {
@@ -124,8 +126,20 @@ impl ConfigStep {
             ConfigStep::ProviderLabel => "Step 5/7 — Provider Label",
             ConfigStep::Model => "Step 6/7 — Model",
             ConfigStep::Confirm => "Step 7/7 — Confirm & Save",
+            ConfigStep::ConfiguredProviders => "Configured Providers",
         }
     }
+}
+
+/// Information about a configured provider, for display in the provider list.
+#[derive(Debug, Clone)]
+pub struct ConfiguredProviderInfo {
+    /// Section name: `"primary"` for `[provider]`, or the key under `[providers.*]`.
+    pub name: String,
+    pub kind: String,
+    pub base_url: String,
+    pub has_api_key: bool,
+    pub label: Option<String>,
 }
 
 /// Modal result returned to the caller after the modal closes.
@@ -148,7 +162,6 @@ enum ModelList {
 }
 
 /// Configuration modal state.
-#[derive(Debug)]
 pub struct ConfigModal {
     theme: Arc<Theme>,
     reduced_motion: bool,
@@ -173,6 +186,12 @@ pub struct ConfigModal {
     /// `(first screen row, first visible list position, rows shown)` of the model list
     /// from the last render, for mouse hit-testing.
     model_list_hit: std::cell::Cell<(u16, usize, usize)>,
+    /// All configured providers (primary + named), for the view step.
+    configured_providers: Vec<ConfiguredProviderInfo>,
+    /// Highlighted row in the configured providers list.
+    provider_highlight: usize,
+    /// Loader for configured providers (called when entering the view step).
+    providers_loader: Option<Arc<dyn Fn() -> Vec<ConfiguredProviderInfo> + Send + Sync>>,
 }
 
 impl ConfigModal {
@@ -240,6 +259,9 @@ impl ConfigModal {
             models_for: None,
             model_highlight: None,
             model_list_hit: std::cell::Cell::new((0, 0, 0)),
+            configured_providers: Vec::new(),
+            provider_highlight: 0,
+            providers_loader: None,
         }
     }
 
@@ -425,6 +447,14 @@ impl ConfigModal {
         self.result_tx = Some(tx);
     }
 
+    /// Set a loader that returns all configured providers (primary + named).
+    pub fn set_providers_loader(
+        &mut self,
+        loader: Arc<dyn Fn() -> Vec<ConfiguredProviderInfo> + Send + Sync>,
+    ) {
+        self.providers_loader = Some(loader);
+    }
+
     /// Show the modal.
     pub fn show(&mut self) {
         self.visible = true;
@@ -565,6 +595,13 @@ impl ConfigModal {
                 }
                 _ => false,
             },
+            ConfigStep::ConfiguredProviders => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    self.step = ConfigStep::Provider;
+                    true
+                }
+                _ => true,
+            },
         }
     }
 
@@ -612,6 +649,14 @@ impl ConfigModal {
                 }
                 true
             }
+            KeyCode::Char('v') => {
+                if let Some(loader) = &self.providers_loader {
+                    self.configured_providers = loader();
+                    self.provider_highlight = 0;
+                    self.step = ConfigStep::ConfiguredProviders;
+                }
+                true
+            }
             _ => false,
         }
     }
@@ -629,7 +674,7 @@ impl ConfigModal {
             ConfigStep::Socks5Proxy => &mut self.form.socks5_proxy,
             ConfigStep::ProviderLabel => &mut self.form.provider_label,
             ConfigStep::Model => &mut self.form.model,
-            ConfigStep::Provider | ConfigStep::Confirm => return,
+            ConfigStep::Provider | ConfigStep::Confirm | ConfigStep::ConfiguredProviders => return,
         };
         self.cursor = self.cursor.min(text.chars().count());
         let byte = text
@@ -738,6 +783,7 @@ impl ConfigModal {
             ConfigStep::ProviderLabel => ConfigStep::Model,
             ConfigStep::Model => ConfigStep::Confirm,
             ConfigStep::Confirm => ConfigStep::Confirm,
+            ConfigStep::ConfiguredProviders => ConfigStep::ConfiguredProviders,
         };
         self.error = None;
         self.reset_cursor();
@@ -763,6 +809,7 @@ impl ConfigModal {
                 }
             }
             ConfigStep::Confirm => ConfigStep::Model,
+            ConfigStep::ConfiguredProviders => ConfigStep::Provider,
         };
         self.error = None;
         self.reset_cursor();
@@ -915,6 +962,7 @@ impl ConfigModal {
                 ConfigStep::ProviderLabel => (5, "Provider Label"),
                 ConfigStep::Model => (5, "Model"),
                 ConfigStep::Confirm => (6, "Confirm & Save"),
+                ConfigStep::ConfiguredProviders => (0, "Configured Providers"),
             };
             format!("Step {n}/6 — {name}")
         }
@@ -961,6 +1009,7 @@ impl ConfigModal {
                 self.render_model_step(&mut lines, rows)
             }
             ConfigStep::Confirm => self.render_confirm_step(&mut lines),
+            ConfigStep::ConfiguredProviders => self.render_configured_providers(&mut lines),
         }
 
         Paragraph::new(lines)
@@ -994,6 +1043,64 @@ impl ConfigModal {
         lines.push(Line::from(""));
         lines.push(Line::from(vec![Span::styled(
             "Press Enter to continue, or use ↑/↓ (or 1-6) to select.",
+            self.theme.style(SemanticRole::CanvasMuted),
+        )]));
+    }
+
+    /// Render the list of all configured providers (primary `[provider]` + `[providers.*]`).
+    fn render_configured_providers(&self, lines: &mut Vec<Line>) {
+        lines.push(Line::from(vec![Span::styled(
+            "Configured providers:",
+            self.theme
+                .style(SemanticRole::CanvasFg)
+                .add_modifier(Modifier::BOLD),
+        )]));
+        lines.push(Line::from(""));
+
+        if self.configured_providers.is_empty() {
+            lines.push(Line::from(vec![Span::styled(
+                "  (none configured)",
+                self.theme.style(SemanticRole::CanvasMuted),
+            )]));
+        } else {
+            let width = self.inner_area.get().width as usize;
+            for (idx, provider) in self.configured_providers.iter().enumerate() {
+                let selected = idx == self.provider_highlight;
+                let key_label = if provider.name == "primary" {
+                    "primary".to_string()
+                } else {
+                    format!("[providers.{}]", provider.name)
+                };
+                let api_key_hint = if provider.has_api_key {
+                    "key set"
+                } else {
+                    "no key"
+                };
+                let label_hint = provider
+                    .label
+                    .as_deref()
+                    .map(|l| format!(" — \"{}\"", l))
+                    .unwrap_or_default();
+                lines.push(overlay::selected_row(
+                    vec![
+                        Span::styled(key_label, self.theme.style(SemanticRole::CanvasFg)),
+                        Span::styled(
+                            format!(
+                                "  {}  {}  {}{}",
+                                provider.kind, api_key_hint, provider.base_url, label_hint
+                            ),
+                            self.theme.style(SemanticRole::CanvasMuted),
+                        ),
+                    ],
+                    width,
+                    selected,
+                    &self.theme,
+                ));
+            }
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![Span::styled(
+            "Press Esc or q to return.",
             self.theme.style(SemanticRole::CanvasMuted),
         )]));
     }
@@ -1467,7 +1574,18 @@ fn apply_form(
         "" if !kind.requires_api_key() => "ollama",
         key => key,
     };
-    let provider = table(root, "provider");
+
+    // Determine the provider name: use the user label if set, otherwise the kind.
+    // Providers are always stored under [providers.<name>]; there is no special-cased
+    // default provider anymore.
+    let provider_name = if !form.provider_label.trim().is_empty() {
+        form.provider_label.trim().to_string()
+    } else {
+        kind.config_kind().to_string()
+    };
+
+    let providers_table = table(root, "providers");
+    let provider = table(providers_table, &provider_name);
     provider.insert("kind".into(), kind.config_kind().to_string().into());
     provider.insert("base_url".into(), form.base_url.trim().to_string().into());
     provider.insert("api_key".into(), api_key.to_string().into());
@@ -1825,18 +1943,52 @@ mod tests {
         let mut root = toml::Table::new();
         apply_form(&mut root, &modal.form, None);
         assert_eq!(
-            root["provider"]["socks5_proxy"].as_str(),
+            root["providers"]["anthropic"]["socks5_proxy"].as_str(),
             Some("socks5h://proxy.example:1080")
         );
 
         modal.form.socks5_proxy.clear();
         apply_form(&mut root, &modal.form, None);
         assert!(
-            root["provider"]
+            root["providers"]["anthropic"]
                 .as_table()
                 .unwrap()
                 .get("socks5_proxy")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn test_apply_form_preserves_previous_provider() {
+        let mut root = toml::Table::new();
+        let mut first = form(ProviderKind::OpenRouter, "sk-or-123");
+        first.base_url = "https://openrouter.ai/api/v1".into();
+        apply_form(&mut root, &first, None);
+
+        assert_eq!(
+            root["providers"]["openai-compatible"]["kind"].as_str(),
+            Some("openai-compatible")
+        );
+
+        let mut second = form(ProviderKind::Google, "AIza-xyz");
+        second.base_url = "https://generativelanguage.googleapis.com".into();
+        apply_form(&mut root, &second, None);
+
+        // New provider is now stored under [providers.google]
+        assert_eq!(root["providers"]["google"]["kind"].as_str(), Some("google"));
+        assert_eq!(
+            root["providers"]["google"]["base_url"].as_str(),
+            Some("https://generativelanguage.googleapis.com")
+        );
+
+        // Previous provider is preserved under [providers.openai-compatible]
+        assert_eq!(
+            root["providers"]["openai-compatible"]["base_url"].as_str(),
+            Some("https://openrouter.ai/api/v1")
+        );
+        assert_eq!(
+            root["providers"]["openai-compatible"]["api_key"].as_str(),
+            Some("sk-or-123")
         );
     }
 
@@ -1932,7 +2084,7 @@ mod tests {
         let config = crate::config::Config::load_from_raw(Some(&path), None).unwrap();
         // The saved file must pass validation, or the app can't start with it.
         config.validate().unwrap();
-        let provider = config.provider.unwrap();
+        let provider = config.providers.get("openai-compatible").unwrap();
         assert_eq!(provider.kind.as_deref(), Some("openai-compatible"));
         assert_eq!(provider.base_url.as_deref(), Some("https://example.com/v1"));
         assert_eq!(provider.api_key.as_deref(), Some(r#"sk-"a\b"#));
@@ -1953,7 +2105,10 @@ mod tests {
         assert_eq!(merged["ui"]["theme"].as_str(), Some("light"));
         assert_eq!(merged["model"]["name"].as_str(), Some("my-model"));
         assert_eq!(merged["model"]["tier"].as_str(), Some("small"));
-        assert_eq!(merged["provider"]["kind"].as_str(), Some("anthropic"));
+        assert_eq!(
+            merged["providers"]["anthropic"]["kind"].as_str(),
+            Some("anthropic")
+        );
         assert_eq!(
             std::fs::read_to_string(path.with_extension("toml.bak")).unwrap(),
             original
@@ -2048,7 +2203,10 @@ mod tests {
     fn test_ollama_without_key_still_counts_as_configured() {
         let mut root = toml::Table::new();
         apply_form(&mut root, &form(ProviderKind::Ollama, ""), None);
-        assert_eq!(root["provider"]["api_key"].as_str(), Some("ollama"));
+        assert_eq!(
+            root["providers"]["openai-compatible"]["api_key"].as_str(),
+            Some("ollama")
+        );
     }
 
     #[test]

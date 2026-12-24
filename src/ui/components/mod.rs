@@ -24,6 +24,7 @@ pub mod welcome_screen;
 
 pub use approval_modal::ApprovalModal;
 pub use command_palette::{CommandAction, CommandPalette};
+pub use config_modal::ConfiguredProviderInfo;
 pub use config_modal::{ConfigModal, ConfigModalResult};
 pub use conversation::{ConversationMouse, ConversationPane};
 pub use fleet_view::FleetView;
