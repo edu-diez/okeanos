@@ -112,8 +112,19 @@ fn fetch_remote(
 
 /// Whether `dir` is inside a git repository (has a `.git` entry somewhere up
 /// the tree).
-fn is_git_repo(dir: &Path) -> bool {
+pub fn is_git_repo(dir: &Path) -> bool {
     dir.ancestors().any(|d| d.join(".git").exists())
+}
+
+/// Whether the one-time auto-fetch prompt should be shown: auto-fetch is not
+/// explicitly configured and the prompt hasn't been shown yet.
+pub fn should_prompt(git: &GitSection) -> bool {
+    git.auto_fetch.is_none() && !git.prompted
+}
+
+/// Mark the prompt as shown so it is not repeated.
+pub fn mark_prompted(git: &mut GitSection) {
+    git.prompted = true;
 }
 
 #[cfg(test)]

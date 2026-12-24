@@ -699,6 +699,9 @@ pub struct GitSection {
     pub refresh_secs: Option<u64>,
     /// Maximum time a single `git fetch` is allowed to run (default: 30).
     pub timeout_secs: Option<u64>,
+    /// Whether the one-time startup prompt has been shown (not persisted).
+    #[serde(skip)]
+    pub prompted: bool,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -1027,6 +1030,68 @@ impl Config {
         }
 
         // Write beside the target and rename, so a crash never leaves a half-written config.
+        let tmp = path.with_extension("toml.tmp");
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options
+            .open(&tmp)
+            .and_then(|mut f| f.write_all(out.as_bytes()))
+            .map_err(|e| format!("cannot write: {e}"))?;
+        std::fs::rename(&tmp, path).map_err(|e| format!("cannot replace: {e}"))
+    }
+
+    /// Persist `[git] auto_fetch` to the user-level global config file without
+    /// touching project config or unrelated tables.
+    #[cfg(feature = "config-file")]
+    pub fn save_git_auto_fetch(enabled: bool) -> Result<(), String> {
+        let path = crate::context::memory::user_config_dir()
+            .map(|d| d.join("config.toml"))
+            .ok_or("Cannot locate your home directory for the config file.")?;
+        Self::save_git_auto_fetch_at(&path, enabled)
+    }
+
+    /// Raw TOML table edit of `path` to set `[git].auto_fetch`.
+    #[cfg(feature = "config-file")]
+    pub fn save_git_auto_fetch_at(path: &Path, enabled: bool) -> Result<(), String> {
+        let (mut root, _existed) = match std::fs::read_to_string(path) {
+            Ok(text) => {
+                let table = text.parse::<toml::Table>().map_err(|e| {
+                    format!(
+                        "{} is not valid TOML ({e}); fix or remove it first",
+                        path.display()
+                    )
+                })?;
+                (table, true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (toml::Table::new(), false),
+            Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+        };
+
+        let git_val = root
+            .entry("git".to_string())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if !git_val.is_table() {
+            *git_val = toml::Value::Table(toml::Table::new());
+        }
+        let git_table = git_val.as_table_mut().expect("ensured table");
+        git_table.insert("auto_fetch".to_string(), toml::Value::Boolean(enabled));
+
+        let mut out = String::new();
+        if _existed {
+            out.push_str(&toml::to_string_pretty(&root).map_err(|e| e.to_string())?);
+        } else {
+            out.push_str(
+                "# okeanos configuration\n\
+                 # Secrets can also be written as {env:VAR} or {file:path}.\n\n",
+            );
+            out.push_str(&toml::to_string_pretty(&root).map_err(|e| e.to_string())?);
+        }
+
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("cannot create directory: {e}"))?;
+        }
         let tmp = path.with_extension("toml.tmp");
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create(true).truncate(true);

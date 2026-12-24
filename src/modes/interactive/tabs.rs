@@ -168,6 +168,7 @@ enum DialogPurpose {
     Close { index: usize },
     Select,
     Restore { id: String },
+    GitFetch,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -224,6 +225,15 @@ pub(super) async fn run(
             sessions[0].loop_.as_ref().unwrap(),
             &app.get_current_model(),
         );
+    }
+    // One-time prompt to enable background `git fetch` in git repositories.
+    let mut git_prompt_pending = false;
+    let mut git_prompted = false;
+    if let Some(git) = &config.git
+        && okeanos::git::should_prompt(git)
+        && okeanos::git::is_git_repo(&root)
+    {
+        git_prompt_pending = true;
     }
     let result = async {
         while app.running && shutdown_rx.try_recv().is_err() {
@@ -289,6 +299,37 @@ pub(super) async fn run(
                             }
                         }
                         Some(DialogPurpose::Restore { .. }) => {}
+                        Some(DialogPurpose::GitFetch) => {
+                            match choice {
+                                0 => {
+                                    // Enable auto-fetch, persist, and start the background worker.
+                                    if let Err(e) = okeanos::config::Config::save_git_auto_fetch(true) {
+                                        app.emit_log(
+                                            okeanos::events::LogLevel::Error,
+                                            format!("Failed to enable background git fetch: {e}"),
+                                        ).await;
+                                    } else {
+                                        okeanos::git::start_background_fetch(
+                                            &root,
+                                            &okeanos::config::GitSection {
+                                                auto_fetch: Some(true),
+                                                ..Default::default()
+                                            },
+                                        );
+                                    }
+                                }
+                                1 => {
+                                    // Don't enable, but record the choice so we don't prompt again.
+                                    if let Err(e) = okeanos::config::Config::save_git_auto_fetch(false) {
+                                        app.emit_log(
+                                            okeanos::events::LogLevel::Error,
+                                            format!("Failed to save git fetch preference: {e}"),
+                                        ).await;
+                                    }
+                                }
+                                _ => {} // "Don't ask again" — just don't prompt again
+                            }
+                        }
                         None => {}
                     }
                 } else { dialog_purpose = None; }
@@ -396,6 +437,16 @@ pub(super) async fn run(
                         if app.provider_configured { app.open_model_picker().await; } else { app.open_config_modal(); }
                     } else { session.start(&mut app, submission); }
                 }
+            }
+            // One-time prompt to enable background `git fetch`.
+            if git_prompt_pending && !git_prompted && app.tab_dialog.is_none() && !app.question_card.is_visible() {
+                app.tab_dialog = Some(TabDialog::new(
+                    "Keep branches current?",
+                    "This project is a git repository. Enable background `git fetch` so remote-tracking refs stay up to date while you work?".into(),
+                    &["Enable", "Don't enable", "Don't ask again"],
+                ));
+                dialog_purpose = Some(DialogPurpose::GitFetch);
+                git_prompted = true;
             }
             tokio::time::sleep(FRAME).await;
         }
