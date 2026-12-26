@@ -6,11 +6,26 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 
 ## [Unreleased]
 
+### Added
+- **Close tabs with the mouse**: Each tab in the wide tab strip now shows a `×` close button, and middle-clicking any tab closes it. Closing a tab still prompts for confirmation, and `Ctrl+W` closes the current tab.
+
+### Fixed
+- `okeanos init` and the quick-start config now use named providers and provider-qualified model IDs; legacy `[provider]` files fail with migration guidance instead of silently selecting a mock model.
+- Persisted model switches clear the previous model's reasoning, capabilities and limits, preserve per-model overrides and secrets, and report save failures.
+- Provider management now supports keyboard/mouse selection and scrolling in every tab. Removing a provider refreshes all tabs and cancels turns using it before another prompt can run.
+- Headless/RPC resume now reports the current session log's ID, preserving access to continued work.
+- Clicks outside session-dialog option bounds no longer confirm an action.
+- Windows debug builds no longer overflow the main-thread stack before CLI commands run.
+- Windows `Ctrl+V` in provider setup no longer pastes API keys twice when the terminal also delivers the pasted text. `Shift+Insert` and right-click clipboard paste remain available.
+- Provider setup now saves the provider-qualified model selection, so the first prompt uses the configured provider without reopening the model picker and the status bar can show the provider's display name immediately.
+- Authentication errors now explain that the provider rejected the API key and advise checking the key and base URL; a public model listing does not validate credentials.
+
 ## [0.53.0]
 
 ### Added
 - **Concurrent TUI tabs**: Create independent sessions with `Ctrl+N`, switch with `Ctrl+Tab` or `/tabs`, and close with `Ctrl+W`. Background turns continue running, with per-tab attention indicators. New Git tabs default to persistent isolated worktrees; shared workspaces require confirmation, and changes are never automatically committed or removed.
 - **Background `git fetch`**: When `[git] auto_fetch = true` and the project root is a git repository, okeanos periodically runs `git fetch` from each configured remote (default every 5 minutes) so remote-tracking refs and the branch label stay current during a session. Fetches are best-effort: failures are logged and never surface to the user. Controlled by `[git] auto_fetch`, `refresh_secs` and `timeout_secs`.
+- **Remove providers with `/provider`**: In the Configured Providers view (`v` on the provider step), press `d` or `Delete` on a highlighted provider to remove its `[providers.<name>]` section from the user config. The file is backed up to `config.toml.bak` before writing, and the list reloads so the model picker and status bar pick up the change.
 
 ### Fixed
 - Switching TUI tabs now redraws the screen correctly instead of leaving missing characters or stale content.

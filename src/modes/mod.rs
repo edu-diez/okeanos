@@ -166,11 +166,14 @@ mod tests {
                 reasoning: Some("previously-supported-level".into()),
                 ..Default::default()
             }),
-            provider: Some(okeanos::config::ProviderSection {
-                base_url: Some("https://example.invalid/v1".into()),
-                api_key: Some("test-key".into()),
-                ..Default::default()
-            }),
+            providers: std::collections::HashMap::from([(
+                "default".into(),
+                okeanos::config::ProviderSection {
+                    base_url: Some("https://example.invalid/v1".into()),
+                    api_key: Some("test-key".into()),
+                    ..Default::default()
+                },
+            )]),
             ..Default::default()
         }
     }
@@ -188,12 +191,12 @@ mod tests {
         assert!(config.model.as_ref().unwrap().name.is_none());
         assert!(config.model.as_ref().unwrap().reasoning.is_none());
         assert_eq!(
-            config.provider.as_ref().unwrap().api_key,
-            original.provider.as_ref().unwrap().api_key
+            config.providers.get("default").unwrap().api_key,
+            original.providers.get("default").unwrap().api_key
         );
         assert_eq!(
-            config.provider.as_ref().unwrap().base_url,
-            original.provider.as_ref().unwrap().base_url
+            config.providers.get("default").unwrap().base_url,
+            original.providers.get("default").unwrap().base_url
         );
         assert!(original.model.as_ref().unwrap().name.is_some());
         config.validate().unwrap();
@@ -215,9 +218,9 @@ mod tests {
     fn startup_recovery_does_not_hide_other_configuration_errors() {
         let cli = Cli::try_parse_from(["okeanos"]).unwrap();
         let mut config = unresolved_model();
-        config.provider.as_mut().unwrap().kind = Some("invalid-provider-kind".into());
+        config.providers.get_mut("default").unwrap().kind = Some("invalid-provider-kind".into());
         let error = validate_startup_config(&cli, &mut config).unwrap_err();
-        assert!(format!("{error:#}").contains("provider.kind"));
+        assert!(format!("{error:#}").contains("kind must be 'openai-compatible'"));
         assert!(config.model.as_ref().unwrap().name.is_some());
     }
 

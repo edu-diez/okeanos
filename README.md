@@ -107,7 +107,10 @@ okeanos doctor   # check config, API keys and dependencies
 Minimal `~/.config/okeanos/config.toml`:
 
 ```toml
-[provider]
+[model]
+name = "openrouter/openai/gpt-4o-mini"
+
+[providers.openrouter]
 kind = "openai-compatible"
 base_url = "https://openrouter.ai/api/v1"
 api_key = "{env:OPENROUTER_API_KEY}"
@@ -115,7 +118,7 @@ api_key = "{env:OPENROUTER_API_KEY}"
 # socks5_proxy = "socks5://127.0.0.1:1080"
 ```
 
-`provider.socks5_proxy` (or `providers.<name>.socks5_proxy`) accepts only `socks5://` or `socks5h://` URLs. It affects that provider's model requests and model listing only; web fetching, MCP, telemetry, and catalog discovery remain direct.
+`providers.<name>.socks5_proxy` accepts only `socks5://` or `socks5h://` URLs. It affects that provider's model requests and model listing only; web fetching, MCP, telemetry, and catalog discovery remain direct. Every model selection uses `<configured-provider>/<provider-local-id>`. For older configs, rename `[provider]` to `[providers.default]` and prefix the model name with `default/`.
 
 Secrets are referenced with `{env:VAR}` or `{file:path}` and never stored in the file.
 

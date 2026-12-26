@@ -2,13 +2,14 @@
 
 use crate::ui::components::overlay::{self, Tone};
 use crate::ui::theme::{SemanticRole, Theme};
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, MouseButton};
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
     text::{Line, Span},
     widgets::{Paragraph, Widget},
 };
+use std::cell::Cell;
 
 pub struct TabDialog {
     pub title: String,
@@ -17,6 +18,7 @@ pub struct TabDialog {
     pub selected: usize,
     pub result: Option<Option<usize>>,
     scroll: u16,
+    options_area: Cell<Rect>,
 }
 
 impl TabDialog {
@@ -28,6 +30,7 @@ impl TabDialog {
             selected: 0,
             result: None,
             scroll: 0,
+            options_area: Cell::new(Rect::default()),
         }
     }
 
@@ -42,6 +45,33 @@ impl TabDialog {
             KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(5),
             KeyCode::PageDown => self.scroll = self.scroll.saturating_add(5),
             _ => {}
+        }
+    }
+
+    /// Handle a mouse event. Left click on an option selects it; wheel scrolls.
+    pub fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) -> bool {
+        use crossterm::event::MouseEventKind;
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let area = self.options_area.get();
+                if crate::ui::components::rect_contains(area, mouse.column, mouse.row) {
+                    let idx = (mouse.row - area.y) as usize;
+                    if idx < self.options.len() {
+                        self.selected = idx;
+                        self.result = Some(Some(idx));
+                    }
+                }
+                true
+            }
+            MouseEventKind::ScrollUp => {
+                self.scroll = self.scroll.saturating_sub(1);
+                true
+            }
+            MouseEventKind::ScrollDown => {
+                self.scroll = self.scroll.saturating_add(1);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -86,6 +116,8 @@ impl TabDialog {
             })
             .collect();
         Paragraph::new(options).render(options_area, buf);
+
+        self.options_area.set(options_area);
     }
 }
 
@@ -125,10 +157,10 @@ pub fn render_strip(
         return;
     }
 
-    let width = (area.width as usize / (labels.len() + 1)).clamp(3, 24);
+    let width = (area.width as usize / (labels.len() + 1)).clamp(4, 24);
     let mut spans = Vec::new();
     for (index, label) in labels.iter().enumerate() {
-        let text = crate::ui::components::ellipsize(label, width.saturating_sub(1));
+        let text = crate::ui::components::ellipsize(label, width.saturating_sub(2));
         let role = if index == selected {
             SemanticRole::Accent
         } else {
@@ -139,7 +171,11 @@ pub fn render_strip(
         } else {
             theme.style(role)
         };
-        spans.push(Span::styled(format!("{text:<width$}"), style));
+        spans.push(Span::styled(
+            format!("{text:<pad$}", pad = width.saturating_sub(2)),
+            style,
+        ));
+        spans.push(Span::styled(" ×", style));
     }
     spans.push(Span::styled(" + ", theme.style(SemanticRole::Accent)));
     Line::from(spans).render(area, buf);
@@ -194,6 +230,37 @@ mod tests {
         assert_eq!(dialog.result, Some(None));
     }
 
+    #[test]
+    fn dialog_clicks_only_confirm_inside_option_bounds_after_render_and_resize() {
+        use crate::ui::components::test_util::mouse;
+        use crossterm::event::MouseEventKind;
+        let mut dialog = TabDialog::new(
+            "Close session",
+            "Keep or remove workspace".into(),
+            &["Keep", "Remove", "Cancel"],
+        );
+        for (width, height) in [(120, 40), (80, 24)] {
+            let area = Rect::new(0, 0, width, height);
+            dialog.result = None;
+            dialog.render(area, &mut Buffer::empty(area), &Theme::default_dark());
+            let options = dialog.options_area.get();
+            for (x, y) in [
+                (options.x - 1, options.y),
+                (options.right(), options.y),
+                (options.x, options.y - 1),
+                (options.x, options.bottom()),
+            ] {
+                dialog.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+                assert!(dialog.result.is_none());
+            }
+            dialog.handle_mouse(mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                options.x,
+                options.y + 1,
+            ));
+            assert_eq!(dialog.result, Some(Some(1)));
+        }
+    }
     #[test]
     fn narrow_strip_reports_background_attention() {
         let area = Rect::new(0, 0, 80, 1);

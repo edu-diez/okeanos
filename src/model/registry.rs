@@ -95,23 +95,16 @@ impl ProviderSpec {
 
 /// Resolve which provider serves `name`, returning the provider-local model id.
 ///
-/// `"<provider>/<model>"` selects `[providers.<provider>]` when that table
-/// exists; anything else (including OpenRouter ids such as
-/// `anthropic/claude-sonnet-4`) uses the default `[provider]` and is passed
-/// through untouched.
+/// `"<provider>/<model>"` selects `[providers.<provider>]`; any other id is an error
+/// because there is no default provider — every model must be explicitly prefixed
+/// with its provider name.
 pub fn resolve(config: &Config, name: &str) -> (Option<ProviderSpec>, String) {
     if let Some((prefix, rest)) = name.split_once('/')
         && let Some(section) = config.providers.get(prefix)
     {
         return (ProviderSpec::from_section(section), rest.to_string());
     }
-    (
-        config
-            .provider
-            .as_ref()
-            .and_then(ProviderSpec::from_section),
-        name.to_string(),
-    )
+    (None, name.to_string())
 }
 
 /// Construct the model for a provider.
@@ -178,7 +171,7 @@ mod tests {
     fn resolves_named_provider_prefix_only_when_declared() {
         let cfg = config(
             r#"
-[provider]
+[providers.global]
 kind = "openai-compatible"
 api_key = "or-key"
 
@@ -191,9 +184,9 @@ api_key = "ant-key"
         assert_eq!(spec.unwrap().kind, ProviderKind::Anthropic);
         assert_eq!(id, "claude-sonnet-4");
 
-        // Not a declared provider: stays an OpenRouter-style id on the default provider.
+        // Not a declared provider: no provider serves it.
         let (spec, id) = resolve(&cfg, "meta-llama/llama-3.1-8b");
-        assert_eq!(spec.unwrap().kind, ProviderKind::OpenAICompatible);
+        assert!(spec.is_none());
         assert_eq!(id, "meta-llama/llama-3.1-8b");
     }
 
@@ -201,14 +194,14 @@ api_key = "ant-key"
     fn section_without_key_yields_no_spec_and_wire_api_parses() {
         let cfg = config(
             r#"
-[provider]
+[providers.default]
 kind = "openai"
 wire_api = "responses"
 api_key = "k"
 base_url = "https://proxy.example"
 "#,
         );
-        let spec = ProviderSpec::from_section(cfg.provider.as_ref().unwrap()).unwrap();
+        let spec = ProviderSpec::from_section(cfg.providers.get("default").unwrap()).unwrap();
         assert_eq!(spec.wire_api, WireApi::Responses);
         assert_eq!(spec.base_url, "https://proxy.example");
         assert_eq!(spec.socks5_proxy, None);
@@ -226,7 +219,7 @@ base_url = "https://proxy.example"
     fn named_provider_keeps_its_own_proxy() {
         let cfg = config(
             r#"
-[provider]
+[providers.default]
 api_key = "default"
 socks5_proxy = "socks5://default.proxy:1080"
 
@@ -235,7 +228,7 @@ api_key = "work"
 socks5_proxy = "socks5h://work.proxy:1080"
 "#,
         );
-        let (default, _) = resolve(&cfg, "unprefixed-model");
+        let (default, _) = resolve(&cfg, "default/unprefixed-model");
         let (work, _) = resolve(&cfg, "work/model");
         assert_eq!(
             default.unwrap().socks5_proxy.as_deref(),

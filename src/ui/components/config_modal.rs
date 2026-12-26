@@ -98,6 +98,23 @@ pub struct ConfigFormData {
     pub reasoning: Option<String>,
 }
 
+impl ConfigFormData {
+    fn provider_name(&self) -> &str {
+        let label = self.provider_label.trim();
+        if label.is_empty() {
+            self.provider_kind
+                .unwrap_or(ProviderKind::OpenRouter)
+                .config_kind()
+        } else {
+            label
+        }
+    }
+
+    pub(crate) fn model_name(&self) -> String {
+        format!("{}/{}", self.provider_name(), self.model.trim())
+    }
+}
+
 /// Current step in the stepper (1-indexed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigStep {
@@ -108,6 +125,8 @@ pub enum ConfigStep {
     ProviderLabel = 5,
     Model = 6,
     Confirm = 7,
+    /// Lists all currently configured providers.
+    ConfiguredProviders = 8,
 }
 
 impl ConfigStep {
@@ -124,8 +143,20 @@ impl ConfigStep {
             ConfigStep::ProviderLabel => "Step 5/7 — Provider Label",
             ConfigStep::Model => "Step 6/7 — Model",
             ConfigStep::Confirm => "Step 7/7 — Confirm & Save",
+            ConfigStep::ConfiguredProviders => "Configured Providers",
         }
     }
+}
+
+/// Information about a configured provider, for display in the provider list.
+#[derive(Debug, Clone)]
+pub struct ConfiguredProviderInfo {
+    /// Section name under `[providers.*]`.
+    pub name: String,
+    pub kind: String,
+    pub base_url: String,
+    pub has_api_key: bool,
+    pub label: Option<String>,
 }
 
 /// Modal result returned to the caller after the modal closes.
@@ -133,6 +164,8 @@ impl ConfigStep {
 pub enum ConfigModalResult {
     /// User completed the form and config was saved.
     Saved { path: PathBuf, data: ConfigFormData },
+    /// User removed a configured provider from the config file.
+    ProviderRemoved { path: PathBuf, name: String },
     /// User cancelled/aborted the configuration.
     Cancelled,
 }
@@ -148,7 +181,6 @@ enum ModelList {
 }
 
 /// Configuration modal state.
-#[derive(Debug)]
 pub struct ConfigModal {
     theme: Arc<Theme>,
     reduced_motion: bool,
@@ -173,6 +205,13 @@ pub struct ConfigModal {
     /// `(first screen row, first visible list position, rows shown)` of the model list
     /// from the last render, for mouse hit-testing.
     model_list_hit: std::cell::Cell<(u16, usize, usize)>,
+    /// All configured providers, for the view step.
+    configured_providers: Vec<ConfiguredProviderInfo>,
+    /// Highlighted row in the configured providers list.
+    provider_highlight: usize,
+    provider_list_hit: std::cell::Cell<(u16, usize, usize)>,
+    /// Loader for configured providers (called when entering the view step).
+    providers_loader: Option<Arc<dyn Fn() -> Vec<ConfiguredProviderInfo> + Send + Sync>>,
 }
 
 impl ConfigModal {
@@ -208,17 +247,71 @@ impl ConfigModal {
             }
             (ConfigStep::Model, MouseEventKind::ScrollUp) => self.move_model_highlight(-3),
             (ConfigStep::Model, MouseEventKind::ScrollDown) => self.move_model_highlight(3),
+            (ConfigStep::ConfiguredProviders, MouseEventKind::ScrollUp) => {
+                self.move_provider_highlight(-1);
+            }
+            (ConfigStep::ConfiguredProviders, MouseEventKind::ScrollDown) => {
+                self.move_provider_highlight(1);
+            }
+            (ConfigStep::ConfiguredProviders, MouseEventKind::Down(MouseButton::Left)) => {
+                let (top, offset, shown) = self.provider_list_hit.get();
+                if in_x && mouse.row >= top && usize::from(mouse.row - top) < shown {
+                    self.provider_highlight = offset + usize::from(mouse.row - top);
+                }
+            }
             (ConfigStep::Model, MouseEventKind::Down(MouseButton::Left)) => {
                 let (top, offset, shown) = self.model_list_hit.get();
                 if in_x && mouse.row >= top && ((mouse.row - top) as usize) < shown {
                     self.model_highlight = Some(offset + (mouse.row - top) as usize);
                     self.accept_highlighted_model();
                     self.next_step();
+                } else if in_x && mouse.row == inner.y + 4 {
+                    // Click on the model text field to position the cursor.
+                    self.cursor = self.cursor_position_at(mouse.column, inner);
                 }
+            }
+            // Click on a text field to position the cursor.
+            (
+                ConfigStep::BaseUrl
+                | ConfigStep::ApiKey
+                | ConfigStep::Socks5Proxy
+                | ConfigStep::ProviderLabel,
+                MouseEventKind::Down(MouseButton::Left),
+            ) if in_x && mouse.row == inner.y + 4 => {
+                self.cursor = self.cursor_position_at(mouse.column, inner);
+            }
+            // Click on a text field to position the cursor.
+            (
+                ConfigStep::BaseUrl
+                | ConfigStep::ApiKey
+                | ConfigStep::Socks5Proxy
+                | ConfigStep::ProviderLabel,
+                MouseEventKind::Down(MouseButton::Left),
+            ) if in_x && mouse.row == inner.y + 4 => {
+                self.cursor = self.cursor_position_at(mouse.column, inner);
             }
             _ => {}
         }
         true
+    }
+
+    /// Map a mouse column to a text-field cursor position within the rendered field.
+    fn cursor_position_at(&self, column: u16, inner: RRect) -> usize {
+        let field_x = inner.x + 2; // "> " prefix
+        if column < field_x {
+            return 0;
+        }
+        let offset = (column - field_x) as usize;
+        // Approximate: each visible char is one column. Clamp to the current field text.
+        let text = match self.step {
+            ConfigStep::BaseUrl => &self.form.base_url,
+            ConfigStep::ApiKey => &self.form.api_key,
+            ConfigStep::Socks5Proxy => &self.form.socks5_proxy,
+            ConfigStep::ProviderLabel => &self.form.provider_label,
+            ConfigStep::Model => &self.form.model,
+            _ => "",
+        };
+        offset.min(text.len())
     }
 
     pub fn new(theme: Arc<Theme>) -> Self {
@@ -240,6 +333,10 @@ impl ConfigModal {
             models_for: None,
             model_highlight: None,
             model_list_hit: std::cell::Cell::new((0, 0, 0)),
+            configured_providers: Vec::new(),
+            provider_highlight: 0,
+            provider_list_hit: std::cell::Cell::new((0, 0, 0)),
+            providers_loader: None,
         }
     }
 
@@ -425,6 +522,14 @@ impl ConfigModal {
         self.result_tx = Some(tx);
     }
 
+    /// Set a loader that returns all configured providers.
+    pub fn set_providers_loader(
+        &mut self,
+        loader: Arc<dyn Fn() -> Vec<ConfiguredProviderInfo> + Send + Sync>,
+    ) {
+        self.providers_loader = Some(loader);
+    }
+
     /// Show the modal.
     pub fn show(&mut self) {
         self.visible = true;
@@ -466,7 +571,12 @@ impl ConfigModal {
         clipboard: &mut crate::ui::clipboard::Clipboard,
     ) -> bool {
         if self.visible && crate::ui::clipboard::is_paste_key(key) {
-            if let Some(text) = clipboard.get_text() {
+            use crossterm::event::KeyEventKind;
+            #[cfg(windows)]
+            let fire = key.kind == KeyEventKind::Release && !crate::ui::clipboard::is_ctrl_v(key);
+            #[cfg(not(windows))]
+            let fire = key.kind == KeyEventKind::Press;
+            if fire && let Some(text) = clipboard.get_text() {
                 self.paste(&text);
             }
             return true;
@@ -527,7 +637,7 @@ impl ConfigModal {
                 }
                 return true;
             }
-            KeyCode::Tab => {
+            KeyCode::Tab if self.step != ConfigStep::ConfiguredProviders => {
                 if key.modifiers.contains(KeyModifiers::SHIFT) {
                     self.prev_field();
                 } else {
@@ -565,6 +675,93 @@ impl ConfigModal {
                 }
                 _ => false,
             },
+            ConfigStep::ConfiguredProviders => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    self.step = ConfigStep::Provider;
+                    true
+                }
+                KeyCode::Char('d') | KeyCode::Delete => {
+                    if self.configured_providers.is_empty() {
+                        return true;
+                    }
+                    let Some(path) = user_config_path() else {
+                        self.error =
+                            Some("Cannot locate your home directory for the config file.".into());
+                        return true;
+                    };
+                    self.remove_selected_provider(&path);
+                    true
+                }
+                KeyCode::Up | KeyCode::BackTab => {
+                    self.move_provider_highlight(-1);
+                    true
+                }
+                KeyCode::Down | KeyCode::Tab => {
+                    self.move_provider_highlight(if key.modifiers.contains(KeyModifiers::SHIFT) {
+                        -1
+                    } else {
+                        1
+                    });
+                    true
+                }
+                KeyCode::PageUp | KeyCode::PageDown => {
+                    let page = self.provider_list_hit.get().2.max(1) as isize;
+                    self.move_provider_highlight(if key.code == KeyCode::PageUp {
+                        -page
+                    } else {
+                        page
+                    });
+                    true
+                }
+                KeyCode::Home => {
+                    self.provider_highlight = 0;
+                    true
+                }
+                KeyCode::End => {
+                    self.provider_highlight = self.configured_providers.len().saturating_sub(1);
+                    true
+                }
+                _ => true,
+            },
+        }
+    }
+
+    fn move_provider_highlight(&mut self, delta: isize) {
+        self.provider_highlight = self
+            .provider_highlight
+            .saturating_add_signed(delta)
+            .min(self.configured_providers.len().saturating_sub(1));
+    }
+
+    fn remove_selected_provider(&mut self, path: &std::path::Path) {
+        let Some(provider) = self.configured_providers.get(self.provider_highlight) else {
+            return;
+        };
+        let name = provider.name.clone();
+        if self
+            .result_tx
+            .as_ref()
+            .is_some_and(|tx| tx.is_closed() || tx.capacity() == 0)
+        {
+            self.error = Some("Provider removal is pending; try again on the next frame.".into());
+            return;
+        }
+        if let Err(error) = remove_provider_from_config(path, &name) {
+            self.error = Some(format!("Could not remove provider: {error}"));
+            return;
+        }
+        if let Some(loader) = &self.providers_loader {
+            self.configured_providers = loader();
+        } else {
+            self.configured_providers.remove(self.provider_highlight);
+        }
+        self.move_provider_highlight(0);
+        self.error = None;
+        if let Some(tx) = &self.result_tx {
+            let _ = tx.try_send(ConfigModalResult::ProviderRemoved {
+                path: path.to_path_buf(),
+                name,
+            });
         }
     }
 
@@ -612,6 +809,14 @@ impl ConfigModal {
                 }
                 true
             }
+            KeyCode::Char('v') => {
+                if let Some(loader) = &self.providers_loader {
+                    self.configured_providers = loader();
+                    self.provider_highlight = 0;
+                    self.step = ConfigStep::ConfiguredProviders;
+                }
+                true
+            }
             _ => false,
         }
     }
@@ -629,7 +834,7 @@ impl ConfigModal {
             ConfigStep::Socks5Proxy => &mut self.form.socks5_proxy,
             ConfigStep::ProviderLabel => &mut self.form.provider_label,
             ConfigStep::Model => &mut self.form.model,
-            ConfigStep::Provider | ConfigStep::Confirm => return,
+            ConfigStep::Provider | ConfigStep::Confirm | ConfigStep::ConfiguredProviders => return,
         };
         self.cursor = self.cursor.min(text.chars().count());
         let byte = text
@@ -738,6 +943,7 @@ impl ConfigModal {
             ConfigStep::ProviderLabel => ConfigStep::Model,
             ConfigStep::Model => ConfigStep::Confirm,
             ConfigStep::Confirm => ConfigStep::Confirm,
+            ConfigStep::ConfiguredProviders => ConfigStep::ConfiguredProviders,
         };
         self.error = None;
         self.reset_cursor();
@@ -763,6 +969,7 @@ impl ConfigModal {
                 }
             }
             ConfigStep::Confirm => ConfigStep::Model,
+            ConfigStep::ConfiguredProviders => ConfigStep::Provider,
         };
         self.error = None;
         self.reset_cursor();
@@ -867,7 +1074,7 @@ impl ConfigModal {
         let _ = crate::events::Event::config_saved(
             path.to_string_lossy().to_string(),
             kind.label().to_string(),
-            self.form.model.clone(),
+            self.form.model_name(),
             self.form.base_url.clone(),
         );
     }
@@ -915,6 +1122,7 @@ impl ConfigModal {
                 ConfigStep::ProviderLabel => (5, "Provider Label"),
                 ConfigStep::Model => (5, "Model"),
                 ConfigStep::Confirm => (6, "Confirm & Save"),
+                ConfigStep::ConfiguredProviders => (0, "Configured Providers"),
             };
             format!("Step {n}/6 — {name}")
         }
@@ -961,6 +1169,7 @@ impl ConfigModal {
                 self.render_model_step(&mut lines, rows)
             }
             ConfigStep::Confirm => self.render_confirm_step(&mut lines),
+            ConfigStep::ConfiguredProviders => self.render_configured_providers(&mut lines),
         }
 
         Paragraph::new(lines)
@@ -993,9 +1202,85 @@ impl ConfigModal {
         }
         lines.push(Line::from(""));
         lines.push(Line::from(vec![Span::styled(
-            "Press Enter to continue, or use ↑/↓ (or 1-6) to select.",
+            "Enter: continue · ↑/↓ (or 1-6): select · v: configured providers",
             self.theme.style(SemanticRole::CanvasMuted),
         )]));
+    }
+
+    /// Render the list of all configured providers.
+    fn render_configured_providers(&self, lines: &mut Vec<Line>) {
+        self.provider_list_hit.set((0, 0, 0));
+        lines.push(Line::from(vec![Span::styled(
+            "Configured providers:",
+            self.theme
+                .style(SemanticRole::CanvasFg)
+                .add_modifier(Modifier::BOLD),
+        )]));
+        lines.push(Line::from(""));
+
+        if self.configured_providers.is_empty() {
+            lines.push(Line::from(vec![Span::styled(
+                "  (none configured)",
+                self.theme.style(SemanticRole::CanvasMuted),
+            )]));
+        } else {
+            let width = self.inner_area.get().width as usize;
+            let rows = self.inner_area.get().height.saturating_sub(7).max(1) as usize;
+            let offset = self
+                .provider_highlight
+                .saturating_sub(rows.saturating_sub(1));
+            let shown = rows.min(self.configured_providers.len().saturating_sub(offset));
+            self.provider_list_hit
+                .set((self.inner_area.get().y + 4, offset, shown));
+            for (idx, provider) in self
+                .configured_providers
+                .iter()
+                .enumerate()
+                .skip(offset)
+                .take(rows)
+            {
+                let selected = idx == self.provider_highlight;
+                let key_label = format!("[providers.{}]", provider.name);
+                let api_key_hint = if provider.has_api_key {
+                    "key set"
+                } else {
+                    "no key"
+                };
+                let label_hint = provider
+                    .label
+                    .as_deref()
+                    .map(|l| format!(" — \"{}\"", l))
+                    .unwrap_or_default();
+                lines.push(overlay::selected_row(
+                    vec![
+                        Span::styled(key_label, self.theme.style(SemanticRole::CanvasFg)),
+                        Span::styled(
+                            format!(
+                                "  {}  {}  {}{}",
+                                provider.kind, api_key_hint, provider.base_url, label_hint
+                            ),
+                            self.theme.style(SemanticRole::CanvasMuted),
+                        ),
+                    ],
+                    width,
+                    selected,
+                    &self.theme,
+                ));
+            }
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![Span::styled(
+            "Press Esc or q to return. ↑/↓ choose, d or Delete to remove.",
+            self.theme.style(SemanticRole::CanvasMuted),
+        )]));
+        if let Some(error) = &self.error {
+            lines.push(Line::from(vec![Span::styled(
+                error.clone(),
+                self.theme
+                    .style(SemanticRole::Error)
+                    .add_modifier(Modifier::BOLD),
+            )]));
+        }
     }
 
     fn render_text_field(&self, text: &str, masked: bool) -> Line<'static> {
@@ -1405,9 +1690,9 @@ fn apply_form(
     let kind = form.provider_kind.unwrap_or(ProviderKind::OpenRouter);
 
     let model = table(root, "model");
-    let name = form.model.trim();
-    let same_model = model.get("name").and_then(toml::Value::as_str) == Some(name);
-    model.insert("name".into(), name.to_string().into());
+    let name = form.model_name();
+    let same_model = model.get("name").and_then(toml::Value::as_str) == Some(name.as_str());
+    model.insert("name".into(), name.into());
     // A level picked in setup is one the provider lists for this model. Otherwise drop a
     // level saved for a different model, which would no longer validate; keep a
     // hand-written one for the same model.
@@ -1427,7 +1712,7 @@ fn apply_form(
     }
     let listing_has_required =
         listed.is_some_and(|entry| entry.context.is_some() && entry.tool_calling.is_some());
-    if !crate::config::is_known_model(name) && !listing_has_required {
+    if !crate::config::is_known_model(form.model.trim()) && !listing_has_required {
         // okeanos never guesses a self-hosted model's abilities, so a model it can't
         // look up must declare them. Start conservative; the file is meant to be edited.
         let caps = table(model, "capabilities");
@@ -1467,7 +1752,12 @@ fn apply_form(
         "" if !kind.requires_api_key() => "ollama",
         key => key,
     };
-    let provider = table(root, "provider");
+
+    // Determine the provider name: use the user label if set, otherwise the kind.
+    // Providers are always stored under [providers.<name>]; there is no special-cased
+    // default provider anymore.
+    let providers_table = table(root, "providers");
+    let provider = table(providers_table, form.provider_name());
     provider.insert("kind".into(), kind.config_kind().to_string().into());
     provider.insert("base_url".into(), form.base_url.trim().to_string().into());
     provider.insert("api_key".into(), api_key.to_string().into());
@@ -1552,6 +1842,57 @@ fn write_config_file(
     std::fs::rename(&tmp, path).map_err(|e| io("cannot replace", e))
 }
 
+/// Remove the provider section named `name` from the config file at `path`.
+///
+/// Backs up the existing file to `<path>.bak` first and writes atomically. Returns an
+/// error if the file doesn't exist, isn't valid TOML, or has no such provider section.
+fn remove_provider_from_config(path: &std::path::Path, name: &str) -> Result<(), String> {
+    use std::io::Write;
+
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
+    let mut root = text.parse::<toml::Table>().map_err(|e| {
+        format!(
+            "{} is not valid TOML ({e}); fix or remove it first",
+            path.display()
+        )
+    })?;
+
+    let Some(providers) = root.get_mut("providers").and_then(|v| v.as_table_mut()) else {
+        return Err(format!("no [providers] section in {}", path.display()));
+    };
+
+    if providers.remove(name).is_none() {
+        return Err(format!("provider '{name}' is not configured",));
+    }
+
+    // Drop an empty providers table to keep the file tidy.
+    if providers.is_empty() {
+        root.remove("providers");
+    }
+
+    let mut out = String::new();
+    out.push_str(&toml::to_string_pretty(&root).map_err(|e| e.to_string())?);
+
+    let io = |what: &str, e: std::io::Error| format!("{what} {}: {e}", path.display());
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| io("cannot create the directory for", e))?;
+    }
+    let backup = path.with_extension("toml.bak");
+    std::fs::copy(path, &backup).map_err(|e| io("cannot back up", e))?;
+
+    let tmp = path.with_extension("toml.tmp");
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(out.as_bytes()))
+        .map_err(|e| io("cannot write", e))?;
+    std::fs::rename(&tmp, path).map_err(|e| io("cannot replace", e))
+}
+
 impl Default for ConfigModal {
     fn default() -> Self {
         Self::new(crate::ui::theme::Theme::default_dark())
@@ -1562,6 +1903,75 @@ impl Default for ConfigModal {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    fn configured_provider(name: &str) -> ConfiguredProviderInfo {
+        ConfiguredProviderInfo {
+            name: name.into(),
+            kind: "openai-compatible".into(),
+            base_url: "https://example.invalid".into(),
+            has_api_key: true,
+            label: None,
+        }
+    }
+
+    #[test]
+    fn configured_provider_navigation_scrolls_and_mouse_selects_visible_rows() {
+        use crate::ui::components::test_util::{buffer_text, mouse};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
+        for (width, height) in [(80, 24), (120, 40)] {
+            let mut modal = ConfigModal::new(test_theme());
+            modal.show();
+            modal.step = ConfigStep::ConfiguredProviders;
+            modal.configured_providers = (0..20)
+                .map(|i| configured_provider(&format!("p{i:02}")))
+                .collect();
+            modal.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+            assert_eq!(modal.provider_highlight, 1);
+            modal.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT));
+            assert_eq!(modal.provider_highlight, 0);
+            assert_eq!(modal.step, ConfigStep::ConfiguredProviders);
+            modal.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+            let area = RRect::new(0, 0, width, height);
+            let mut buffer = Buffer::empty(area);
+            modal.render(area, &mut buffer);
+            assert!(buffer_text(&buffer).contains("[providers.p19]"));
+            let (top, offset, shown) = modal.provider_list_hit.get();
+            assert!(shown > 0);
+            let x = modal.inner_area.get().x;
+            modal.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, top));
+            assert_eq!(modal.provider_highlight, offset);
+            modal.handle_mouse(mouse(MouseEventKind::ScrollDown, x, top));
+            assert_eq!(modal.provider_highlight, (offset + 1).min(19));
+            modal.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+            modal.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+            assert_eq!(modal.provider_highlight, 0);
+        }
+    }
+
+    #[test]
+    fn removing_selected_provider_preserves_others_and_notifies_session_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[providers.first]\napi_key = \"test\"\n[providers.second]\napi_key = \"test\"\n",
+        )
+        .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let mut modal = ConfigModal::new(test_theme());
+        modal.set_result_tx(tx);
+        modal.configured_providers =
+            vec![configured_provider("first"), configured_provider("second")];
+        modal.provider_highlight = 1;
+        modal.remove_selected_provider(&path);
+        let root: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert!(root["providers"].get("first").is_some());
+        assert!(root["providers"].get("second").is_none());
+        assert_eq!(modal.provider_highlight, 0);
+        assert!(
+            matches!(rx.try_recv(), Ok(ConfigModalResult::ProviderRemoved {name, ..}) if name == "second")
+        );
+    }
 
     fn test_theme() -> Arc<Theme> {
         Theme::default_dark()
@@ -1825,18 +2235,52 @@ mod tests {
         let mut root = toml::Table::new();
         apply_form(&mut root, &modal.form, None);
         assert_eq!(
-            root["provider"]["socks5_proxy"].as_str(),
+            root["providers"]["anthropic"]["socks5_proxy"].as_str(),
             Some("socks5h://proxy.example:1080")
         );
 
         modal.form.socks5_proxy.clear();
         apply_form(&mut root, &modal.form, None);
         assert!(
-            root["provider"]
+            root["providers"]["anthropic"]
                 .as_table()
                 .unwrap()
                 .get("socks5_proxy")
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn test_apply_form_preserves_previous_provider() {
+        let mut root = toml::Table::new();
+        let mut first = form(ProviderKind::OpenRouter, "sk-or-123");
+        first.base_url = "https://openrouter.ai/api/v1".into();
+        apply_form(&mut root, &first, None);
+
+        assert_eq!(
+            root["providers"]["openai-compatible"]["kind"].as_str(),
+            Some("openai-compatible")
+        );
+
+        let mut second = form(ProviderKind::Google, "AIza-xyz");
+        second.base_url = "https://generativelanguage.googleapis.com".into();
+        apply_form(&mut root, &second, None);
+
+        // New provider is now stored under [providers.google]
+        assert_eq!(root["providers"]["google"]["kind"].as_str(), Some("google"));
+        assert_eq!(
+            root["providers"]["google"]["base_url"].as_str(),
+            Some("https://generativelanguage.googleapis.com")
+        );
+
+        // Previous provider is preserved under [providers.openai-compatible]
+        assert_eq!(
+            root["providers"]["openai-compatible"]["base_url"].as_str(),
+            Some("https://openrouter.ai/api/v1")
+        );
+        assert_eq!(
+            root["providers"]["openai-compatible"]["api_key"].as_str(),
+            Some("sk-or-123")
         );
     }
 
@@ -1932,12 +2376,54 @@ mod tests {
         let config = crate::config::Config::load_from_raw(Some(&path), None).unwrap();
         // The saved file must pass validation, or the app can't start with it.
         config.validate().unwrap();
-        let provider = config.provider.unwrap();
+        let provider = config.providers.get("openai-compatible").unwrap();
         assert_eq!(provider.kind.as_deref(), Some("openai-compatible"));
         assert_eq!(provider.base_url.as_deref(), Some("https://example.com/v1"));
         assert_eq!(provider.api_key.as_deref(), Some(r#"sk-"a\b"#));
-        assert_eq!(config.model.unwrap().name.as_deref(), Some("my-model"));
+        assert_eq!(
+            config.model.unwrap().name.as_deref(),
+            Some("openai-compatible/my-model")
+        );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature = "config-file")]
+    #[test]
+    fn setup_routes_provider_local_ids_and_preserves_credentials() {
+        for label in ["OpenRouter", " My gateway ", ""] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            let secret_path = dir.path().join("key.txt");
+            std::fs::write(&secret_path, "test-openrouter-key").unwrap();
+            let mut data = form(
+                ProviderKind::OpenRouter,
+                &format!("{{file:{}}}", secret_path.display()),
+            );
+            data.base_url = "https://openrouter.ai/api/v1".into();
+            data.provider_label = label.into();
+            data.model = " vendor/fixture-chat:free ".into();
+            write_config_file(&path, &data, None).unwrap();
+
+            let config = crate::config::Config::load_from_raw(Some(&path), None).unwrap();
+            config.validate().unwrap();
+            let name = config.model.as_ref().unwrap().name.as_deref().unwrap();
+            assert_eq!(name, data.model_name());
+            let (spec, id) = crate::model::registry::resolve(&config, name);
+            let spec = spec.expect("setup selection must resolve before the first prompt");
+            assert_eq!(id, "vendor/fixture-chat:free");
+            assert_eq!(spec.base_url, data.base_url);
+            assert_eq!(spec.api_key, "test-openrouter-key");
+            assert!(
+                crate::model::registry::build_from_config(
+                    &config,
+                    name,
+                    &config.to_model_capabilities(None),
+                )
+                .is_some()
+            );
+            let raw = std::fs::read_to_string(&path).unwrap();
+            assert!(!raw.contains("test-openrouter-key"));
+        }
     }
 
     #[test]
@@ -1951,9 +2437,12 @@ mod tests {
 
         let merged: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
         assert_eq!(merged["ui"]["theme"].as_str(), Some("light"));
-        assert_eq!(merged["model"]["name"].as_str(), Some("my-model"));
+        assert_eq!(merged["model"]["name"].as_str(), Some("anthropic/my-model"));
         assert_eq!(merged["model"]["tier"].as_str(), Some("small"));
-        assert_eq!(merged["provider"]["kind"].as_str(), Some("anthropic"));
+        assert_eq!(
+            merged["providers"]["anthropic"]["kind"].as_str(),
+            Some("anthropic")
+        );
         assert_eq!(
             std::fs::read_to_string(path.with_extension("toml.bak")).unwrap(),
             original
@@ -2048,7 +2537,10 @@ mod tests {
     fn test_ollama_without_key_still_counts_as_configured() {
         let mut root = toml::Table::new();
         apply_form(&mut root, &form(ProviderKind::Ollama, ""), None);
-        assert_eq!(root["provider"]["api_key"].as_str(), Some("ollama"));
+        assert_eq!(
+            root["providers"]["openai-compatible"]["api_key"].as_str(),
+            Some("ollama")
+        );
     }
 
     #[test]
@@ -2083,6 +2575,8 @@ mod tests {
             KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL),
             &mut clipboard,
         );
+        #[cfg(windows)]
+        modal.paste(" https://example.com/v1\r\n");
         assert_eq!(modal.form.base_url, "https://example.com/v1");
         assert_eq!(modal.step(), ConfigStep::BaseUrl);
         modal.next_step();
@@ -2098,6 +2592,22 @@ mod tests {
                     } else {
                         KeyModifiers::CONTROL
                     },
+                ),
+                &mut clipboard,
+            );
+            #[cfg(windows)]
+            if code == KeyCode::Char('v') {
+                modal.paste(&key);
+            }
+            modal.handle_key_with_clipboard(
+                KeyEvent::new_with_kind(
+                    code,
+                    if code == KeyCode::Insert {
+                        KeyModifiers::SHIFT
+                    } else {
+                        KeyModifiers::CONTROL
+                    },
+                    crossterm::event::KeyEventKind::Release,
                 ),
                 &mut clipboard,
             );
@@ -2123,6 +2633,46 @@ mod tests {
             modal.form.api_key, key,
             "control shortcuts must not insert letters"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ctrl_v_does_not_duplicate_terminal_pasted_credentials() {
+        use crate::ui::clipboard::Clipboard;
+        use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+        for bracketed in [false, true] {
+            for code in [KeyCode::Char('v'), KeyCode::Char('\u{16}')] {
+                let mut modal = ConfigModal::new(test_theme());
+                modal.show();
+                modal.step = ConfigStep::ApiKey;
+                let mut clipboard = Clipboard::in_memory();
+                let key = "sk-test-once";
+                clipboard.set_text(key).unwrap();
+                for count in 1..=2 {
+                    modal.handle_key_with_clipboard(
+                        KeyEvent::new(code, KeyModifiers::CONTROL),
+                        &mut clipboard,
+                    );
+                    if bracketed {
+                        modal.paste(key);
+                    } else {
+                        for character in key.chars() {
+                            modal.handle_key_with_clipboard(
+                                KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
+                                &mut clipboard,
+                            );
+                        }
+                    }
+                    modal.handle_key_with_clipboard(
+                        KeyEvent::new_with_kind(code, KeyModifiers::CONTROL, KeyEventKind::Release),
+                        &mut clipboard,
+                    );
+                    assert_eq!(modal.form.api_key, key.repeat(count));
+                    assert_eq!(modal.step(), ConfigStep::ApiKey);
+                }
+            }
+        }
     }
 
     #[test]
@@ -2296,5 +2846,83 @@ mod tests {
             modal.handle_mouse(mouse(MouseEventKind::ScrollDown, 0, 0));
         }
         assert_eq!(modal.provider_selected, ProviderKind::all().len() - 1);
+    }
+
+    #[cfg(feature = "config-file")]
+    #[test]
+    fn test_remove_provider_from_config() {
+        let (path, dir) = temp_config();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = r#"[providers.openai-compatible]
+kind = "openai-compatible"
+base_url = "https://example.com/v1"
+api_key = "sk-test"
+
+[providers.anthropic]
+kind = "anthropic"
+base_url = "https://api.anthropic.com"
+api_key = "sk-ant-123"
+"#;
+        std::fs::write(&path, original).unwrap();
+
+        remove_provider_from_config(&path, "anthropic").unwrap();
+
+        let merged: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert!(merged["providers"].get("anthropic").is_none());
+        assert!(merged["providers"].get("openai-compatible").is_some());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature = "config-file")]
+    #[test]
+    fn test_remove_provider_from_config_errors_when_missing() {
+        let (path, dir) = temp_config();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "[providers.foo]\nkind = \"openai-compatible\"\n").unwrap();
+
+        let err = remove_provider_from_config(&path, "bar").unwrap_err();
+        assert!(err.contains("not configured"), "{err}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature = "config-file")]
+    #[test]
+    fn test_remove_provider_from_config_errors_when_no_providers_section() {
+        let (path, dir) = temp_config();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "[model]\nname = \"gpt-4o\"\n").unwrap();
+
+        let err = remove_provider_from_config(&path, "foo").unwrap_err();
+        assert!(err.contains("no [providers] section"), "{err}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature = "config-file")]
+    #[test]
+    fn test_remove_provider_from_config_removes_empty_providers_table() {
+        let (path, dir) = temp_config();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "[providers.foo]\nkind = \"openai-compatible\"\n").unwrap();
+
+        remove_provider_from_config(&path, "foo").unwrap();
+
+        let merged: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert!(merged.get("providers").is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature = "config-file")]
+    #[test]
+    fn test_remove_provider_from_config_creates_backup() {
+        let (path, dir) = temp_config();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let original = "[providers.foo]\nkind = \"openai-compatible\"\n";
+        std::fs::write(&path, original).unwrap();
+
+        remove_provider_from_config(&path, "foo").unwrap();
+
+        let backup = std::fs::read_to_string(path.with_extension("toml.bak")).unwrap();
+        assert_eq!(backup, original);
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

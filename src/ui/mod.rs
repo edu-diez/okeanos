@@ -17,9 +17,9 @@ use crate::events::{Event, EventReceiver, EventSender, event_channel};
 use crate::ui::components::welcome_screen::WelcomeAction;
 use crate::ui::components::{
     ApprovalModal, CommandAction, CommandPalette, ComposerMouse, ConfigModal, ConfigModalResult,
-    ConversationMouse, ConversationPane, FleetView, InputComposer, LogTailPanel, ModelPicker,
-    ModelSource, QuestionCard, ReasoningPicker, SessionsPicker, StatusBar, TierPicker, TodoPanel,
-    WelcomeScreen,
+    ConfiguredProviderInfo, ConversationMouse, ConversationPane, FleetView, InputComposer,
+    LogTailPanel, ModelPicker, ModelSource, QuestionCard, ReasoningPicker, SessionsPicker,
+    StatusBar, TierPicker, TodoPanel, WelcomeScreen,
 };
 use crate::ui::layout::LayoutRects;
 
@@ -52,7 +52,7 @@ pub type ModelSourcesFn = Arc<dyn Fn() -> Vec<ModelSource> + Send + Sync>;
 #[derive(Debug, Clone, Copy)]
 pub enum TabAction {
     New,
-    Close,
+    Close(usize),
     Next,
     Previous,
     Select(usize),
@@ -86,6 +86,9 @@ pub struct TerminalApp {
     pub sessions_picker: SessionsPicker,
     /// Lists the configured providers when /model opens the picker (reads the config afresh).
     model_sources: Option<ModelSourcesFn>,
+    /// Lists all configured providers (primary + named) for the /provider view step.
+    providers_loader: Option<Arc<dyn Fn() -> Vec<ConfiguredProviderInfo> + Send + Sync>>,
+    removed_providers: Vec<String>,
     /// `model.name` of the running model, marked in the picker.
     current_model: String,
     current_reasoning: Option<String>,
@@ -307,6 +310,8 @@ impl TerminalApp {
             tier_picker: TierPicker::new(theme.clone()),
             sessions_picker: SessionsPicker::new(theme.clone()),
             model_sources: None,
+            providers_loader: None,
+            removed_providers: Vec::new(),
             current_model: String::new(),
             current_reasoning: None,
             reasoning_levels: Vec::new(),
@@ -379,6 +384,21 @@ impl TerminalApp {
     pub fn inherit_session_preferences(&mut self, previous: &Self) {
         if let Some(sources) = &previous.model_sources {
             self.set_model_sources(sources.clone());
+        }
+        if let Some(loader) = &previous.providers_loader {
+            self.set_providers_loader(loader.clone());
+        }
+    }
+
+    pub fn take_removed_providers(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.removed_providers)
+    }
+
+    pub fn refresh_model_sources(&mut self) {
+        if let Some(loader) = &self.model_sources {
+            let sources = loader();
+            self.set_config_status(!sources.is_empty(), Some(self.get_current_model()));
+            self.status_bar.set_model_sources(sources);
         }
     }
 
@@ -589,7 +609,7 @@ impl TerminalApp {
     }
 
     /// Handle a config save event: mark provider configured and update UI.
-    pub fn on_config_saved(&mut self, _saved: &crate::events::ConfigSaved) {
+    pub fn on_config_saved(&mut self, saved: &crate::events::ConfigSaved) {
         self.provider_configured = true;
         self.header.set_connected(true);
         self.provider_reload_requested = true;
@@ -598,6 +618,9 @@ impl TerminalApp {
         if let Some(sources) = &self.model_sources {
             self.status_bar.set_model_sources(sources());
         }
+        // Update the status bar model immediately so it doesn't keep showing
+        // "mock-model" while waiting for the provider reload to round-trip.
+        self.set_current_model(&saved.model);
         self.input_composer
             .set_placeholder("Type your prompt…".to_string());
     }
@@ -612,6 +635,14 @@ impl TerminalApp {
     pub fn set_model_sources(&mut self, sources: ModelSourcesFn) {
         self.status_bar.set_model_sources(sources());
         self.model_sources = Some(sources);
+    }
+
+    /// Provide all configured providers for the `/provider` view step.
+    pub fn set_providers_loader(
+        &mut self,
+        loader: Arc<dyn Fn() -> Vec<ConfiguredProviderInfo> + Send + Sync>,
+    ) {
+        self.providers_loader = Some(loader);
     }
 
     /// Record the running model's `model.name` (marked in the `/model` picker).
@@ -833,6 +864,9 @@ impl TerminalApp {
     pub fn open_config_modal(&mut self) {
         self.config_modal
             .set_result_tx(self.config_modal_tx.clone());
+        if let Some(loader) = &self.providers_loader {
+            self.config_modal.set_providers_loader(loader.clone());
+        }
         self.config_modal.show();
         // Emit config_modal open event
         let _ = self.event_tx.send(crate::events::Event::config_modal(
@@ -857,7 +891,7 @@ impl TerminalApp {
                     let saved = crate::events::ConfigSaved {
                         path: path.to_string_lossy().to_string(),
                         provider_kind: provider_kind.clone(),
-                        model: data.model.clone(),
+                        model: data.model_name(),
                         base_url: data.base_url.clone(),
                     };
                     let _ = self.event_tx.send(crate::events::Event::config_saved(
@@ -870,6 +904,10 @@ impl TerminalApp {
                 }
                 ConfigModalResult::Cancelled => {
                     // Modal cancelled, no state change needed
+                }
+                ConfigModalResult::ProviderRemoved { name, .. } => {
+                    self.removed_providers.push(name);
+                    self.refresh_model_sources();
                 }
             }
         }
@@ -1174,25 +1212,40 @@ impl TerminalApp {
     /// Handle a mouse event. Routing mirrors `handle_key`: overlays capture input first;
     /// otherwise the wheel scrolls the conversation.
     pub async fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) {
-        if self.tab_dialog.is_some() {
+        if let Some(dialog) = &mut self.tab_dialog {
+            dialog.handle_mouse(mouse);
             return;
         }
         if mouse.row == 1
             && !self.tab_labels.is_empty()
-            && mouse.kind
-                == crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left)
+            && matches!(
+                mouse.kind,
+                MouseEventKind::Down(crossterm::event::MouseButton::Left)
+                    | MouseEventKind::Down(crossterm::event::MouseButton::Middle)
+            )
         {
             if self.width < 100 {
                 self.tab_action = Some(TabAction::List);
                 return;
             }
-            let width = (self.width as usize / (self.tab_labels.len() + 1)).clamp(3, 24);
+            let width = (self.width as usize / (self.tab_labels.len() + 1)).clamp(4, 24);
             let index = mouse.column as usize / width;
-            self.tab_action = Some(if index < self.tab_labels.len() {
-                TabAction::Select(index)
-            } else {
-                TabAction::New
-            });
+            let is_middle = matches!(
+                mouse.kind,
+                MouseEventKind::Down(crossterm::event::MouseButton::Middle)
+            );
+            // The close button " ×" occupies the last two cells of each tab slot.
+            let close_start = index * width + width.saturating_sub(2);
+            let is_close = mouse.column as usize >= close_start;
+            self.tab_action = Some(
+                if (is_middle || is_close) && index < self.tab_labels.len() {
+                    TabAction::Close(index)
+                } else if index < self.tab_labels.len() {
+                    TabAction::Select(index)
+                } else {
+                    TabAction::New
+                },
+            );
             return;
         }
         use crossterm::event::MouseEventKind;
@@ -1325,7 +1378,9 @@ impl TerminalApp {
         if !self.config_modal.is_visible() && !self.welcome_screen.is_visible() {
             let action = match (key.code, key.modifiers) {
                 (KeyCode::Char('n'), KeyModifiers::CONTROL) => Some(TabAction::New),
-                (KeyCode::Char('w'), KeyModifiers::CONTROL) => Some(TabAction::Close),
+                (KeyCode::Char('w'), KeyModifiers::CONTROL) => {
+                    Some(TabAction::Close(self.selected_tab))
+                }
                 (KeyCode::Tab, KeyModifiers::CONTROL) => Some(TabAction::Next),
                 (KeyCode::BackTab, modifiers) if modifiers.contains(KeyModifiers::CONTROL) => {
                     Some(TabAction::Previous)
@@ -1749,7 +1804,11 @@ impl TerminalApp {
                 self.status_bar.update(status.clone());
                 self.current_reasoning = status.reasoning.clone();
                 // Track provider_configured from status events
-                self.provider_configured = status.provider_configured;
+                if self.model_sources.is_some() {
+                    self.refresh_model_sources();
+                } else {
+                    self.provider_configured = status.provider_configured;
+                }
             }
 
             // Show approval modal
@@ -2022,6 +2081,136 @@ mod tests {
     use super::*;
     use crate::events::{Message, MessageRole};
     use crate::ui::theme::ThemeVariant;
+
+    #[tokio::test]
+    async fn additional_tabs_inherit_provider_management_and_removal_refreshes_sources() {
+        use crate::ui::components::config_modal::ConfigStep;
+        let mut first = TerminalApp::new_session(
+            ThemeVariant::Dark,
+            None,
+            false,
+            #[cfg(feature = "markdown")]
+            crate::ui::components::RenderMode::Auto,
+        )
+        .unwrap();
+        first.set_providers_loader(Arc::new(|| {
+            vec![ConfiguredProviderInfo {
+                name: "gateway".into(),
+                kind: "openai-compatible".into(),
+                base_url: "https://example.invalid".into(),
+                has_api_key: true,
+                label: None,
+            }]
+        }));
+        first.set_model_sources(Arc::new(Vec::new));
+        let mut second = TerminalApp::new_session(
+            ThemeVariant::Dark,
+            None,
+            false,
+            #[cfg(feature = "markdown")]
+            crate::ui::components::RenderMode::Auto,
+        )
+        .unwrap();
+        second.inherit_session_preferences(&first);
+        second.open_config_modal();
+        second
+            .handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert_eq!(second.config_modal.step(), ConfigStep::ConfiguredProviders);
+        second.provider_configured = true;
+        second
+            .config_modal_tx
+            .try_send(ConfigModalResult::ProviderRemoved {
+                path: "config.toml".into(),
+                name: "gateway".into(),
+            })
+            .unwrap();
+        second.process_pending().await;
+        assert_eq!(second.take_removed_providers(), ["gateway"]);
+        assert!(!second.provider_configured);
+    }
+
+    #[tokio::test]
+    async fn setup_result_uses_qualified_selection_and_cached_display_name_immediately() {
+        use crate::config::{Config, ProviderSection};
+        use crate::model::list::{ListedModel, listing_cache_file_path, write_cached_listing};
+        use crate::ui::components::config_modal::{ConfigFormData, ProviderKind};
+        use ratatui::{buffer::Buffer, layout::Rect};
+
+        let url = format!("https://setup-status-{}.example/v1", uuid::Uuid::new_v4());
+        write_cached_listing(
+            &url,
+            &[ListedModel {
+                id: "vendor/fixture:free".into(),
+                name: Some("Vendor: Fixture (free)".into()),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        let config = Config {
+            providers: std::collections::HashMap::from([(
+                "OpenRouter".into(),
+                ProviderSection {
+                    base_url: Some(url.clone()),
+                    api_key: Some("test-key".into()),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        let mut app = TerminalApp::new_session(
+            ThemeVariant::Dark,
+            None,
+            false,
+            #[cfg(feature = "markdown")]
+            crate::ui::components::RenderMode::Auto,
+        )
+        .unwrap();
+        app.set_model_sources(Arc::new(move || ModelSource::from_config(&config)));
+        app.status_bar.update(crate::events::Status {
+            model: "unavailable-model".into(),
+            tier: None,
+            tier_source: None,
+            reasoning: None,
+            provider_configured: false,
+            tokens_in: 0,
+            cache_read_tokens: 0,
+            tokens_out: 0,
+            context: None,
+            cost_usd: 0.0,
+            elapsed_ms: 0,
+            retries: 0,
+            mode: "interactive".into(),
+            mcp: None,
+        });
+        app.config_modal_tx
+            .try_send(ConfigModalResult::Saved {
+                path: std::path::PathBuf::from("config.toml"),
+                data: ConfigFormData {
+                    provider_kind: Some(ProviderKind::OpenRouter),
+                    provider_label: "OpenRouter".into(),
+                    model: "vendor/fixture:free".into(),
+                    base_url: url.clone(),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        app.process_pending().await;
+        app.process_pending().await;
+        assert_eq!(app.get_current_model(), "OpenRouter/vendor/fixture:free");
+        assert!(app.take_provider_reload());
+        assert!(app.provider_configured);
+        assert!(!app.model_picker.is_visible());
+        for (width, height) in [(80, 24), (120, 40)] {
+            let area = Rect::new(0, height - 1, width, 1);
+            let mut buffer = Buffer::empty(area);
+            app.status_bar.render(area, &mut buffer);
+            let text: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
+            assert!(text.starts_with(" Vendor: Fixture (free) "), "{text}");
+        }
+        std::fs::remove_file(listing_cache_file_path(&url).unwrap()).unwrap();
+    }
 
     #[test]
     fn terminal_ownership_follows_focused_session() {

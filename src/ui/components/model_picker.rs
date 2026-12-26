@@ -19,18 +19,6 @@ use tokio::sync::oneshot;
 
 type Listing = Result<Vec<crate::model::list::ListedModel>, String>;
 
-/// Infer a human-readable label for a provider from its kind and base_url.
-/// Falls back to a generic label if no specific provider is recognized.
-fn infer_provider_label(kind: &str, _base_url: &str) -> String {
-    match kind {
-        "anthropic" => "Anthropic".to_string(),
-        "openai" => "OpenAI".to_string(),
-        "google" => "Google Gemini".to_string(),
-        "openai-compatible" => "OpenAI-compatible".to_string(),
-        _ => kind.to_string(),
-    }
-}
-
 pub(super) fn model_list_labels(entries: &[crate::model::list::ListedModel]) -> Vec<String> {
     let mut counts = HashMap::new();
     for entry in entries {
@@ -52,7 +40,7 @@ pub(super) fn model_list_labels(entries: &[crate::model::list::ListedModel]) -> 
 /// A configured provider whose models can be listed.
 #[derive(Debug, Clone)]
 pub struct ModelSource {
-    /// Shown next to each model (`[providers.<name>]` name, or the default provider's kind).
+    /// Shown next to each model (`[providers.<name>]` name).
     pub label: String,
     /// `Some(name)` for `[providers.<name>]`; models are then selected as `name/<id>`.
     pub prefix: Option<String>,
@@ -62,42 +50,14 @@ pub struct ModelSource {
     /// Optional SOCKS5 proxy; model listing must use it just like chat traffic does.
     pub socks5_proxy: Option<String>,
     pub listing_fields: Option<std::collections::BTreeMap<String, String>>,
-    /// Prefixes that name another provider: a default-provider id starting with one of
-    /// these would be routed to that provider, so it can't be selected by bare id.
-    reserved: Vec<String>,
 }
 
 impl ModelSource {
-    /// The providers of `config` that have an API key: the default `[provider]` first,
-    /// then `[providers.*]` by name.
+    /// The providers of `config` that have an API key: `[providers.*]` by name.
     pub fn from_config(config: &Config) -> Vec<ModelSource> {
-        let mut reserved: Vec<String> = config.providers.keys().cloned().collect();
-        reserved.sort();
-        let mut sources = Vec::new();
-        if let Some(section) = &config.provider
-            && let Some(spec) = ProviderSpec::from_section(section)
-        {
-            let kind = section.kind.clone().unwrap_or_else(|| "default".into());
-            let base_url = section
-                .base_url
-                .clone()
-                .unwrap_or_else(|| spec.kind.default_base_url().to_string());
-            // Use user-defined label if available, otherwise infer from base_url
-            let label = section
-                .label
-                .clone()
-                .filter(|l| !l.trim().is_empty())
-                .unwrap_or_else(|| infer_provider_label(&kind, &base_url));
-            sources.push(Self::new(
-                label,
-                None,
-                spec,
-                section.listing_fields.clone(),
-                reserved.clone(),
-            ));
-        }
         let mut named: Vec<_> = config.providers.iter().collect();
         named.sort_by_key(|(name, _)| name.as_str());
+        let mut sources = Vec::new();
         for (name, section) in named {
             if let Some(spec) = ProviderSpec::from_section(section) {
                 let label = section
@@ -110,7 +70,6 @@ impl ModelSource {
                     Some(name.clone()),
                     spec,
                     section.listing_fields.clone(),
-                    Vec::new(),
                 ));
             }
         }
@@ -122,7 +81,6 @@ impl ModelSource {
         prefix: Option<String>,
         spec: ProviderSpec,
         listing_fields: Option<std::collections::BTreeMap<String, String>>,
-        reserved: Vec<String>,
     ) -> Self {
         Self {
             label,
@@ -132,19 +90,12 @@ impl ModelSource {
             api_key: spec.api_key,
             socks5_proxy: spec.socks5_proxy,
             listing_fields,
-            reserved,
         }
     }
 
     /// The `model.name` that selects `id` on this provider, or `None` if it can't be addressed.
     fn model_name(&self, id: &str) -> Option<String> {
-        match &self.prefix {
-            Some(prefix) => Some(format!("{prefix}/{id}")),
-            None => match id.split_once('/') {
-                Some((head, _)) if self.reserved.iter().any(|r| r == head) => None,
-                _ => Some(id.to_string()),
-            },
-        }
+        self.prefix.as_ref().map(|prefix| format!("{prefix}/{id}"))
     }
 
     pub(super) fn cached_display_name(&self, name: &str) -> Option<String> {
@@ -506,7 +457,7 @@ mod tests {
     fn model_sources_carry_each_provider_proxy() {
         let config: Config = toml::from_str(
             r#"
-[provider]
+[providers.default]
 api_key = "default"
 socks5_proxy = "socks5://default.proxy:1080"
 
@@ -529,7 +480,7 @@ api_key = "direct"
                 .clone()
         };
         assert_eq!(
-            proxy_of(None).as_deref(),
+            proxy_of(Some("default")).as_deref(),
             Some("socks5://default.proxy:1080")
         );
         assert_eq!(
@@ -539,10 +490,7 @@ api_key = "direct"
         assert_eq!(proxy_of(Some("direct")), None);
     }
 
-    fn picker_with(
-        sources: Vec<(&str, Option<&str>, Vec<&str>)>,
-        reserved: &[&str],
-    ) -> ModelPicker {
+    fn picker_with(sources: Vec<(&str, Option<&str>, Vec<&str>)>) -> ModelPicker {
         let mut picker = ModelPicker::new(Theme::default_dark());
         picker.visible = true;
         picker.sources = sources
@@ -556,7 +504,6 @@ api_key = "direct"
                     api_key: String::new(),
                     socks5_proxy: None,
                     listing_fields: None,
-                    reserved: reserved.iter().map(|r| r.to_string()).collect(),
                 },
                 fetch: Fetch::Loaded(
                     ids.into_iter()
@@ -577,17 +524,10 @@ api_key = "direct"
     }
 
     #[test]
-    fn named_providers_are_prefixed_and_default_ids_stay_bare() {
-        let mut picker = picker_with(
-            vec![
-                ("openrouter", None, vec!["gpt-4o", "anthropic/claude-x"]),
-                ("anthropic", Some("anthropic"), vec!["claude-y"]),
-            ],
-            &["anthropic"],
-        );
-        // `anthropic/claude-x` on the default provider would be routed to `[providers.anthropic]`.
+    fn named_providers_are_prefixed() {
+        let mut picker = picker_with(vec![("anthropic", Some("anthropic"), vec!["claude-y"])]);
         let names: Vec<_> = picker.choices.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(names, ["gpt-4o", "anthropic/claude-y"]);
+        assert_eq!(names, ["anthropic/claude-y"]);
 
         for c in "claude".chars() {
             press(&mut picker, KeyCode::Char(c));
@@ -602,14 +542,14 @@ api_key = "direct"
 
     #[test]
     fn arrows_move_and_esc_selects_nothing() {
-        let mut picker = picker_with(vec![("p", None, vec!["a", "b", "c"])], &[]);
+        let mut picker = picker_with(vec![("p", Some("p"), vec!["a", "b", "c"])]);
         press(&mut picker, KeyCode::Down);
         press(&mut picker, KeyCode::Down);
         press(&mut picker, KeyCode::Down);
         press(&mut picker, KeyCode::Enter);
-        assert_eq!(picker.take_selection().as_deref(), Some("c"));
+        assert_eq!(picker.take_selection().as_deref(), Some("p/c"));
 
-        let mut picker = picker_with(vec![("p", None, vec!["a"])], &[]);
+        let mut picker = picker_with(vec![("p", Some("p"), vec!["a"])]);
         press(&mut picker, KeyCode::Esc);
         assert_eq!(picker.take_selection(), None);
         assert!(!picker.is_visible());
@@ -618,13 +558,10 @@ api_key = "direct"
     #[test]
     fn friendly_names_render_and_filter_but_selection_keeps_provider_routing() {
         for (width, height) in [(80, 24), (120, 40)] {
-            let mut picker = picker_with(
-                vec![
-                    ("first", Some("first"), vec!["opaque-id"]),
-                    ("second", Some("second"), vec!["opaque-id"]),
-                ],
-                &[],
-            );
+            let mut picker = picker_with(vec![
+                ("first", Some("first"), vec!["opaque-id"]),
+                ("second", Some("second"), vec!["opaque-id"]),
+            ]);
             for (source, name) in picker
                 .sources
                 .iter_mut()
@@ -655,19 +592,16 @@ api_key = "direct"
     #[test]
     fn duplicate_model_names_show_alias_ids_only_within_the_same_provider() {
         for (width, height) in [(80, 24), (120, 40)] {
-            let mut picker = picker_with(
-                vec![
-                    (
-                        "p",
-                        Some("p"),
-                        vec![
-                            "alias-a", "alias-b", "alias-c", "alias-d", "unique", "raw-id",
-                        ],
-                    ),
-                    ("q", Some("q"), vec!["alias-e"]),
-                ],
-                &[],
-            );
+            let mut picker = picker_with(vec![
+                (
+                    "p",
+                    Some("p"),
+                    vec![
+                        "alias-a", "alias-b", "alias-c", "alias-d", "unique", "raw-id",
+                    ],
+                ),
+                ("q", Some("q"), vec!["alias-e"]),
+            ]);
             for source in &mut picker.sources {
                 if let Fetch::Loaded(entries) = &mut source.fetch {
                     for entry in entries {
@@ -709,10 +643,6 @@ api_key = "direct"
     fn source_list_comes_from_providers_with_keys_only() {
         let config: Config = toml::from_str(
             r#"
-[provider]
-kind = "openai"
-api_key = "k1"
-
 [providers.local]
 kind = "ollama"
 
@@ -724,6 +654,6 @@ api_key = "k2"
         .unwrap();
         let sources = ModelSource::from_config(&config);
         let labels: Vec<_> = sources.iter().map(|s| s.label.as_str()).collect();
-        assert_eq!(labels, ["OpenAI", "anthropic"]);
+        assert_eq!(labels, ["anthropic"]);
     }
 }

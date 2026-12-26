@@ -63,13 +63,17 @@ pub(crate) async fn run_rpc(
     }
 
     // Get the prompt from CLI
-    let prompt = if cli.resume.is_some() {
-        prompt.unwrap_or_else(|| "Continue from previous session.".to_string())
-    } else {
-        prompt.unwrap_or_else(|| {
+    let prompt = match (cli.resume.is_some(), prompt) {
+        (true, Some(p)) => p,
+        (true, None) => {
+            eprintln!("Error: prompt is required in RPC mode even when resuming");
+            std::process::exit(1);
+        }
+        (false, Some(p)) => p,
+        (false, None) => {
             eprintln!("Error: prompt is required in RPC mode");
             std::process::exit(1);
-        })
+        }
     };
 
     // Dry-run mode: show execution plan and exit

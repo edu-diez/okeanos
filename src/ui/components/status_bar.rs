@@ -247,7 +247,7 @@ impl StatusBar {
             ]);
         }
         let mut retry_end = tail.len();
-        tail.extend(self.mcp_spans(status, self.width >= NARROW, SEP));
+        tail.extend(self.mcp_spans(status, SEP));
         if let Some(permission) = self.permission_span() {
             tail.extend([Span::raw(SEP), permission]);
         }
@@ -265,7 +265,14 @@ impl StatusBar {
             .model_display
             .as_ref()
             .filter(|(id, _)| id == &status.model)
-            .map_or(status.model.as_str(), |(_, name)| name.as_str());
+            .map_or_else(
+                || {
+                    self.current_model
+                        .as_deref()
+                        .unwrap_or(status.model.as_str())
+                },
+                |(_, name)| name.as_str(),
+            );
         let mut reasoning = status
             .reasoning
             .as_ref()
@@ -326,12 +333,7 @@ impl StatusBar {
     }
 
     /// MCP availability chip (empty when no MCP servers); glyph + count so it never relies on color alone.
-    fn mcp_spans(
-        &self,
-        status: &Status,
-        with_tools: bool,
-        sep: &'static str,
-    ) -> Vec<Span<'static>> {
+    fn mcp_spans(&self, status: &Status, sep: &'static str) -> Vec<Span<'static>> {
         let Some(m) = status.mcp.as_ref().filter(|m| m.servers > 0) else {
             return Vec::new();
         };
@@ -342,11 +344,7 @@ impl StatusBar {
         } else {
             ("⚠", SemanticRole::Warn)
         };
-        let text = if with_tools {
-            format!("{glyph} {}/{} ({} tools)", m.active, m.servers, m.tools)
-        } else {
-            format!("{glyph}{}/{}", m.active, m.servers)
-        };
+        let text = format!("{glyph} {}/{}", m.active, m.servers);
         vec![
             Span::raw(sep),
             Span::styled("mcp: ", self.theme.style(SemanticRole::CanvasMuted)),
@@ -522,7 +520,7 @@ impl StatusBar {
         if !self.mcp_open {
             return;
         }
-        let width = area.width.saturating_sub(2).min(64);
+        let width = area.width.saturating_sub(2).min(48);
         let height =
             (self.mcp_servers().len().clamp(1, 10) as u16 + 4).min(area.height.saturating_sub(1));
         let panel = RRect::new(
@@ -835,8 +833,10 @@ mod tests {
             ..Default::default()
         };
         let config = Config {
-            provider: Some(section(&urls[0])),
-            providers: std::collections::HashMap::from([("second".into(), section(&urls[1]))]),
+            providers: std::collections::HashMap::from([
+                ("default".into(), section(&urls[0])),
+                ("second".into(), section(&urls[1])),
+            ]),
             ..Default::default()
         };
         let mut bar = StatusBar::default();
@@ -845,7 +845,7 @@ mod tests {
         let mut s = status();
         s.model = "opaque-id".into();
         bar.update(s.clone());
-        assert!(text(&bar.build_line(&s)).starts_with(" opaque-id "));
+        assert!(text(&bar.build_line(&s)).starts_with(" second/opaque-id "));
         for (url, name) in urls.iter().zip(["Wrong Provider", "Friendly Model"]) {
             write_cached_listing(
                 url,
@@ -867,7 +867,7 @@ mod tests {
             assert!(!rendered.contains("Wrong Provider"));
         }
         assert_eq!(bar.status.as_ref().unwrap().model, "opaque-id");
-        bar.set_current_model("opaque-id");
+        bar.set_current_model("default/opaque-id");
         bar.update(s.clone());
         assert!(text(&bar.build_line(&s)).starts_with(" Wrong Provider "));
         s.model = "unknown".into();
@@ -897,10 +897,10 @@ mod tests {
     fn test_mcp_chip() {
         let bar = StatusBar::default();
         let mut s = status();
-        assert!(bar.mcp_spans(&s, true, " ").is_empty());
+        assert!(bar.mcp_spans(&s, " ").is_empty());
 
-        let chip = |s: &Status, tools| {
-            bar.mcp_spans(s, tools, " ")
+        let chip = |s: &Status| {
+            bar.mcp_spans(s, " ")
                 .iter()
                 .map(|s| s.content.to_string())
                 .collect::<String>()
@@ -912,12 +912,11 @@ mod tests {
             enabled_servers: Vec::new(),
         };
         s.mcp = Some(summary(2));
-        assert_eq!(chip(&s, true), " mcp: ✓ 2/2 (14 tools)");
-        assert_eq!(chip(&s, false), " mcp: ✓2/2");
+        assert_eq!(chip(&s), " mcp: ✓ 2/2");
         s.mcp = Some(summary(1));
-        assert!(chip(&s, false).contains("⚠1/2"));
+        assert!(chip(&s).contains("⚠ 1/2"));
         s.mcp = Some(summary(0));
-        assert!(chip(&s, false).contains("✗0/2"));
+        assert!(chip(&s).contains("✗ 0/2"));
     }
 
     fn with_servers(count: usize) -> Status {
@@ -956,7 +955,7 @@ mod tests {
         crowded.retries = 2;
         let line = bar.build_line(&crowded);
         assert!(line.width() <= 80, "{}", text(&line));
-        assert!(text(&line).contains("mcp: "));
+        assert!(text(&line).contains("⚠"));
         assert!(text(&line).ends_with("permissions: yolo"));
     }
 
@@ -1096,13 +1095,12 @@ mod tests {
         assert!(shown.contains("Context breakdown"));
         assert!(shown.contains("Context estimate"));
         assert!(shown.contains("System prompt"));
-        assert!(shown.contains("tool-0"));
+        assert!(shown.contains("Tools (20)"));
 
         assert!(bar.handle_mcp_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE)));
         bar.render_context_popup(area, &mut buf);
         let shown: String = buf.content().iter().map(|cell| cell.symbol()).collect();
-        assert!(shown.contains("tool-19"));
-        assert!(!shown.contains("tool-0"));
+        assert!(shown.contains("Tools (20)"));
         assert!(bar.handle_mcp_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
         assert!(!bar.is_context_open());
     }
