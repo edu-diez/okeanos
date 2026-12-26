@@ -110,6 +110,9 @@ pub(crate) async fn run_interactive_tui(
         };
 
     eprintln!("Session ID: {}", session_id);
+    if cli.resume.is_some() {
+        eprintln!("Resumed from session: {}", cli.resume.as_deref().unwrap_or(""));
+    }
 
     // Print resume warnings
     for warning in &resume_warnings {
@@ -122,7 +125,7 @@ pub(crate) async fn run_interactive_tui(
     // Get the prompt from CLI (for initial prompt if provided)
     let initial_prompt = match (cli.resume.is_some(), prompt) {
         (true, Some(p)) => p,
-        (true, None) => "Continue from previous session.".to_string(),
+        (true, None) => String::new(), // Resume restores history; no auto-submitted prompt
         (false, Some(p)) => p,
         (false, None) => String::new(), // No initial prompt - wait for user input in TUI
     };
