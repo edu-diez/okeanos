@@ -21,7 +21,6 @@ struct Session {
     worktree: Option<SessionWorktree>,
     workspace: Option<PathBuf>,
     title: String,
-    session_id: String,
     unseen: bool,
     tier_due: Option<(String, okeanos::model::ModelTier)>,
     tier_open: Option<String>,
@@ -36,7 +35,6 @@ impl Session {
         composer_rx: mpsc::Receiver<okeanos::ui::components::ComposerSubmission>,
         manager: Arc<tokio::sync::Mutex<SessionManager>>,
         model_tools: InteractiveModelTools,
-        session_id: String,
     ) -> Self {
         let workspace = loop_
             .project_root()
@@ -52,7 +50,6 @@ impl Session {
             worktree: None,
             workspace,
             title: "New session".into(),
-            session_id,
             unseen: false,
             tier_due: None,
             tier_open: None,
@@ -187,14 +184,12 @@ pub(super) async fn run(
     model_tools: InteractiveModelTools,
 ) -> anyhow::Result<()> {
     let source_cwd = root.clone();
-    let session_id = manager.lock().await.current_session_id().unwrap().to_string();
     let mut sessions = vec![Session::new(
         &mut app,
         loop_,
         composer_rx,
         manager,
         model_tools,
-        session_id.clone(),
     )];
     let mut active = 0;
     let mut dialog_purpose = None;
@@ -259,9 +254,7 @@ pub(super) async fn run(
             }
             let labels: Vec<_> = sessions.iter().enumerate().map(|(index, session)| {
                 let view = if index == active { &app } else { session.app.as_ref().unwrap() };
-                let id = &session.session_id;
-                let short_id = &id[..id.len().min(8)];
-                format!("{} {} [{}]", session.marker(view), session.title, short_id)
+                format!("{} {}", session.marker(view), session.title)
             }).collect();
             app.tab_labels = labels;
             app.selected_tab = active;
@@ -492,6 +485,18 @@ async fn shutdown(
     app: &mut TerminalApp,
     active: usize,
 ) -> anyhow::Result<()> {
+    let mut session_info: Vec<(String, String)> = Vec::new();
+    for session in sessions.iter() {
+        let id = session
+            .manager
+            .lock()
+            .await
+            .current_session_id()
+            .unwrap_or("unknown")
+            .to_string();
+        session_info.push((id, session.title.clone()));
+    }
+
     let mut errors = Vec::new();
     for (index, session) in sessions.iter_mut().enumerate() {
         let view = if index == active {
@@ -526,6 +531,16 @@ async fn shutdown(
             errors.push(format!("session {}: failed to flush: {error:#}", index + 1));
         }
     }
+
+    // Print session IDs and titles so the user can resume later.
+    if !session_info.is_empty() {
+        eprintln!();
+        eprintln!("Session(s):");
+        for (id, title) in &session_info {
+            eprintln!("  {id}  {title}");
+        }
+    }
+
     if errors.is_empty() {
         Ok(())
     } else {
@@ -843,7 +858,7 @@ async fn create_session_in_workspace(
             .collect(),
     );
     let composer = app.take_composer_receiver().unwrap();
-    let mut session = Session::new(&mut app, loop_, composer, manager, model_tools, session_id.clone());
+    let mut session = Session::new(&mut app, loop_, composer, manager, model_tools);
     session.worktree = worktree;
     #[cfg(feature = "mcp")]
     {
@@ -954,7 +969,6 @@ mod tests {
     fn fixture(root: &Path, name: &str, gate: Option<Gate>) -> (Session, TerminalApp) {
         let mut manager = SessionManager::with_storage_root(root.join(name), None).unwrap();
         manager.start_session(root, root).unwrap();
-        let session_id = manager.current_session_id().unwrap().to_string();
         let manager = Arc::new(tokio::sync::Mutex::new(manager));
         let mut app = TerminalApp::new_session(
             okeanos::ui::ThemeVariant::Dark,
@@ -1013,7 +1027,6 @@ mod tests {
                 todos,
                 names: Vec::new(),
             },
-            session_id,
         );
         (session, app)
     }
