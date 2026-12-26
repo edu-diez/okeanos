@@ -109,12 +109,6 @@ pub(crate) async fn run_interactive_tui(
             )
         };
 
-    if cli.resume.is_some() {
-        eprintln!("Session ID: {}", cli.resume.as_deref().unwrap_or(""));
-    } else {
-        eprintln!("Session ID: {}", session_id);
-    }
-
     // Print resume warnings
     for warning in &resume_warnings {
         eprintln!("[WARN] {}", warning);
