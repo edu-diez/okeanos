@@ -24,6 +24,7 @@ struct Session {
     unseen: bool,
     tier_due: Option<(String, okeanos::model::ModelTier)>,
     tier_open: Option<String>,
+    provider_removal_pending: bool,
     #[cfg(feature = "mcp")]
     _mcp: Option<Arc<McpClient>>,
 }
@@ -53,6 +54,7 @@ impl Session {
             unseen: false,
             tier_due: None,
             tier_open: None,
+            provider_removal_pending: false,
             #[cfg(feature = "mcp")]
             _mcp: None,
         }
@@ -119,12 +121,42 @@ impl Session {
             app.set_pending_decision(decision);
             self.unseen = !selected;
         }
+        self.apply_provider_removal(app).await;
         app.process_pending().await;
         if app.pending_decision().is_some() {
             app.on_turn_complete().await;
         }
         drain_log(&mut self.log_rx, &self.manager).await?;
         Ok(())
+    }
+
+    async fn provider_removed(&mut self, app: &mut TerminalApp, name: &str) {
+        app.refresh_model_sources();
+        if app
+            .get_current_model()
+            .split_once('/')
+            .is_some_and(|(provider, _)| provider == name)
+        {
+            self.provider_removal_pending = true;
+            if let Some(cancel) = &app.turn_shutdown_tx {
+                let _ = cancel.try_send(());
+            }
+            self.apply_provider_removal(app).await;
+        }
+    }
+
+    async fn apply_provider_removal(&mut self, app: &mut TerminalApp) {
+        if self.provider_removal_pending
+            && let Some(loop_) = &mut self.loop_
+        {
+            let caps = loop_.model_capabilities().clone();
+            loop_.set_model(Arc::new(ActiveModel::Unavailable(caps)));
+            self.provider_removal_pending = false;
+            self.tier_due = None;
+            self.tier_open = None;
+            app.emit_log(LogLevel::Warn,
+                "The active provider was removed. Select another model with /model or configure a provider with /provider.".into()).await;
+        }
     }
 
     fn marker(&self, app: &TerminalApp) -> char {
@@ -244,7 +276,7 @@ pub(super) async fn run(
                 } else {
                     let mut parked = session.app.take().expect("unfocused session view");
                     session.poll(&mut parked, false).await?;
-                    if session.loop_.is_some()
+                    if session.loop_.as_ref().is_some_and(|loop_| !loop_.model().is_unavailable())
                         && let Some(submission) = parked.take_next_queued()
                     {
                         session.start(&mut parked, submission);
@@ -260,6 +292,17 @@ pub(super) async fn run(
             app.selected_tab = active;
             let session = &mut sessions[active];
             pump_ui(&mut app, &mut session.log_rx, &session.manager).await?;
+            for name in app.take_removed_providers() {
+                for (index, session) in sessions.iter_mut().enumerate() {
+                    if index == active {
+                        session.provider_removed(&mut app, &name).await;
+                    } else {
+                        let mut parked = session.app.take().expect("unfocused session view");
+                        session.provider_removed(&mut parked, &name).await;
+                        session.app = Some(parked);
+                    }
+                }
+            }
 
             if let Some(choice) = app.tab_dialog.as_mut().and_then(|dialog| dialog.result.take()) {
                 app.tab_dialog = None;
@@ -1029,6 +1072,67 @@ mod tests {
             },
         );
         (session, app)
+    }
+
+    #[tokio::test]
+    async fn removing_provider_disables_matching_tabs_without_losing_history() {
+        let root = tempfile::tempdir().unwrap();
+        let (mut session, mut app) = fixture(root.path(), "idle", None);
+        app.set_current_model("removed/model");
+        app.set_model_sources(Arc::new(Vec::new));
+        session
+            .loop_
+            .as_mut()
+            .unwrap()
+            .restore_history(vec![Message {
+                role: MessageRole::User,
+                content: "keep history".into(),
+                tool_calls: None,
+                tool_call_id: None,
+                ts: 0,
+                thinking: None,
+                extras: Default::default(),
+            }]);
+        session.provider_removed(&mut app, "other").await;
+        assert!(!session.loop_.as_ref().unwrap().model().is_unavailable());
+        session.provider_removed(&mut app, "removed").await;
+        session.poll(&mut app, true).await.unwrap();
+        let loop_ = session.loop_.as_ref().unwrap();
+        assert!(loop_.model().is_unavailable());
+        assert_eq!(loop_.conversation().messages()[0].content, "keep history");
+        assert!(!app.provider_configured);
+    }
+
+    #[tokio::test]
+    async fn removing_provider_cancels_running_turn_before_reusing_its_model() {
+        let root = tempfile::tempdir().unwrap();
+        let started = Arc::new(Notify::new());
+        let (mut session, mut app) = fixture(
+            root.path(),
+            "busy",
+            Some(Gate {
+                started: started.clone(),
+                release: Arc::new(Semaphore::new(0)),
+            }),
+        );
+        app.set_current_model("removed/model");
+        app.set_model_sources(Arc::new(Vec::new));
+        session.start(
+            &mut app,
+            okeanos::ui::components::ComposerSubmission::text("wait"),
+        );
+        started.notified().await;
+        session.provider_removed(&mut app, "removed").await;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while session.loop_.is_none() {
+                session.poll(&mut app, true).await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(session.loop_.as_ref().unwrap().model().is_unavailable());
+        assert!(!session.provider_removal_pending);
     }
 
     #[tokio::test]

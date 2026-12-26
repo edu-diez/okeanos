@@ -88,6 +88,7 @@ pub struct TerminalApp {
     model_sources: Option<ModelSourcesFn>,
     /// Lists all configured providers (primary + named) for the /provider view step.
     providers_loader: Option<Arc<dyn Fn() -> Vec<ConfiguredProviderInfo> + Send + Sync>>,
+    removed_providers: Vec<String>,
     /// `model.name` of the running model, marked in the picker.
     current_model: String,
     current_reasoning: Option<String>,
@@ -310,6 +311,7 @@ impl TerminalApp {
             sessions_picker: SessionsPicker::new(theme.clone()),
             model_sources: None,
             providers_loader: None,
+            removed_providers: Vec::new(),
             current_model: String::new(),
             current_reasoning: None,
             reasoning_levels: Vec::new(),
@@ -382,6 +384,21 @@ impl TerminalApp {
     pub fn inherit_session_preferences(&mut self, previous: &Self) {
         if let Some(sources) = &previous.model_sources {
             self.set_model_sources(sources.clone());
+        }
+        if let Some(loader) = &previous.providers_loader {
+            self.set_providers_loader(loader.clone());
+        }
+    }
+
+    pub fn take_removed_providers(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.removed_providers)
+    }
+
+    pub fn refresh_model_sources(&mut self) {
+        if let Some(loader) = &self.model_sources {
+            let sources = loader();
+            self.set_config_status(!sources.is_empty(), Some(self.get_current_model()));
+            self.status_bar.set_model_sources(sources);
         }
     }
 
@@ -888,10 +905,9 @@ impl TerminalApp {
                 ConfigModalResult::Cancelled => {
                     // Modal cancelled, no state change needed
                 }
-                ConfigModalResult::ProviderRemoved { path: _, name: _ } => {
-                    // The config file was modified; request a reload so the model
-                    // picker and status bar pick up the change.
-                    self.provider_reload_requested = true;
+                ConfigModalResult::ProviderRemoved { name, .. } => {
+                    self.removed_providers.push(name);
+                    self.refresh_model_sources();
                 }
             }
         }
@@ -1788,7 +1804,11 @@ impl TerminalApp {
                 self.status_bar.update(status.clone());
                 self.current_reasoning = status.reasoning.clone();
                 // Track provider_configured from status events
-                self.provider_configured = status.provider_configured;
+                if self.model_sources.is_some() {
+                    self.refresh_model_sources();
+                } else {
+                    self.provider_configured = status.provider_configured;
+                }
             }
 
             // Show approval modal
@@ -2061,6 +2081,55 @@ mod tests {
     use super::*;
     use crate::events::{Message, MessageRole};
     use crate::ui::theme::ThemeVariant;
+
+    #[tokio::test]
+    async fn additional_tabs_inherit_provider_management_and_removal_refreshes_sources() {
+        use crate::ui::components::config_modal::ConfigStep;
+        let mut first = TerminalApp::new_session(
+            ThemeVariant::Dark,
+            None,
+            false,
+            #[cfg(feature = "markdown")]
+            crate::ui::components::RenderMode::Auto,
+        )
+        .unwrap();
+        first.set_providers_loader(Arc::new(|| {
+            vec![ConfiguredProviderInfo {
+                name: "gateway".into(),
+                kind: "openai-compatible".into(),
+                base_url: "https://example.invalid".into(),
+                has_api_key: true,
+                label: None,
+            }]
+        }));
+        first.set_model_sources(Arc::new(Vec::new));
+        let mut second = TerminalApp::new_session(
+            ThemeVariant::Dark,
+            None,
+            false,
+            #[cfg(feature = "markdown")]
+            crate::ui::components::RenderMode::Auto,
+        )
+        .unwrap();
+        second.inherit_session_preferences(&first);
+        second.open_config_modal();
+        second
+            .handle_key(KeyEvent::new(KeyCode::Char('v'), KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert_eq!(second.config_modal.step(), ConfigStep::ConfiguredProviders);
+        second.provider_configured = true;
+        second
+            .config_modal_tx
+            .try_send(ConfigModalResult::ProviderRemoved {
+                path: "config.toml".into(),
+                name: "gateway".into(),
+            })
+            .unwrap();
+        second.process_pending().await;
+        assert_eq!(second.take_removed_providers(), ["gateway"]);
+        assert!(!second.provider_configured);
+    }
 
     #[tokio::test]
     async fn setup_result_uses_qualified_selection_and_cached_display_name_immediately() {

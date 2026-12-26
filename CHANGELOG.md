@@ -10,6 +10,12 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 - **Close tabs with the mouse**: Each tab in the wide tab strip now shows a `×` close button, and middle-clicking any tab closes it. Closing a tab still prompts for confirmation, and `Ctrl+W` closes the current tab.
 
 ### Fixed
+- `okeanos init` and the quick-start config now use named providers and provider-qualified model IDs; legacy `[provider]` files fail with migration guidance instead of silently selecting a mock model.
+- Persisted model switches clear the previous model's reasoning, capabilities and limits, preserve per-model overrides and secrets, and report save failures.
+- Provider management now supports keyboard/mouse selection and scrolling in every tab. Removing a provider refreshes all tabs and cancels turns using it before another prompt can run.
+- Headless/RPC resume now reports the current session log's ID, preserving access to continued work.
+- Clicks outside session-dialog option bounds no longer confirm an action.
+- Windows debug builds no longer overflow the main-thread stack before CLI commands run.
 - Windows `Ctrl+V` in provider setup no longer pastes API keys twice when the terminal also delivers the pasted text. `Shift+Insert` and right-click clipboard paste remain available.
 - Provider setup now saves the provider-qualified model selection, so the first prompt uses the configured provider without reopening the model picker and the status bar can show the provider's display name immediately.
 - Authentication errors now explain that the provider rejected the API key and advise checking the key and base URL; a public model listing does not validate credentials.

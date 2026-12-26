@@ -125,7 +125,7 @@ pub enum ConfigStep {
     ProviderLabel = 5,
     Model = 6,
     Confirm = 7,
-    /// Lists all currently configured providers (primary + named).
+    /// Lists all currently configured providers.
     ConfiguredProviders = 8,
 }
 
@@ -151,7 +151,7 @@ impl ConfigStep {
 /// Information about a configured provider, for display in the provider list.
 #[derive(Debug, Clone)]
 pub struct ConfiguredProviderInfo {
-    /// Section name: `"primary"` for `[provider]`, or the key under `[providers.*]`.
+    /// Section name under `[providers.*]`.
     pub name: String,
     pub kind: String,
     pub base_url: String,
@@ -205,10 +205,11 @@ pub struct ConfigModal {
     /// `(first screen row, first visible list position, rows shown)` of the model list
     /// from the last render, for mouse hit-testing.
     model_list_hit: std::cell::Cell<(u16, usize, usize)>,
-    /// All configured providers (primary + named), for the view step.
+    /// All configured providers, for the view step.
     configured_providers: Vec<ConfiguredProviderInfo>,
     /// Highlighted row in the configured providers list.
     provider_highlight: usize,
+    provider_list_hit: std::cell::Cell<(u16, usize, usize)>,
     /// Loader for configured providers (called when entering the view step).
     providers_loader: Option<Arc<dyn Fn() -> Vec<ConfiguredProviderInfo> + Send + Sync>>,
 }
@@ -246,6 +247,18 @@ impl ConfigModal {
             }
             (ConfigStep::Model, MouseEventKind::ScrollUp) => self.move_model_highlight(-3),
             (ConfigStep::Model, MouseEventKind::ScrollDown) => self.move_model_highlight(3),
+            (ConfigStep::ConfiguredProviders, MouseEventKind::ScrollUp) => {
+                self.move_provider_highlight(-1);
+            }
+            (ConfigStep::ConfiguredProviders, MouseEventKind::ScrollDown) => {
+                self.move_provider_highlight(1);
+            }
+            (ConfigStep::ConfiguredProviders, MouseEventKind::Down(MouseButton::Left)) => {
+                let (top, offset, shown) = self.provider_list_hit.get();
+                if in_x && mouse.row >= top && usize::from(mouse.row - top) < shown {
+                    self.provider_highlight = offset + usize::from(mouse.row - top);
+                }
+            }
             (ConfigStep::Model, MouseEventKind::Down(MouseButton::Left)) => {
                 let (top, offset, shown) = self.model_list_hit.get();
                 if in_x && mouse.row >= top && ((mouse.row - top) as usize) < shown {
@@ -322,6 +335,7 @@ impl ConfigModal {
             model_list_hit: std::cell::Cell::new((0, 0, 0)),
             configured_providers: Vec::new(),
             provider_highlight: 0,
+            provider_list_hit: std::cell::Cell::new((0, 0, 0)),
             providers_loader: None,
         }
     }
@@ -508,7 +522,7 @@ impl ConfigModal {
         self.result_tx = Some(tx);
     }
 
-    /// Set a loader that returns all configured providers (primary + named).
+    /// Set a loader that returns all configured providers.
     pub fn set_providers_loader(
         &mut self,
         loader: Arc<dyn Fn() -> Vec<ConfiguredProviderInfo> + Send + Sync>,
@@ -623,7 +637,7 @@ impl ConfigModal {
                 }
                 return true;
             }
-            KeyCode::Tab => {
+            KeyCode::Tab if self.step != ConfigStep::ConfiguredProviders => {
                 if key.modifiers.contains(KeyModifiers::SHIFT) {
                     self.prev_field();
                 } else {
@@ -670,27 +684,84 @@ impl ConfigModal {
                     if self.configured_providers.is_empty() {
                         return true;
                     }
-                    let provider = self.configured_providers[self.provider_highlight].clone();
                     let Some(path) = user_config_path() else {
                         self.error =
                             Some("Cannot locate your home directory for the config file.".into());
                         return true;
                     };
-                    if let Err(e) = remove_provider_from_config(&path, &provider.name) {
-                        self.error = Some(format!("Could not remove provider: {e}"));
-                        return true;
-                    }
-                    // Reload the list and clamp the highlight.
-                    if let Some(loader) = &self.providers_loader {
-                        self.configured_providers = loader();
-                    }
-                    self.provider_highlight = self
-                        .provider_highlight
-                        .min(self.configured_providers.len().saturating_sub(1));
+                    self.remove_selected_provider(&path);
+                    true
+                }
+                KeyCode::Up | KeyCode::BackTab => {
+                    self.move_provider_highlight(-1);
+                    true
+                }
+                KeyCode::Down | KeyCode::Tab => {
+                    self.move_provider_highlight(if key.modifiers.contains(KeyModifiers::SHIFT) {
+                        -1
+                    } else {
+                        1
+                    });
+                    true
+                }
+                KeyCode::PageUp | KeyCode::PageDown => {
+                    let page = self.provider_list_hit.get().2.max(1) as isize;
+                    self.move_provider_highlight(if key.code == KeyCode::PageUp {
+                        -page
+                    } else {
+                        page
+                    });
+                    true
+                }
+                KeyCode::Home => {
+                    self.provider_highlight = 0;
+                    true
+                }
+                KeyCode::End => {
+                    self.provider_highlight = self.configured_providers.len().saturating_sub(1);
                     true
                 }
                 _ => true,
             },
+        }
+    }
+
+    fn move_provider_highlight(&mut self, delta: isize) {
+        self.provider_highlight = self
+            .provider_highlight
+            .saturating_add_signed(delta)
+            .min(self.configured_providers.len().saturating_sub(1));
+    }
+
+    fn remove_selected_provider(&mut self, path: &std::path::Path) {
+        let Some(provider) = self.configured_providers.get(self.provider_highlight) else {
+            return;
+        };
+        let name = provider.name.clone();
+        if self
+            .result_tx
+            .as_ref()
+            .is_some_and(|tx| tx.is_closed() || tx.capacity() == 0)
+        {
+            self.error = Some("Provider removal is pending; try again on the next frame.".into());
+            return;
+        }
+        if let Err(error) = remove_provider_from_config(path, &name) {
+            self.error = Some(format!("Could not remove provider: {error}"));
+            return;
+        }
+        if let Some(loader) = &self.providers_loader {
+            self.configured_providers = loader();
+        } else {
+            self.configured_providers.remove(self.provider_highlight);
+        }
+        self.move_provider_highlight(0);
+        self.error = None;
+        if let Some(tx) = &self.result_tx {
+            let _ = tx.try_send(ConfigModalResult::ProviderRemoved {
+                path: path.to_path_buf(),
+                name,
+            });
         }
     }
 
@@ -1131,13 +1202,14 @@ impl ConfigModal {
         }
         lines.push(Line::from(""));
         lines.push(Line::from(vec![Span::styled(
-            "Press Enter to continue, or use ↑/↓ (or 1-6) to select.",
+            "Enter: continue · ↑/↓ (or 1-6): select · v: configured providers",
             self.theme.style(SemanticRole::CanvasMuted),
         )]));
     }
 
-    /// Render the list of all configured providers (primary `[provider]` + `[providers.*]`).
+    /// Render the list of all configured providers.
     fn render_configured_providers(&self, lines: &mut Vec<Line>) {
+        self.provider_list_hit.set((0, 0, 0));
         lines.push(Line::from(vec![Span::styled(
             "Configured providers:",
             self.theme
@@ -1153,13 +1225,22 @@ impl ConfigModal {
             )]));
         } else {
             let width = self.inner_area.get().width as usize;
-            for (idx, provider) in self.configured_providers.iter().enumerate() {
+            let rows = self.inner_area.get().height.saturating_sub(7).max(1) as usize;
+            let offset = self
+                .provider_highlight
+                .saturating_sub(rows.saturating_sub(1));
+            let shown = rows.min(self.configured_providers.len().saturating_sub(offset));
+            self.provider_list_hit
+                .set((self.inner_area.get().y + 4, offset, shown));
+            for (idx, provider) in self
+                .configured_providers
+                .iter()
+                .enumerate()
+                .skip(offset)
+                .take(rows)
+            {
                 let selected = idx == self.provider_highlight;
-                let key_label = if provider.name == "primary" {
-                    "primary".to_string()
-                } else {
-                    format!("[providers.{}]", provider.name)
-                };
+                let key_label = format!("[providers.{}]", provider.name);
                 let api_key_hint = if provider.has_api_key {
                     "key set"
                 } else {
@@ -1822,6 +1903,75 @@ impl Default for ConfigModal {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    fn configured_provider(name: &str) -> ConfiguredProviderInfo {
+        ConfiguredProviderInfo {
+            name: name.into(),
+            kind: "openai-compatible".into(),
+            base_url: "https://example.invalid".into(),
+            has_api_key: true,
+            label: None,
+        }
+    }
+
+    #[test]
+    fn configured_provider_navigation_scrolls_and_mouse_selects_visible_rows() {
+        use crate::ui::components::test_util::{buffer_text, mouse};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEventKind};
+        for (width, height) in [(80, 24), (120, 40)] {
+            let mut modal = ConfigModal::new(test_theme());
+            modal.show();
+            modal.step = ConfigStep::ConfiguredProviders;
+            modal.configured_providers = (0..20)
+                .map(|i| configured_provider(&format!("p{i:02}")))
+                .collect();
+            modal.handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+            assert_eq!(modal.provider_highlight, 1);
+            modal.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT));
+            assert_eq!(modal.provider_highlight, 0);
+            assert_eq!(modal.step, ConfigStep::ConfiguredProviders);
+            modal.handle_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+            let area = RRect::new(0, 0, width, height);
+            let mut buffer = Buffer::empty(area);
+            modal.render(area, &mut buffer);
+            assert!(buffer_text(&buffer).contains("[providers.p19]"));
+            let (top, offset, shown) = modal.provider_list_hit.get();
+            assert!(shown > 0);
+            let x = modal.inner_area.get().x;
+            modal.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, top));
+            assert_eq!(modal.provider_highlight, offset);
+            modal.handle_mouse(mouse(MouseEventKind::ScrollDown, x, top));
+            assert_eq!(modal.provider_highlight, (offset + 1).min(19));
+            modal.handle_key(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+            modal.handle_key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+            assert_eq!(modal.provider_highlight, 0);
+        }
+    }
+
+    #[test]
+    fn removing_selected_provider_preserves_others_and_notifies_session_owner() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[providers.first]\napi_key = \"test\"\n[providers.second]\napi_key = \"test\"\n",
+        )
+        .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let mut modal = ConfigModal::new(test_theme());
+        modal.set_result_tx(tx);
+        modal.configured_providers =
+            vec![configured_provider("first"), configured_provider("second")];
+        modal.provider_highlight = 1;
+        modal.remove_selected_provider(&path);
+        let root: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+        assert!(root["providers"].get("first").is_some());
+        assert!(root["providers"].get("second").is_none());
+        assert_eq!(modal.provider_highlight, 0);
+        assert!(
+            matches!(rx.try_recv(), Ok(ConfigModalResult::ProviderRemoved {name, ..}) if name == "second")
+        );
+    }
 
     fn test_theme() -> Arc<Theme> {
         Theme::default_dark()

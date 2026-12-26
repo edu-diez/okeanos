@@ -9,7 +9,7 @@ use prelude::*;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
-    let result = real_main().await;
+    let result = Box::pin(real_main()).await;
     okeanos::observability::shutdown();
     result
 }

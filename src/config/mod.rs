@@ -127,6 +127,11 @@ pub mod file_load {
             merged = deep_merge(merged, value);
         }
 
+        if merged.get("provider").is_some() {
+            return Err(ConfigError::Validation {
+                message: "legacy [provider] configuration is no longer supported; rename it to [providers.default] and prefix model.name with 'default/' (for example, 'default/vendor/model')".into(),
+            });
+        }
         substitute_secrets(&mut merged, "")?;
 
         let toml_string = toml::to_string(&merged).map_err(|e| ConfigError::Validation {
@@ -1069,7 +1074,21 @@ impl Config {
         if !model_table.is_table() {
             *model_table = toml::Value::Table(toml::Table::new());
         }
-        model_table.as_table_mut().expect("ensured table").insert(
+        let model_table = model_table.as_table_mut().expect("ensured table");
+        if model_table.get("name").and_then(toml::Value::as_str) != Some(model_name) {
+            for key in [
+                "tier",
+                "max_context",
+                "max_output",
+                "temperature",
+                "capabilities",
+                "edit_format",
+                "reasoning",
+            ] {
+                model_table.remove(key);
+            }
+        }
+        model_table.insert(
             "name".to_string(),
             toml::Value::String(model_name.to_string()),
         );
@@ -2242,6 +2261,78 @@ thinking = true
             let config = Config::load_from_raw(None, None).expect("empty config should load");
             assert!(config.model.is_none());
             assert!(config.providers.is_empty());
+        }
+
+        #[test]
+        fn legacy_provider_config_fails_with_migration_guidance() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            std::fs::write(&path, "[provider]\nkind = \"openai-compatible\"\n").unwrap();
+            let error = Config::load_from_raw(Some(&path), None)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("legacy [provider]"));
+            assert!(error.contains("[providers.default]"));
+            assert!(error.contains("prefix model.name"));
+        }
+
+        #[test]
+        fn saving_changed_model_removes_old_settings_but_preserves_overrides_and_secrets() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            let original = r#"
+[model]
+name = "gateway/old"
+tier = "small"
+max_context = 8192
+max_output = 1024
+temperature = 0.2
+edit_format = "whole_file"
+reasoning = "high"
+skills_dir = "skills"
+[model.capabilities]
+max_context = 8192
+tool_calling = false
+[providers.gateway]
+api_key = "{env:TEST_KEY}"
+[models."gateway/new"]
+max_context = 64000
+tool_calling = true
+[ui]
+theme = "light"
+"#;
+            std::fs::write(&path, original).unwrap();
+            Config::save_model_name_at(&path, "gateway/old").unwrap();
+            let same: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+            assert_eq!(same["model"]["reasoning"].as_str(), Some("high"));
+            Config::save_model_name_at(&path, "gateway/new").unwrap();
+            let changed: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+            let model = changed["model"].as_table().unwrap();
+            assert_eq!(model["name"].as_str(), Some("gateway/new"));
+            assert_eq!(model["skills_dir"].as_str(), Some("skills"));
+            for key in [
+                "tier",
+                "max_context",
+                "max_output",
+                "temperature",
+                "edit_format",
+                "reasoning",
+                "capabilities",
+            ] {
+                assert!(
+                    !model.contains_key(key),
+                    "{key} must not carry to the new model"
+                );
+            }
+            assert_eq!(
+                changed["providers"]["gateway"]["api_key"].as_str(),
+                Some("{env:TEST_KEY}")
+            );
+            assert_eq!(
+                changed["models"]["gateway/new"]["max_context"].as_integer(),
+                Some(64000)
+            );
+            assert_eq!(changed["ui"]["theme"].as_str(), Some("light"));
         }
 
         #[test]

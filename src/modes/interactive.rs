@@ -918,7 +918,7 @@ fn apply_saved_provider(
 }
 
 /// Switch the running loop to `name` (`model` or `<provider>/<model>`) picked with `/model`.
-/// This session only; nothing is written to the config. History is kept.
+/// Update this session and persist the last-used default. History is kept.
 #[cfg(feature = "tui")]
 async fn switch_model(
     cli: &Cli,
@@ -945,6 +945,8 @@ async fn switch_model(
             section.max_output = None;
             section.temperature = None;
             section.capabilities = None;
+            section.edit_format = None;
+            section.reasoning = None;
             if let Some(missing) = config.missing_required_model_capabilities(name).first() {
                 let key = if *missing == "context size" {
                     "max_context"
@@ -1003,7 +1005,14 @@ async fn switch_model(
                     .await;
             }
             tui_app.set_current_model(name);
-            let _ = Config::save_model_name(name);
+            if let Err(error) = Config::save_model_name(name) {
+                tui_app
+                    .emit_log(
+                        LogLevel::Warn,
+                        format!("Model switched, but could not save the selection: {error}"),
+                    )
+                    .await;
+            }
             tui_app.set_reasoning_options(
                 name,
                 loop_.reasoning_levels(),
@@ -1011,11 +1020,7 @@ async fn switch_model(
             );
             tui_app.offer_reasoning_picker();
             let offer = tier_prompt_for(cli, loop_, name);
-            (
-                LogLevel::Info,
-                format!("Now using {name} (this session only)."),
-                offer,
-            )
+            (LogLevel::Info, format!("Now using {name}."), offer)
         }
         Err(e) => (
             LogLevel::Error,

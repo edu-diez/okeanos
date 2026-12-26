@@ -18,9 +18,7 @@ pub struct TabDialog {
     pub selected: usize,
     pub result: Option<Option<usize>>,
     scroll: u16,
-    inner_y: Cell<u16>,
-    inner_height: Cell<u16>,
-    message_height: Cell<u16>,
+    options_area: Cell<Rect>,
 }
 
 impl TabDialog {
@@ -32,9 +30,7 @@ impl TabDialog {
             selected: 0,
             result: None,
             scroll: 0,
-            inner_y: Cell::new(0),
-            inner_height: Cell::new(0),
-            message_height: Cell::new(0),
+            options_area: Cell::new(Rect::default()),
         }
     }
 
@@ -57,10 +53,9 @@ impl TabDialog {
         use crossterm::event::MouseEventKind;
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                let option_height = (self.options.len() as u16).min(self.inner_height.get());
-                let options_y = self.inner_y.get() + self.message_height.get();
-                if mouse.row >= options_y && mouse.row < options_y + option_height {
-                    let idx = (mouse.row - options_y) as usize;
+                let area = self.options_area.get();
+                if crate::ui::components::rect_contains(area, mouse.column, mouse.row) {
+                    let idx = (mouse.row - area.y) as usize;
                     if idx < self.options.len() {
                         self.selected = idx;
                         self.result = Some(Some(idx));
@@ -122,10 +117,7 @@ impl TabDialog {
             .collect();
         Paragraph::new(options).render(options_area, buf);
 
-        // Remember hit areas for mouse clicks.
-        self.inner_y.set(inner.y);
-        self.inner_height.set(inner.height);
-        self.message_height.set(message_height);
+        self.options_area.set(options_area);
     }
 }
 
@@ -238,6 +230,37 @@ mod tests {
         assert_eq!(dialog.result, Some(None));
     }
 
+    #[test]
+    fn dialog_clicks_only_confirm_inside_option_bounds_after_render_and_resize() {
+        use crate::ui::components::test_util::mouse;
+        use crossterm::event::MouseEventKind;
+        let mut dialog = TabDialog::new(
+            "Close session",
+            "Keep or remove workspace".into(),
+            &["Keep", "Remove", "Cancel"],
+        );
+        for (width, height) in [(120, 40), (80, 24)] {
+            let area = Rect::new(0, 0, width, height);
+            dialog.result = None;
+            dialog.render(area, &mut Buffer::empty(area), &Theme::default_dark());
+            let options = dialog.options_area.get();
+            for (x, y) in [
+                (options.x - 1, options.y),
+                (options.right(), options.y),
+                (options.x, options.y - 1),
+                (options.x, options.bottom()),
+            ] {
+                dialog.handle_mouse(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+                assert!(dialog.result.is_none());
+            }
+            dialog.handle_mouse(mouse(
+                MouseEventKind::Down(MouseButton::Left),
+                options.x,
+                options.y + 1,
+            ));
+            assert_eq!(dialog.result, Some(Some(1)));
+        }
+    }
     #[test]
     fn narrow_strip_reports_background_attention() {
         let area = Rect::new(0, 0, 80, 1);
