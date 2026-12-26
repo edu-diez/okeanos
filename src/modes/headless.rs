@@ -52,7 +52,11 @@ pub(crate) async fn run_headless(
             (session_id, Vec::new(), TodoList::new(), Vec::new())
         };
 
-    eprintln!("Session ID: {}", session_id);
+    if cli.resume.is_some() {
+        eprintln!("Session ID: {}", cli.resume.as_deref().unwrap_or(""));
+    } else {
+        eprintln!("Session ID: {}", session_id);
+    }
 
     // Print resume warnings
     for warning in &resume_warnings {

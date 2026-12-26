@@ -57,9 +57,10 @@ pub(crate) async fn run_rpc(
             (session_id, Vec::new(), TodoList::new(), Vec::new())
         };
 
-    eprintln!("Session ID: {}", session_id);
     if cli.resume.is_some() {
-        eprintln!("Resumed from session: {}", cli.resume.as_deref().unwrap_or(""));
+        eprintln!("Session ID: {}", cli.resume.as_deref().unwrap_or(""));
+    } else {
+        eprintln!("Session ID: {}", session_id);
     }
     for warning in &resume_warnings {
         eprintln!("[WARN] {}", warning);
