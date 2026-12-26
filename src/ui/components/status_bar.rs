@@ -266,7 +266,11 @@ impl StatusBar {
             .as_ref()
             .filter(|(id, _)| id == &status.model)
             .map_or_else(
-                || self.current_model.as_deref().unwrap_or(status.model.as_str()),
+                || {
+                    self.current_model
+                        .as_deref()
+                        .unwrap_or(status.model.as_str())
+                },
                 |(_, name)| name.as_str(),
             );
         let mut reasoning = status
@@ -329,11 +333,7 @@ impl StatusBar {
     }
 
     /// MCP availability chip (empty when no MCP servers); glyph + count so it never relies on color alone.
-    fn mcp_spans(
-        &self,
-        status: &Status,
-        sep: &'static str,
-    ) -> Vec<Span<'static>> {
+    fn mcp_spans(&self, status: &Status, sep: &'static str) -> Vec<Span<'static>> {
         let Some(m) = status.mcp.as_ref().filter(|m| m.servers > 0) else {
             return Vec::new();
         };

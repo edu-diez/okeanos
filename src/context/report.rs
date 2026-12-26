@@ -205,12 +205,20 @@ impl fmt::Display for ContextBreakdown {
         )?;
         if !self.project_instructions.is_empty() {
             let instr_tokens: usize = self.project_instructions.iter().map(|i| i.tokens).sum();
-            let instr_percent: f64 = self.project_instructions.iter().map(|i| i.percent_of_cap).sum();
+            let instr_percent: f64 = self
+                .project_instructions
+                .iter()
+                .map(|i| i.percent_of_cap)
+                .sum();
             writeln!(
                 f,
                 "  Project instructions ({} file{}): {} ({:.1}%)",
                 self.project_instructions.len(),
-                if self.project_instructions.len() == 1 { "" } else { "s" },
+                if self.project_instructions.len() == 1 {
+                    ""
+                } else {
+                    "s"
+                },
                 compact(instr_tokens),
                 instr_percent
             )?;
@@ -230,7 +238,11 @@ impl fmt::Display for ContextBreakdown {
         writeln!(
             f,
             "  Tool schemas{}: {} ({:.1}%)",
-            if self.tool_schemas_native { "" } else { " (text)" },
+            if self.tool_schemas_native {
+                ""
+            } else {
+                " (text)"
+            },
             compact(self.tool_schemas.tokens),
             self.tool_schemas.percent_of_cap
         )?;

@@ -241,15 +241,23 @@ impl ConfigModal {
                 }
             }
             // Click on a text field to position the cursor.
-            (ConfigStep::BaseUrl | ConfigStep::ApiKey | ConfigStep::Socks5Proxy | ConfigStep::ProviderLabel, MouseEventKind::Down(MouseButton::Left))
-                if in_x && mouse.row == inner.y + 4 =>
-            {
+            (
+                ConfigStep::BaseUrl
+                | ConfigStep::ApiKey
+                | ConfigStep::Socks5Proxy
+                | ConfigStep::ProviderLabel,
+                MouseEventKind::Down(MouseButton::Left),
+            ) if in_x && mouse.row == inner.y + 4 => {
                 self.cursor = self.cursor_position_at(mouse.column, inner);
             }
             // Click on a text field to position the cursor.
-            (ConfigStep::BaseUrl | ConfigStep::ApiKey | ConfigStep::Socks5Proxy | ConfigStep::ProviderLabel, MouseEventKind::Down(MouseButton::Left))
-                if in_x && mouse.row == inner.y + 4 =>
-            {
+            (
+                ConfigStep::BaseUrl
+                | ConfigStep::ApiKey
+                | ConfigStep::Socks5Proxy
+                | ConfigStep::ProviderLabel,
+                MouseEventKind::Down(MouseButton::Left),
+            ) if in_x && mouse.row == inner.y + 4 => {
                 self.cursor = self.cursor_position_at(mouse.column, inner);
             }
             _ => {}
