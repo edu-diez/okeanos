@@ -98,6 +98,23 @@ pub struct ConfigFormData {
     pub reasoning: Option<String>,
 }
 
+impl ConfigFormData {
+    fn provider_name(&self) -> &str {
+        let label = self.provider_label.trim();
+        if label.is_empty() {
+            self.provider_kind
+                .unwrap_or(ProviderKind::OpenRouter)
+                .config_kind()
+        } else {
+            label
+        }
+    }
+
+    pub(crate) fn model_name(&self) -> String {
+        format!("{}/{}", self.provider_name(), self.model.trim())
+    }
+}
+
 /// Current step in the stepper (1-indexed).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigStep {
@@ -540,7 +557,12 @@ impl ConfigModal {
         clipboard: &mut crate::ui::clipboard::Clipboard,
     ) -> bool {
         if self.visible && crate::ui::clipboard::is_paste_key(key) {
-            if let Some(text) = clipboard.get_text() {
+            use crossterm::event::KeyEventKind;
+            #[cfg(windows)]
+            let fire = key.kind == KeyEventKind::Release && !crate::ui::clipboard::is_ctrl_v(key);
+            #[cfg(not(windows))]
+            let fire = key.kind == KeyEventKind::Press;
+            if fire && let Some(text) = clipboard.get_text() {
                 self.paste(&text);
             }
             return true;
@@ -981,7 +1003,7 @@ impl ConfigModal {
         let _ = crate::events::Event::config_saved(
             path.to_string_lossy().to_string(),
             kind.label().to_string(),
-            self.form.model.clone(),
+            self.form.model_name(),
             self.form.base_url.clone(),
         );
     }
@@ -1587,9 +1609,9 @@ fn apply_form(
     let kind = form.provider_kind.unwrap_or(ProviderKind::OpenRouter);
 
     let model = table(root, "model");
-    let name = form.model.trim();
-    let same_model = model.get("name").and_then(toml::Value::as_str) == Some(name);
-    model.insert("name".into(), name.to_string().into());
+    let name = form.model_name();
+    let same_model = model.get("name").and_then(toml::Value::as_str) == Some(name.as_str());
+    model.insert("name".into(), name.into());
     // A level picked in setup is one the provider lists for this model. Otherwise drop a
     // level saved for a different model, which would no longer validate; keep a
     // hand-written one for the same model.
@@ -1609,7 +1631,7 @@ fn apply_form(
     }
     let listing_has_required =
         listed.is_some_and(|entry| entry.context.is_some() && entry.tool_calling.is_some());
-    if !crate::config::is_known_model(name) && !listing_has_required {
+    if !crate::config::is_known_model(form.model.trim()) && !listing_has_required {
         // okeanos never guesses a self-hosted model's abilities, so a model it can't
         // look up must declare them. Start conservative; the file is meant to be edited.
         let caps = table(model, "capabilities");
@@ -1653,14 +1675,8 @@ fn apply_form(
     // Determine the provider name: use the user label if set, otherwise the kind.
     // Providers are always stored under [providers.<name>]; there is no special-cased
     // default provider anymore.
-    let provider_name = if !form.provider_label.trim().is_empty() {
-        form.provider_label.trim().to_string()
-    } else {
-        kind.config_kind().to_string()
-    };
-
     let providers_table = table(root, "providers");
-    let provider = table(providers_table, &provider_name);
+    let provider = table(providers_table, form.provider_name());
     provider.insert("kind".into(), kind.config_kind().to_string().into());
     provider.insert("base_url".into(), form.base_url.trim().to_string().into());
     provider.insert("api_key".into(), api_key.to_string().into());
@@ -2214,8 +2230,50 @@ mod tests {
         assert_eq!(provider.kind.as_deref(), Some("openai-compatible"));
         assert_eq!(provider.base_url.as_deref(), Some("https://example.com/v1"));
         assert_eq!(provider.api_key.as_deref(), Some(r#"sk-"a\b"#));
-        assert_eq!(config.model.unwrap().name.as_deref(), Some("my-model"));
+        assert_eq!(
+            config.model.unwrap().name.as_deref(),
+            Some("openai-compatible/my-model")
+        );
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(feature = "config-file")]
+    #[test]
+    fn setup_routes_provider_local_ids_and_preserves_credentials() {
+        for label in ["OpenRouter", " My gateway ", ""] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            let secret_path = dir.path().join("key.txt");
+            std::fs::write(&secret_path, "test-openrouter-key").unwrap();
+            let mut data = form(
+                ProviderKind::OpenRouter,
+                &format!("{{file:{}}}", secret_path.display()),
+            );
+            data.base_url = "https://openrouter.ai/api/v1".into();
+            data.provider_label = label.into();
+            data.model = " vendor/fixture-chat:free ".into();
+            write_config_file(&path, &data, None).unwrap();
+
+            let config = crate::config::Config::load_from_raw(Some(&path), None).unwrap();
+            config.validate().unwrap();
+            let name = config.model.as_ref().unwrap().name.as_deref().unwrap();
+            assert_eq!(name, data.model_name());
+            let (spec, id) = crate::model::registry::resolve(&config, name);
+            let spec = spec.expect("setup selection must resolve before the first prompt");
+            assert_eq!(id, "vendor/fixture-chat:free");
+            assert_eq!(spec.base_url, data.base_url);
+            assert_eq!(spec.api_key, "test-openrouter-key");
+            assert!(
+                crate::model::registry::build_from_config(
+                    &config,
+                    name,
+                    &config.to_model_capabilities(None),
+                )
+                .is_some()
+            );
+            let raw = std::fs::read_to_string(&path).unwrap();
+            assert!(!raw.contains("test-openrouter-key"));
+        }
     }
 
     #[test]
@@ -2229,7 +2287,7 @@ mod tests {
 
         let merged: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
         assert_eq!(merged["ui"]["theme"].as_str(), Some("light"));
-        assert_eq!(merged["model"]["name"].as_str(), Some("my-model"));
+        assert_eq!(merged["model"]["name"].as_str(), Some("anthropic/my-model"));
         assert_eq!(merged["model"]["tier"].as_str(), Some("small"));
         assert_eq!(
             merged["providers"]["anthropic"]["kind"].as_str(),
@@ -2367,6 +2425,8 @@ mod tests {
             KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL),
             &mut clipboard,
         );
+        #[cfg(windows)]
+        modal.paste(" https://example.com/v1\r\n");
         assert_eq!(modal.form.base_url, "https://example.com/v1");
         assert_eq!(modal.step(), ConfigStep::BaseUrl);
         modal.next_step();
@@ -2382,6 +2442,22 @@ mod tests {
                     } else {
                         KeyModifiers::CONTROL
                     },
+                ),
+                &mut clipboard,
+            );
+            #[cfg(windows)]
+            if code == KeyCode::Char('v') {
+                modal.paste(&key);
+            }
+            modal.handle_key_with_clipboard(
+                KeyEvent::new_with_kind(
+                    code,
+                    if code == KeyCode::Insert {
+                        KeyModifiers::SHIFT
+                    } else {
+                        KeyModifiers::CONTROL
+                    },
+                    crossterm::event::KeyEventKind::Release,
                 ),
                 &mut clipboard,
             );
@@ -2407,6 +2483,46 @@ mod tests {
             modal.form.api_key, key,
             "control shortcuts must not insert letters"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_ctrl_v_does_not_duplicate_terminal_pasted_credentials() {
+        use crate::ui::clipboard::Clipboard;
+        use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+        for bracketed in [false, true] {
+            for code in [KeyCode::Char('v'), KeyCode::Char('\u{16}')] {
+                let mut modal = ConfigModal::new(test_theme());
+                modal.show();
+                modal.step = ConfigStep::ApiKey;
+                let mut clipboard = Clipboard::in_memory();
+                let key = "sk-test-once";
+                clipboard.set_text(key).unwrap();
+                for count in 1..=2 {
+                    modal.handle_key_with_clipboard(
+                        KeyEvent::new(code, KeyModifiers::CONTROL),
+                        &mut clipboard,
+                    );
+                    if bracketed {
+                        modal.paste(key);
+                    } else {
+                        for character in key.chars() {
+                            modal.handle_key_with_clipboard(
+                                KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE),
+                                &mut clipboard,
+                            );
+                        }
+                    }
+                    modal.handle_key_with_clipboard(
+                        KeyEvent::new_with_kind(code, KeyModifiers::CONTROL, KeyEventKind::Release),
+                        &mut clipboard,
+                    );
+                    assert_eq!(modal.form.api_key, key.repeat(count));
+                    assert_eq!(modal.step(), ConfigStep::ApiKey);
+                }
+            }
+        }
     }
 
     #[test]

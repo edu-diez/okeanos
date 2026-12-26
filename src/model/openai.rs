@@ -837,6 +837,10 @@ mod tests {
             r#"{"error":{"message":"Bad API key","type":"authentication_error","code":401}}"#,
         );
         assert!(matches!(err, ModelError::AuthFailed));
+        assert!(!err.is_retryable());
+        let message = err.to_string();
+        assert!(message.contains("verify the key and base URL"));
+        assert!(message.contains("public model list does not validate credentials"));
     }
 
     #[test]

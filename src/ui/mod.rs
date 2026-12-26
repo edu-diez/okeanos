@@ -874,7 +874,7 @@ impl TerminalApp {
                     let saved = crate::events::ConfigSaved {
                         path: path.to_string_lossy().to_string(),
                         provider_kind: provider_kind.clone(),
-                        model: data.model.clone(),
+                        model: data.model_name(),
                         base_url: data.base_url.clone(),
                     };
                     let _ = self.event_tx.send(crate::events::Event::config_saved(
@@ -2061,6 +2061,87 @@ mod tests {
     use super::*;
     use crate::events::{Message, MessageRole};
     use crate::ui::theme::ThemeVariant;
+
+    #[tokio::test]
+    async fn setup_result_uses_qualified_selection_and_cached_display_name_immediately() {
+        use crate::config::{Config, ProviderSection};
+        use crate::model::list::{ListedModel, listing_cache_file_path, write_cached_listing};
+        use crate::ui::components::config_modal::{ConfigFormData, ProviderKind};
+        use ratatui::{buffer::Buffer, layout::Rect};
+
+        let url = format!("https://setup-status-{}.example/v1", uuid::Uuid::new_v4());
+        write_cached_listing(
+            &url,
+            &[ListedModel {
+                id: "vendor/fixture:free".into(),
+                name: Some("Vendor: Fixture (free)".into()),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+        let config = Config {
+            providers: std::collections::HashMap::from([(
+                "OpenRouter".into(),
+                ProviderSection {
+                    base_url: Some(url.clone()),
+                    api_key: Some("test-key".into()),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        let mut app = TerminalApp::new_session(
+            ThemeVariant::Dark,
+            None,
+            false,
+            #[cfg(feature = "markdown")]
+            crate::ui::components::RenderMode::Auto,
+        )
+        .unwrap();
+        app.set_model_sources(Arc::new(move || ModelSource::from_config(&config)));
+        app.status_bar.update(crate::events::Status {
+            model: "unavailable-model".into(),
+            tier: None,
+            tier_source: None,
+            reasoning: None,
+            provider_configured: false,
+            tokens_in: 0,
+            cache_read_tokens: 0,
+            tokens_out: 0,
+            context: None,
+            cost_usd: 0.0,
+            elapsed_ms: 0,
+            retries: 0,
+            mode: "interactive".into(),
+            mcp: None,
+        });
+        app.config_modal_tx
+            .try_send(ConfigModalResult::Saved {
+                path: std::path::PathBuf::from("config.toml"),
+                data: ConfigFormData {
+                    provider_kind: Some(ProviderKind::OpenRouter),
+                    provider_label: "OpenRouter".into(),
+                    model: "vendor/fixture:free".into(),
+                    base_url: url.clone(),
+                    ..Default::default()
+                },
+            })
+            .unwrap();
+        app.process_pending().await;
+        app.process_pending().await;
+        assert_eq!(app.get_current_model(), "OpenRouter/vendor/fixture:free");
+        assert!(app.take_provider_reload());
+        assert!(app.provider_configured);
+        assert!(!app.model_picker.is_visible());
+        for (width, height) in [(80, 24), (120, 40)] {
+            let area = Rect::new(0, height - 1, width, 1);
+            let mut buffer = Buffer::empty(area);
+            app.status_bar.render(area, &mut buffer);
+            let text: String = buffer.content().iter().map(|cell| cell.symbol()).collect();
+            assert!(text.starts_with(" Vendor: Fixture (free) "), "{text}");
+        }
+        std::fs::remove_file(listing_cache_file_path(&url).unwrap()).unwrap();
+    }
 
     #[test]
     fn terminal_ownership_follows_focused_session() {

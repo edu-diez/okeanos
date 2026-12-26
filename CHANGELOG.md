@@ -8,6 +8,12 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 
 ### Added
 - **Close tabs with the mouse**: Each tab in the wide tab strip now shows a `×` close button, and middle-clicking any tab closes it. Closing a tab still prompts for confirmation, and `Ctrl+W` closes the current tab.
+
+### Fixed
+- Windows `Ctrl+V` in provider setup no longer pastes API keys twice when the terminal also delivers the pasted text. `Shift+Insert` and right-click clipboard paste remain available.
+- Provider setup now saves the provider-qualified model selection, so the first prompt uses the configured provider without reopening the model picker and the status bar can show the provider's display name immediately.
+- Authentication errors now explain that the provider rejected the API key and advise checking the key and base URL; a public model listing does not validate credentials.
+
 ## [0.53.0]
 
 ### Added

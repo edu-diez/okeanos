@@ -367,7 +367,9 @@ pub enum ModelError {
     RateLimited { retry_after_sec: u64 },
     #[error("context length exceeded: {0}")]
     ContextLengthExceeded(String),
-    #[error("authentication failed")]
+    #[error(
+        "authentication failed: the provider rejected the API key; verify the key and base URL in your provider configuration (a public model list does not validate credentials)"
+    )]
     AuthFailed,
     #[error("model not found: {0}")]
     ModelNotFound(String),

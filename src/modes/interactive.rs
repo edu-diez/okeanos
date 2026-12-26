@@ -588,6 +588,8 @@ mod tests {
                 .unwrap();
         apply_saved_provider(&cli, &config, &mut loop_, &mut model_tools).unwrap();
 
+        assert!(!loop_.model().is_mock());
+        assert!(!loop_.model().is_unavailable());
         let Event::Status(status) = events.try_recv().unwrap() else {
             panic!("provider reload must emit updated status before any prompt");
         };
