@@ -592,7 +592,7 @@ impl TerminalApp {
     }
 
     /// Handle a config save event: mark provider configured and update UI.
-    pub fn on_config_saved(&mut self, _saved: &crate::events::ConfigSaved) {
+    pub fn on_config_saved(&mut self, saved: &crate::events::ConfigSaved) {
         self.provider_configured = true;
         self.header.set_connected(true);
         self.provider_reload_requested = true;
@@ -601,6 +601,9 @@ impl TerminalApp {
         if let Some(sources) = &self.model_sources {
             self.status_bar.set_model_sources(sources());
         }
+        // Update the status bar model immediately so it doesn't keep showing
+        // "mock-model" while waiting for the provider reload to round-trip.
+        self.set_current_model(&saved.model);
         self.input_composer
             .set_placeholder("Type your prompt…".to_string());
     }
@@ -1193,7 +1196,8 @@ impl TerminalApp {
     /// Handle a mouse event. Routing mirrors `handle_key`: overlays capture input first;
     /// otherwise the wheel scrolls the conversation.
     pub async fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) {
-        if self.tab_dialog.is_some() {
+        if let Some(dialog) = &mut self.tab_dialog {
+            dialog.handle_mouse(mouse);
             return;
         }
         if mouse.row == 1

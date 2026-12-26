@@ -2,13 +2,14 @@
 
 use crate::ui::components::overlay::{self, Tone};
 use crate::ui::theme::{SemanticRole, Theme};
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, MouseButton};
 use ratatui::{
     buffer::Buffer,
     layout::Rect,
     text::{Line, Span},
     widgets::{Paragraph, Widget},
 };
+use std::cell::Cell;
 
 pub struct TabDialog {
     pub title: String,
@@ -17,6 +18,9 @@ pub struct TabDialog {
     pub selected: usize,
     pub result: Option<Option<usize>>,
     scroll: u16,
+    inner_y: Cell<u16>,
+    inner_height: Cell<u16>,
+    message_height: Cell<u16>,
 }
 
 impl TabDialog {
@@ -28,6 +32,9 @@ impl TabDialog {
             selected: 0,
             result: None,
             scroll: 0,
+            inner_y: Cell::new(0),
+            inner_height: Cell::new(0),
+            message_height: Cell::new(0),
         }
     }
 
@@ -42,6 +49,34 @@ impl TabDialog {
             KeyCode::PageUp => self.scroll = self.scroll.saturating_sub(5),
             KeyCode::PageDown => self.scroll = self.scroll.saturating_add(5),
             _ => {}
+        }
+    }
+
+    /// Handle a mouse event. Left click on an option selects it; wheel scrolls.
+    pub fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) -> bool {
+        use crossterm::event::MouseEventKind;
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                let option_height = (self.options.len() as u16).min(self.inner_height.get());
+                let options_y = self.inner_y.get() + self.message_height.get();
+                if mouse.row >= options_y && mouse.row < options_y + option_height {
+                    let idx = (mouse.row - options_y) as usize;
+                    if idx < self.options.len() {
+                        self.selected = idx;
+                        self.result = Some(Some(idx));
+                    }
+                }
+                true
+            }
+            MouseEventKind::ScrollUp => {
+                self.scroll = self.scroll.saturating_sub(1);
+                true
+            }
+            MouseEventKind::ScrollDown => {
+                self.scroll = self.scroll.saturating_add(1);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -86,6 +121,11 @@ impl TabDialog {
             })
             .collect();
         Paragraph::new(options).render(options_area, buf);
+
+        // Remember hit areas for mouse clicks.
+        self.inner_y.set(inner.y);
+        self.inner_height.set(inner.height);
+        self.message_height.set(message_height);
     }
 }
 
@@ -143,7 +183,7 @@ pub fn render_strip(
             format!("{text:<pad$}", pad = width.saturating_sub(2)),
             style,
         ));
-        spans.push(Span::styled(" ×", theme.style(SemanticRole::CanvasFg)));
+        spans.push(Span::styled(" ×", style));
     }
     spans.push(Span::styled(" + ", theme.style(SemanticRole::Accent)));
     Line::from(spans).render(area, buf);

@@ -235,11 +235,45 @@ impl ConfigModal {
                     self.model_highlight = Some(offset + (mouse.row - top) as usize);
                     self.accept_highlighted_model();
                     self.next_step();
+                } else if in_x && mouse.row == inner.y + 4 {
+                    // Click on the model text field to position the cursor.
+                    self.cursor = self.cursor_position_at(mouse.column, inner);
                 }
+            }
+            // Click on a text field to position the cursor.
+            (ConfigStep::BaseUrl | ConfigStep::ApiKey | ConfigStep::Socks5Proxy | ConfigStep::ProviderLabel, MouseEventKind::Down(MouseButton::Left))
+                if in_x && mouse.row == inner.y + 4 =>
+            {
+                self.cursor = self.cursor_position_at(mouse.column, inner);
+            }
+            // Click on a text field to position the cursor.
+            (ConfigStep::BaseUrl | ConfigStep::ApiKey | ConfigStep::Socks5Proxy | ConfigStep::ProviderLabel, MouseEventKind::Down(MouseButton::Left))
+                if in_x && mouse.row == inner.y + 4 =>
+            {
+                self.cursor = self.cursor_position_at(mouse.column, inner);
             }
             _ => {}
         }
         true
+    }
+
+    /// Map a mouse column to a text-field cursor position within the rendered field.
+    fn cursor_position_at(&self, column: u16, inner: RRect) -> usize {
+        let field_x = inner.x + 2; // "> " prefix
+        if column < field_x {
+            return 0;
+        }
+        let offset = (column - field_x) as usize;
+        // Approximate: each visible char is one column. Clamp to the current field text.
+        let text = match self.step {
+            ConfigStep::BaseUrl => &self.form.base_url,
+            ConfigStep::ApiKey => &self.form.api_key,
+            ConfigStep::Socks5Proxy => &self.form.socks5_proxy,
+            ConfigStep::ProviderLabel => &self.form.provider_label,
+            ConfigStep::Model => &self.form.model,
+            _ => "",
+        };
+        offset.min(text.len())
     }
 
     pub fn new(theme: Arc<Theme>) -> Self {

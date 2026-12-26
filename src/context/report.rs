@@ -180,62 +180,76 @@ impl ContextBreakdown {
 
 impl fmt::Display for ContextBreakdown {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let compact = |tokens: usize| -> String {
+            if tokens >= 1_000_000 {
+                format!("{:.1}M", tokens as f64 / 1_000_000.0)
+            } else if tokens >= 1_000 {
+                format!("{:.1}K", tokens as f64 / 1_000.0)
+            } else {
+                tokens.to_string()
+            }
+        };
+
         writeln!(
             f,
-            "Context estimate (tokens; estimates; cap {}): {} ({:.1}%)",
-            self.context_cap_tokens, self.total_tokens, self.total_percent_of_cap
+            "Context estimate: {}/{} ({:.1}%)",
+            compact(self.total_tokens),
+            compact(self.context_cap_tokens),
+            self.total_percent_of_cap
         )?;
         writeln!(
             f,
-            "  System prompt (listed sections are included): {} ({:.1}%)",
-            self.system_prompt.tokens, self.system_prompt.percent_of_cap
+            "  System prompt: {} ({:.1}%)",
+            compact(self.system_prompt.tokens),
+            self.system_prompt.percent_of_cap
         )?;
-        for file in &self.project_instructions {
+        if !self.project_instructions.is_empty() {
+            let instr_tokens: usize = self.project_instructions.iter().map(|i| i.tokens).sum();
+            let instr_percent: f64 = self.project_instructions.iter().map(|i| i.percent_of_cap).sum();
             writeln!(
                 f,
-                "    Instruction {}: {} ({:.1}%){}",
-                file.path,
-                file.tokens,
-                file.percent_of_cap,
-                if file.omitted_bytes > 0 {
-                    format!("; {} bytes omitted", file.omitted_bytes)
-                } else {
-                    String::new()
-                }
+                "  Project instructions ({} file{}): {} ({:.1}%)",
+                self.project_instructions.len(),
+                if self.project_instructions.len() == 1 { "" } else { "s" },
+                compact(instr_tokens),
+                instr_percent
             )?;
         }
         writeln!(
             f,
-            "    Memory index: {} ({:.1}%)",
-            self.memory_index.tokens, self.memory_index.percent_of_cap
+            "  Memory index: {} ({:.1}%)",
+            compact(self.memory_index.tokens),
+            self.memory_index.percent_of_cap
         )?;
         writeln!(
             f,
-            "    Skills index: {} ({:.1}%)",
-            self.skills_index.tokens, self.skills_index.percent_of_cap
+            "  Skills index: {} ({:.1}%)",
+            compact(self.skills_index.tokens),
+            self.skills_index.percent_of_cap
         )?;
         writeln!(
             f,
             "  Tool schemas{}: {} ({:.1}%)",
-            if self.tool_schemas_native {
-                ""
-            } else {
-                " (text descriptions are in the system prompt)"
-            },
-            self.tool_schemas.tokens,
+            if self.tool_schemas_native { "" } else { " (text)" },
+            compact(self.tool_schemas.tokens),
             self.tool_schemas.percent_of_cap
         )?;
-        for tool in &self.tools {
+        if !self.tools.is_empty() {
+            let tool_tokens: usize = self.tools.iter().map(|t| t.tokens).sum();
+            let tool_percent: f64 = self.tools.iter().map(|t| t.percent_of_cap).sum();
             writeln!(
                 f,
-                "    {}: {} ({:.1}%)",
-                tool.name, tool.tokens, tool.percent_of_cap
+                "  Tools ({}): {} ({:.1}%)",
+                self.tools.len(),
+                compact(tool_tokens),
+                tool_percent
             )?;
         }
         write!(
             f,
             "  Conversation history: {} ({:.1}%)",
-            self.conversation_history.tokens, self.conversation_history.percent_of_cap
+            compact(self.conversation_history.tokens),
+            self.conversation_history.percent_of_cap
         )
     }
 }
