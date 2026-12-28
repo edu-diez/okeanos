@@ -10,6 +10,7 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 - **Close tabs with the mouse**: Each tab in the wide tab strip now shows a `×` close button, and middle-clicking any tab closes it. Closing a tab still prompts for confirmation, and `Ctrl+W` closes the current tab.
 
 ### Changed
+- The context breakdown popup now shows one tool-schema total, detailed per-tool and instruction estimates, and clearer context usage without the unrelated model tier.
 - The configured-provider view now uses friendly provider names instead of TOML section headers and wraps the selected provider's base URL so it can be read in full.
 
 ### Fixed
