@@ -4,7 +4,11 @@
 //! Step 1: Provider kind → Step 2: Base URL → Step 3: API key → optional SOCKS5 proxy →
 //! Step 5: Model → Step 6: Confirm & write. Writes the user config on save.
 
-use super::overlay::{self, Tone};
+use super::{
+    ellipsize,
+    overlay::{self, Tone},
+    wrap_line,
+};
 use crate::events::ConfigModalAction;
 use crate::ui::theme::{SemanticRole, Theme};
 use ratatui::{
@@ -1225,7 +1229,28 @@ impl ConfigModal {
             )]));
         } else {
             let width = self.inner_area.get().width as usize;
-            let rows = self.inner_area.get().height.saturating_sub(7).max(1) as usize;
+            let provider = &self.configured_providers[self.provider_highlight];
+            let details = wrap_line(
+                Line::from(vec![
+                    Span::styled(
+                        "Base URL: ",
+                        self.theme
+                            .style(SemanticRole::CanvasFg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        provider.base_url.clone(),
+                        self.theme.style(SemanticRole::CanvasMuted),
+                    ),
+                ]),
+                width,
+                1,
+                "Base URL: ".len(),
+            );
+            let fixed_rows = details.len() + 8 + usize::from(self.error.is_some());
+            let rows = (self.inner_area.get().height as usize)
+                .saturating_sub(fixed_rows)
+                .max(1);
             let offset = self
                 .provider_highlight
                 .saturating_sub(rows.saturating_sub(1));
@@ -1240,33 +1265,32 @@ impl ConfigModal {
                 .take(rows)
             {
                 let selected = idx == self.provider_highlight;
-                let key_label = format!("[providers.{}]", provider.name);
+                let name = provider
+                    .label
+                    .as_deref()
+                    .filter(|label| !label.trim().is_empty())
+                    .map(str::trim)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| provider_kind_label(&provider.kind));
                 let api_key_hint = if provider.has_api_key {
                     "key set"
                 } else {
                     "no key"
                 };
-                let label_hint = provider
-                    .label
-                    .as_deref()
-                    .map(|l| format!(" — \"{}\"", l))
-                    .unwrap_or_default();
+                let suffix = format!("  · {api_key_hint}");
+                let name = ellipsize(&name, width.saturating_sub(suffix.len() + 1).max(1));
                 lines.push(overlay::selected_row(
                     vec![
-                        Span::styled(key_label, self.theme.style(SemanticRole::CanvasFg)),
-                        Span::styled(
-                            format!(
-                                "  {}  {}  {}{}",
-                                provider.kind, api_key_hint, provider.base_url, label_hint
-                            ),
-                            self.theme.style(SemanticRole::CanvasMuted),
-                        ),
+                        Span::styled(name, self.theme.style(SemanticRole::CanvasFg)),
+                        Span::styled(suffix, self.theme.style(SemanticRole::CanvasMuted)),
                     ],
                     width,
                     selected,
                     &self.theme,
                 ));
             }
+            lines.push(Line::from(""));
+            lines.extend(details);
         }
         lines.push(Line::from(""));
         lines.push(Line::from(vec![Span::styled(
@@ -1899,6 +1923,16 @@ impl Default for ConfigModal {
     }
 }
 
+fn provider_kind_label(kind: &str) -> String {
+    match kind {
+        "openai-compatible" => "OpenAI-compatible".into(),
+        "anthropic" => "Anthropic".into(),
+        "openai" => "OpenAI".into(),
+        "google" => "Google Gemini".into(),
+        other => format!("{other} provider"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1908,7 +1942,7 @@ mod tests {
         ConfiguredProviderInfo {
             name: name.into(),
             kind: "openai-compatible".into(),
-            base_url: "https://example.invalid".into(),
+            base_url: "https://provider.example.invalid/v1/models/a-very-long-custom-endpoint-that-is-too-wide-to-display-on-one-line/with-more-path-segments".into(),
             has_api_key: true,
             label: None,
         }
@@ -1934,7 +1968,36 @@ mod tests {
             let area = RRect::new(0, 0, width, height);
             let mut buffer = Buffer::empty(area);
             modal.render(area, &mut buffer);
-            assert!(buffer_text(&buffer).contains("[providers.p19]"));
+            let text = buffer_text(&buffer);
+            assert!(text.contains("OpenAI-compatible"));
+            assert!(text.contains("Base URL:"));
+            assert!(!text.contains("[providers.p19]"));
+            let mut displayed_url = String::new();
+            let mut collecting_url = false;
+            for line in text.lines() {
+                let Some((_, body)) = line.split_once('│') else {
+                    continue;
+                };
+                let Some((body, _)) = body.rsplit_once('│') else {
+                    continue;
+                };
+                let body = if collecting_url {
+                    body
+                } else if let Some((_, url)) = body.split_once("Base URL: ") {
+                    collecting_url = true;
+                    url
+                } else {
+                    continue;
+                };
+                if body.trim().is_empty() {
+                    break;
+                }
+                displayed_url.extend(body.chars().filter(|ch| !ch.is_whitespace()));
+            }
+            assert_eq!(
+                displayed_url,
+                "https://provider.example.invalid/v1/models/a-very-long-custom-endpoint-that-is-too-wide-to-display-on-one-line/with-more-path-segments"
+            );
             let (top, offset, shown) = modal.provider_list_hit.get();
             assert!(shown > 0);
             let x = modal.inner_area.get().x;

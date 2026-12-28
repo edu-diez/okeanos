@@ -9,6 +9,9 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 ### Added
 - **Close tabs with the mouse**: Each tab in the wide tab strip now shows a `×` close button, and middle-clicking any tab closes it. Closing a tab still prompts for confirmation, and `Ctrl+W` closes the current tab.
 
+### Changed
+- The configured-provider view now uses friendly provider names instead of TOML section headers and wraps the selected provider's base URL so it can be read in full.
+
 ### Fixed
 - `okeanos init` and the quick-start config now use named providers and provider-qualified model IDs; legacy `[provider]` files fail with migration guidance instead of silently selecting a mock model.
 - Persisted model switches clear the previous model's reasoning, capabilities and limits, preserve per-model overrides and secrets, and report save failures.
