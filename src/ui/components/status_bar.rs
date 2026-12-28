@@ -46,6 +46,7 @@ pub struct StatusBar {
     mcp_scroll: usize,
     context_lines: Vec<String>,
     context_scroll: usize,
+    context_total_rows: usize,
     mcp_panel: RRect,
     mcp_visible_rows: usize,
     context_panel: RRect,
@@ -74,6 +75,7 @@ impl StatusBar {
             mcp_scroll: 0,
             context_lines: Vec::new(),
             context_scroll: 0,
+            context_total_rows: 0,
             mcp_panel: RRect::default(),
             mcp_visible_rows: 0,
             context_panel: RRect::default(),
@@ -247,7 +249,7 @@ impl StatusBar {
             ]);
         }
         let mut retry_end = tail.len();
-        tail.extend(self.mcp_spans(status, self.width >= NARROW, SEP));
+        tail.extend(self.mcp_spans(status, SEP));
         if let Some(permission) = self.permission_span() {
             tail.extend([Span::raw(SEP), permission]);
         }
@@ -265,7 +267,14 @@ impl StatusBar {
             .model_display
             .as_ref()
             .filter(|(id, _)| id == &status.model)
-            .map_or(status.model.as_str(), |(_, name)| name.as_str());
+            .map_or_else(
+                || {
+                    self.current_model
+                        .as_deref()
+                        .unwrap_or(status.model.as_str())
+                },
+                |(_, name)| name.as_str(),
+            );
         let mut reasoning = status
             .reasoning
             .as_ref()
@@ -326,12 +335,7 @@ impl StatusBar {
     }
 
     /// MCP availability chip (empty when no MCP servers); glyph + count so it never relies on color alone.
-    fn mcp_spans(
-        &self,
-        status: &Status,
-        with_tools: bool,
-        sep: &'static str,
-    ) -> Vec<Span<'static>> {
+    fn mcp_spans(&self, status: &Status, sep: &'static str) -> Vec<Span<'static>> {
         let Some(m) = status.mcp.as_ref().filter(|m| m.servers > 0) else {
             return Vec::new();
         };
@@ -342,11 +346,7 @@ impl StatusBar {
         } else {
             ("⚠", SemanticRole::Warn)
         };
-        let text = if with_tools {
-            format!("{glyph} {}/{} ({} tools)", m.active, m.servers, m.tools)
-        } else {
-            format!("{glyph}{}/{}", m.active, m.servers)
-        };
+        let text = format!("{glyph} {}/{}", m.active, m.servers);
         vec![
             Span::raw(sep),
             Span::styled("mcp: ", self.theme.style(SemanticRole::CanvasMuted)),
@@ -370,17 +370,101 @@ impl StatusBar {
         self.mcp_open = false;
         self.context_lines = breakdown.map_or_else(
             || vec!["Context breakdown is not available yet.".to_string()],
-            |report| report.to_string().lines().map(str::to_owned).collect(),
+            |report| Self::context_breakdown_lines(&report),
         );
-        if let Some(status) = self.status.as_ref()
-            && let (Some(tier), Some(source)) = (status.tier, status.tier_source)
-        {
-            self.context_lines
-                .insert(0, format!("Effective model tier: {tier} ({source})"));
-            self.context_lines.insert(1, String::new());
-        }
+        self.context_total_rows = self.context_lines.len();
         self.context_open = true;
         self.context_scroll = 0;
+    }
+
+    fn context_breakdown_lines(report: &ContextBreakdown) -> Vec<String> {
+        let share = |tokens: usize, percent: f64| {
+            format!("~{} tokens ({percent:.1}%)", Self::compact_tokens(tokens))
+        };
+        let mut lines = vec![
+            format!(
+                "Next request: ~{} / {} tokens ({:.1}% of context)",
+                Self::compact_tokens(report.total_tokens),
+                Self::compact_tokens(report.context_cap_tokens),
+                report.total_percent_of_cap
+            ),
+            String::new(),
+            format!(
+                "System prompt: {}",
+                share(
+                    report.system_prompt.tokens,
+                    report.system_prompt.percent_of_cap
+                )
+            ),
+            format!(
+                "Conversation history: {}",
+                share(
+                    report.conversation_history.tokens,
+                    report.conversation_history.percent_of_cap
+                )
+            ),
+            format!(
+                "Tool schemas ({} tools): {}",
+                report.tools.len(),
+                share(
+                    report.tool_schemas.tokens,
+                    report.tool_schemas.percent_of_cap
+                )
+            ),
+        ];
+        if !report.tool_schemas_native {
+            lines.push("  Text-tool estimate; included in system prompt.".into());
+        }
+        lines.extend([
+            String::new(),
+            "System prompt details (included above):".into(),
+        ]);
+        if report.project_instructions.is_empty() {
+            lines.push("  Project instructions: none".into());
+        } else {
+            lines.push("  Project instructions:".into());
+            for instruction in &report.project_instructions {
+                let omitted = if instruction.omitted_bytes > 0 {
+                    format!("; {} bytes omitted", instruction.omitted_bytes)
+                } else {
+                    String::new()
+                };
+                lines.push(format!(
+                    "    {}: {}{omitted}",
+                    instruction.path,
+                    share(instruction.tokens, instruction.percent_of_cap)
+                ));
+            }
+        }
+        lines.push(format!(
+            "  Memory index: {}",
+            share(
+                report.memory_index.tokens,
+                report.memory_index.percent_of_cap
+            )
+        ));
+        lines.push(format!(
+            "  Skills index: {}",
+            share(
+                report.skills_index.tokens,
+                report.skills_index.percent_of_cap
+            )
+        ));
+        if !report.tools.is_empty() {
+            lines.extend([String::new(), "Tool schema details:".into()]);
+            for tool in &report.tools {
+                lines.push(format!(
+                    "  {}: {}",
+                    tool.name,
+                    share(tool.tokens, tool.percent_of_cap)
+                ));
+            }
+        }
+        lines.extend([
+            String::new(),
+            "Percentages are of the context limit; estimates may not add up.".into(),
+        ]);
+        lines
     }
 
     pub fn show_mcp(&mut self) {
@@ -448,8 +532,7 @@ impl StatusBar {
     fn scroll_popup(&mut self, rows: usize) {
         if self.context_open {
             self.context_scroll = self.context_scroll.saturating_add(rows).min(
-                self.context_lines
-                    .len()
+                self.context_total_rows
                     .saturating_sub(self.context_visible_rows.max(1)),
             );
         } else {
@@ -522,7 +605,7 @@ impl StatusBar {
         if !self.mcp_open {
             return;
         }
-        let width = area.width.saturating_sub(2).min(64);
+        let width = area.width.saturating_sub(2).min(48);
         let height =
             (self.mcp_servers().len().clamp(1, 10) as u16 + 4).min(area.height.saturating_sub(1));
         let panel = RRect::new(
@@ -596,8 +679,31 @@ impl StatusBar {
             return;
         }
         let width = area.width.saturating_sub(2).min(76);
-        let height =
-            (self.context_lines.len().clamp(1, 12) as u16 + 4).min(area.height.saturating_sub(1));
+        let content_width = width.saturating_sub(overlay::chrome_width(&self.theme)) as usize;
+        let lines: Vec<Line> = self
+            .context_lines
+            .iter()
+            .flat_map(|line| {
+                let text: String = line
+                    .chars()
+                    .map(|ch| if ch.is_control() { '·' } else { ch })
+                    .collect();
+                let indent = text.len() - text.trim_start_matches(' ').len();
+                let style = if text.starts_with("Next request:") {
+                    self.theme.style(SemanticRole::Tool)
+                } else {
+                    self.theme.style(SemanticRole::CanvasFg)
+                };
+                super::wrap_line(
+                    Line::from(Span::styled(text, style)),
+                    content_width,
+                    0,
+                    indent,
+                )
+            })
+            .collect();
+        self.context_total_rows = lines.len();
+        let height = (lines.len().clamp(1, 12) as u16 + 4).min(area.height.saturating_sub(1));
         let panel = RRect::new(
             self.context_hit
                 .x
@@ -613,7 +719,7 @@ impl StatusBar {
         let hint = format!(
             "{}/{} · ↑/↓ scroll · Esc close",
             self.context_scroll + 1,
-            self.context_lines.len()
+            self.context_total_rows
         );
         let inner = overlay::modal_frame(
             buf,
@@ -623,22 +729,10 @@ impl StatusBar {
             Tone::Normal,
             &self.theme,
         );
-        let lines = self
-            .context_lines
-            .iter()
+        let lines = lines
+            .into_iter()
             .skip(self.context_scroll)
             .take(self.context_visible_rows)
-            .map(|line| {
-                let style = if line.trim_start().starts_with("Context estimate") {
-                    self.theme.style(SemanticRole::Tool)
-                } else {
-                    self.theme.style(SemanticRole::CanvasFg)
-                };
-                Line::from(Span::styled(
-                    Self::ellipsize(line, inner.width as usize),
-                    style,
-                ))
-            })
             .collect::<Vec<_>>();
         Paragraph::new(lines).render(inner, buf);
     }
@@ -794,7 +888,7 @@ mod tests {
     }
 
     #[test]
-    fn context_popup_identifies_the_tier_source() {
+    fn context_popup_does_not_show_tier_when_data_is_unavailable() {
         let mut bar = StatusBar::default();
         let mut s = status();
         s.tier = Some(crate::model::ModelTier::Mid);
@@ -802,10 +896,9 @@ mod tests {
         bar.update(s);
         bar.show_context(None);
         assert_eq!(
-            bar.context_lines[0],
-            "Effective model tier: mid (learned model profile)"
+            bar.context_lines,
+            ["Context breakdown is not available yet."]
         );
-        assert!(bar.context_lines[2].contains("not available"));
     }
 
     #[test]
@@ -835,8 +928,10 @@ mod tests {
             ..Default::default()
         };
         let config = Config {
-            provider: Some(section(&urls[0])),
-            providers: std::collections::HashMap::from([("second".into(), section(&urls[1]))]),
+            providers: std::collections::HashMap::from([
+                ("default".into(), section(&urls[0])),
+                ("second".into(), section(&urls[1])),
+            ]),
             ..Default::default()
         };
         let mut bar = StatusBar::default();
@@ -845,7 +940,7 @@ mod tests {
         let mut s = status();
         s.model = "opaque-id".into();
         bar.update(s.clone());
-        assert!(text(&bar.build_line(&s)).starts_with(" opaque-id "));
+        assert!(text(&bar.build_line(&s)).starts_with(" second/opaque-id "));
         for (url, name) in urls.iter().zip(["Wrong Provider", "Friendly Model"]) {
             write_cached_listing(
                 url,
@@ -867,7 +962,7 @@ mod tests {
             assert!(!rendered.contains("Wrong Provider"));
         }
         assert_eq!(bar.status.as_ref().unwrap().model, "opaque-id");
-        bar.set_current_model("opaque-id");
+        bar.set_current_model("default/opaque-id");
         bar.update(s.clone());
         assert!(text(&bar.build_line(&s)).starts_with(" Wrong Provider "));
         s.model = "unknown".into();
@@ -897,10 +992,10 @@ mod tests {
     fn test_mcp_chip() {
         let bar = StatusBar::default();
         let mut s = status();
-        assert!(bar.mcp_spans(&s, true, " ").is_empty());
+        assert!(bar.mcp_spans(&s, " ").is_empty());
 
-        let chip = |s: &Status, tools| {
-            bar.mcp_spans(s, tools, " ")
+        let chip = |s: &Status| {
+            bar.mcp_spans(s, " ")
                 .iter()
                 .map(|s| s.content.to_string())
                 .collect::<String>()
@@ -912,12 +1007,11 @@ mod tests {
             enabled_servers: Vec::new(),
         };
         s.mcp = Some(summary(2));
-        assert_eq!(chip(&s, true), " mcp: ✓ 2/2 (14 tools)");
-        assert_eq!(chip(&s, false), " mcp: ✓2/2");
+        assert_eq!(chip(&s), " mcp: ✓ 2/2");
         s.mcp = Some(summary(1));
-        assert!(chip(&s, false).contains("⚠1/2"));
+        assert!(chip(&s).contains("⚠ 1/2"));
         s.mcp = Some(summary(0));
-        assert!(chip(&s, false).contains("✗0/2"));
+        assert!(chip(&s).contains("✗ 0/2"));
     }
 
     fn with_servers(count: usize) -> Status {
@@ -956,7 +1050,7 @@ mod tests {
         crowded.retries = 2;
         let line = bar.build_line(&crowded);
         assert!(line.width() <= 80, "{}", text(&line));
-        assert!(text(&line).contains("mcp: "));
+        assert!(text(&line).contains("⚠"));
         assert!(text(&line).ends_with("permissions: yolo"));
     }
 
@@ -1055,8 +1149,8 @@ mod tests {
                 percent_of_cap: 2.0,
             },
             tool_schemas: crate::context::TokenShare {
-                tokens: 3_000,
-                percent_of_cap: 3.0,
+                tokens: 2_000,
+                percent_of_cap: 2.0,
             },
             tool_schemas_native: true,
             tools: (0..20)
@@ -1066,7 +1160,12 @@ mod tests {
                     percent_of_cap: 0.1,
                 })
                 .collect(),
-            project_instructions: Vec::new(),
+            project_instructions: vec![crate::context::InstructionEstimate {
+                path: "project/long-instruction-file/AGENTS.md".into(),
+                tokens: 200,
+                percent_of_cap: 0.2,
+                omitted_bytes: 8,
+            }],
             memory_index: crate::context::TokenShare {
                 tokens: 0,
                 percent_of_cap: 0.0,
@@ -1082,8 +1181,11 @@ mod tests {
         };
         let snapshot = Arc::new(std::sync::RwLock::new(report));
         let mut bar = StatusBar::default();
-        bar.set_context_snapshot(snapshot);
-        bar.update(status());
+        bar.set_context_snapshot(snapshot.clone());
+        let mut current_status = status();
+        current_status.tier = Some(crate::model::ModelTier::Mid);
+        current_status.tier_source = Some(crate::events::ModelTierSource::LearnedProfile);
+        bar.update(current_status);
         let area = RRect::new(0, 0, 80, 24);
         let mut buf = Buffer::empty(area);
         bar.render(RRect::new(0, 23, 80, 1), &mut buf);
@@ -1094,17 +1196,84 @@ mod tests {
         bar.render_context_popup(area, &mut buf);
         let shown: String = buf.content().iter().map(|cell| cell.symbol()).collect();
         assert!(shown.contains("Context breakdown"));
-        assert!(shown.contains("Context estimate"));
+        assert!(shown.contains("Next request:"));
         assert!(shown.contains("System prompt"));
-        assert!(shown.contains("tool-0"));
+        assert!(shown.contains("Tool schemas (20 tools)"));
+        assert!(!shown.contains("Effective model tier"));
+        assert!(
+            bar.context_lines
+                .iter()
+                .any(|line| line.contains("8 bytes omitted"))
+        );
+        assert!(
+            bar.context_lines
+                .iter()
+                .any(|line| line.contains("included above"))
+        );
+        assert!(
+            !bar.context_lines
+                .iter()
+                .any(|line| line.trim_start().starts_with("Tools ("))
+        );
 
         assert!(bar.handle_mcp_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE)));
         bar.render_context_popup(area, &mut buf);
         let shown: String = buf.content().iter().map(|cell| cell.symbol()).collect();
         assert!(shown.contains("tool-19"));
-        assert!(!shown.contains("tool-0"));
+        assert!(shown.contains("estimates may not add up"));
         assert!(bar.handle_mcp_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)));
         assert!(!bar.is_context_open());
+
+        let mut text_report = snapshot.read().unwrap().clone();
+        text_report.tool_schemas_native = false;
+        bar.show_context(Some(text_report.clone()));
+        assert!(
+            bar.context_lines
+                .iter()
+                .any(|line| line == "  Text-tool estimate; included in system prompt.")
+        );
+        assert!(
+            bar.context_lines
+                .iter()
+                .any(|line| line == "Tool schema details:")
+        );
+        text_report.tools.clear();
+        text_report.tool_schemas.tokens = 0;
+        text_report.tool_schemas.percent_of_cap = 0.0;
+        bar.show_context(Some(text_report));
+        assert!(
+            bar.context_lines
+                .iter()
+                .any(|line| line == "  Text-tool estimate; included in system prompt.")
+        );
+        assert!(
+            bar.context_lines
+                .iter()
+                .any(|line| line.starts_with("Tool schemas (0 tools):"))
+        );
+        assert!(
+            !bar.context_lines
+                .iter()
+                .any(|line| line == "Tool schema details:")
+        );
+        let narrow = RRect::new(0, 0, 40, 24);
+        let mut narrow_buf = Buffer::empty(narrow);
+        bar.render_context_popup(narrow, &mut narrow_buf);
+        assert!(bar.context_total_rows > bar.context_lines.len());
+        let mut rendered = String::new();
+        for _ in 0..bar.context_total_rows {
+            bar.render_context_popup(narrow, &mut narrow_buf);
+            rendered.push_str(&crate::ui::components::test_util::buffer_text(&narrow_buf));
+            bar.handle_mcp_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        assert!(rendered.contains("AGENTS.md"));
+        assert!(rendered.contains("8 bytes omitted"));
+        bar.handle_mcp_key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        bar.render_context_popup(narrow, &mut narrow_buf);
+        assert_eq!(
+            bar.context_scroll + bar.context_visible_rows,
+            bar.context_total_rows
+        );
     }
 
     #[test]

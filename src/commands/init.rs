@@ -60,9 +60,9 @@ pub(crate) fn default_config_content() -> String {
 
 # Model configuration
 [model]
-# Model name (e.g., "gpt-4o", "gpt-4o-mini", "claude-3-5-sonnet", "gemini-1.5-pro")
+# Model name: "<configured-provider>/<provider-local-model-id>"
 # For local/self-hosted models, you must also provide [model.capabilities]
-name = "gpt-4o-mini"
+name = "openrouter/openai/gpt-4o-mini"
 # Tier: "small" or "frontier" (affects prompt size, tool selection, generation params)
 tier = "frontier"
 # Optional: max context window (tokens)
@@ -87,7 +87,7 @@ tier = "frontier"
 # tier = "frontier"
 
 # Provider configuration
-[provider]
+[providers.openrouter]
 # Provider kind: "openai-compatible" (OpenRouter, local vLLM), "anthropic", "openai", or "google"
 kind = "openai-compatible"
 # Base URL for the API (e.g., "https://openrouter.ai/api/v1", "https://api.anthropic.com", "https://api.openai.com", "https://generativelanguage.googleapis.com")
@@ -232,4 +232,24 @@ pub(crate) async fn cmd_config_validate(cli: &Cli) -> anyhow::Result<()> {
     // Print config with secrets redacted (Debug impl already redacts api_key)
     println!("{config:#?}");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_config_routes_to_its_declared_provider() {
+        let config: Config = toml::from_str(&default_config_content()).unwrap();
+        config.validate().unwrap();
+        let name = config.model.as_ref().unwrap().name.as_deref().unwrap();
+        let (prefix, local_id) = name.split_once('/').unwrap();
+        assert!(config.providers.contains_key(prefix));
+        assert_eq!(local_id, "openai/gpt-4o-mini");
+        let mut configured = config.clone();
+        configured.providers.get_mut(prefix).unwrap().api_key = Some("test-key".into());
+        let (spec, resolved_id) = okeanos::model::registry::resolve(&configured, name);
+        assert!(spec.is_some());
+        assert_eq!(resolved_id, local_id);
+    }
 }

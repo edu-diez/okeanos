@@ -699,8 +699,8 @@ mod tests {
         let config: Config = toml::from_str(
             r#"
 [model]
-name = "claude-sonnet-4"
-[provider]
+name = "default/claude-sonnet-4"
+[providers.default]
 kind = "openai-compatible"
 base_url = "https://gateway.test/v1"
 api_key = "test"

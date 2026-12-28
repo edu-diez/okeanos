@@ -58,12 +58,10 @@ pub(crate) async fn cmd_models(
                 anyhow::bail!("no provider configured for model '{}'", name);
             };
 
-            // Get the provider section for listing_fields (falling back to default `[provider]`
-            // when the slash prefix is part of the model ID, e.g. OpenRouter `anthropic/...`).
+            // Get the provider section for listing_fields.
             let provider_section = name
                 .split_once('/')
-                .and_then(|(prefix, _)| config.providers.get(prefix))
-                .or(config.provider.as_ref());
+                .and_then(|(prefix, _)| config.providers.get(prefix));
 
             if *refresh {
                 // Force refresh the listing

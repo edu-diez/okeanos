@@ -2,7 +2,7 @@
 
 Where okeanos is, how work is organized, and what is next. For the full release history see [CHANGELOG.md](../CHANGELOG.md); for requirements see [design/product-spec.md](design/product-spec.md).
 
-**Current version:** `0.53.0` (pre-1.0: any minor release may contain breaking changes).
+**Current version:** `0.54.0` (pre-1.0: any minor release may contain breaking changes).
 
 ## How we work
 
@@ -83,7 +83,7 @@ Where okeanos is, how work is organized, and what is next. For the full release 
 
 ## Next
 
-M58, concurrent TUI tabs with persistent worktree isolation, is implemented and awaiting release.
+M58, concurrent TUI tabs with persistent worktree isolation, shipped in `0.53.0`.
 
 ### Shipped: background `git fetch`
 

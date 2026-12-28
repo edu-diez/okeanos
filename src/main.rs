@@ -9,7 +9,7 @@ use prelude::*;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
-    let result = real_main().await;
+    let result = Box::pin(real_main()).await;
     okeanos::observability::shutdown();
     result
 }
@@ -88,8 +88,13 @@ async fn real_main() -> anyhow::Result<()> {
         }
         Some(Command::Run { prompt }) => run_with_prompt(&cli, prompt.clone()).await,
         None => {
-            // No subcommand provided, treat first positional as prompt
-            let prompt = std::env::args().nth(1);
+            // No subcommand provided, treat first positional as prompt.
+            // Skip args that look like flags (start with '-') so options like
+            // --resume are not leaked into the prompt text.
+            let prompt = std::env::args()
+                .nth(1)
+                .filter(|arg| !arg.starts_with('-'))
+                .map(|p| p.to_string());
             run_with_prompt(&cli, prompt).await
         }
     }

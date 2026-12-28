@@ -18,10 +18,14 @@ pub(crate) async fn cmd_doctor(cli: &Cli) -> anyhow::Result<()> {
                 if let Some(model) = &config.model {
                     println!("  └─ Model: {}", model.name.as_deref().unwrap_or("<unset>"));
                 }
-                if let Some(provider) = &config.provider {
+                if let Some((name, provider)) = config.providers.iter().next() {
                     println!(
-                        "  └─ Provider: {} ({})",
-                        provider.kind.as_deref().unwrap_or("<unset>"),
+                        "  └─ Provider: {name} ({kind})",
+                        name = name,
+                        kind = provider.kind.as_deref().unwrap_or("<unset>")
+                    );
+                    println!(
+                        "  └─ Base URL: {}",
                         provider.base_url.as_deref().unwrap_or("<unset>")
                     );
                     if provider.api_key.is_some() {
@@ -49,7 +53,7 @@ pub(crate) async fn cmd_doctor(cli: &Cli) -> anyhow::Result<()> {
 
     // Check API key validity (if configured)
     if let Ok(config) = &config_result
-        && let Some(provider) = &config.provider
+        && let Some((_, provider)) = config.providers.iter().next()
         && let Some(api_key) = &provider.api_key
         && !api_key.is_empty()
     {

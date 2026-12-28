@@ -127,6 +127,11 @@ pub mod file_load {
             merged = deep_merge(merged, value);
         }
 
+        if merged.get("provider").is_some() {
+            return Err(ConfigError::Validation {
+                message: "legacy [provider] configuration is no longer supported; rename it to [providers.default] and prefix model.name with 'default/' (for example, 'default/vendor/model')".into(),
+            });
+        }
         substitute_secrets(&mut merged, "")?;
 
         let toml_string = toml::to_string(&merged).map_err(|e| ConfigError::Validation {
@@ -254,9 +259,7 @@ pub fn is_known_model(name: &str) -> bool {
 pub struct Config {
     #[serde(default)]
     pub model: Option<ModelSection>,
-    #[serde(default)]
-    pub provider: Option<ProviderSection>,
-    /// Additional named providers, addressable as `model.name = "<name>/<model>"`.
+    /// Named providers, addressable as `model.name = "<name>/<model>"`.
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub providers: std::collections::HashMap<String, ProviderSection>,
     #[serde(default)]
@@ -311,10 +314,6 @@ impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Config")
             .field("model", &self.model)
-            .field(
-                "provider",
-                &self.provider.as_ref().map(RedactedProviderSection),
-            )
             .field(
                 "providers",
                 &self
@@ -1042,6 +1041,87 @@ impl Config {
         std::fs::rename(&tmp, path).map_err(|e| format!("cannot replace: {e}"))
     }
 
+    /// Persist `[model] name` to the user-level global config file so the last used model
+    /// is restored on next startup.
+    #[cfg(feature = "config-file")]
+    pub fn save_model_name(model_name: &str) -> Result<(), String> {
+        let path = crate::context::memory::user_config_dir()
+            .map(|d| d.join("config.toml"))
+            .ok_or("Cannot locate your home directory for the config file.")?;
+        Self::save_model_name_at(&path, model_name)
+    }
+
+    /// Raw TOML table edit of `path` to set `[model].name`.
+    #[cfg(feature = "config-file")]
+    pub fn save_model_name_at(path: &Path, model_name: &str) -> Result<(), String> {
+        let (mut root, existed) = match std::fs::read_to_string(path) {
+            Ok(text) => {
+                let table = text.parse::<toml::Table>().map_err(|e| {
+                    format!(
+                        "{} is not valid TOML ({e}); fix or remove it first",
+                        path.display()
+                    )
+                })?;
+                (table, true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (toml::Table::new(), false),
+            Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
+        };
+
+        let model_table = root
+            .entry("model".to_string())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new()));
+        if !model_table.is_table() {
+            *model_table = toml::Value::Table(toml::Table::new());
+        }
+        let model_table = model_table.as_table_mut().expect("ensured table");
+        if model_table.get("name").and_then(toml::Value::as_str) != Some(model_name) {
+            for key in [
+                "tier",
+                "max_context",
+                "max_output",
+                "temperature",
+                "capabilities",
+                "edit_format",
+                "reasoning",
+            ] {
+                model_table.remove(key);
+            }
+        }
+        model_table.insert(
+            "name".to_string(),
+            toml::Value::String(model_name.to_string()),
+        );
+
+        let mut out = String::new();
+        if !existed {
+            out.push_str(
+                "# okeanos configuration\n\
+                 # Secrets can also be written as {env:VAR} or {file:path}.\n\n",
+            );
+        }
+        out.push_str(&toml::to_string_pretty(&root).map_err(|e| e.to_string())?);
+
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("cannot create directory: {e}"))?;
+        }
+        if existed {
+            let backup = path.with_extension("toml.bak");
+            std::fs::copy(path, &backup).map_err(|e| format!("cannot back up: {e}"))?;
+        }
+
+        let tmp = path.with_extension("toml.tmp");
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        options
+            .open(&tmp)
+            .and_then(|mut f| f.write_all(out.as_bytes()))
+            .map_err(|e| format!("cannot write: {e}"))?;
+        std::fs::rename(&tmp, path).map_err(|e| format!("cannot replace: {e}"))
+    }
+
     /// Persist `[git] auto_fetch` to the user-level global config file without
     /// touching project config or unrelated tables.
     #[cfg(feature = "config-file")]
@@ -1284,17 +1364,8 @@ impl Config {
             }
         }
 
-        // Validate provider section
-        for (label, section) in self
-            .provider
-            .iter()
-            .map(|p| ("provider".to_string(), p))
-            .chain(
-                self.providers
-                    .iter()
-                    .map(|(k, p)| (format!("providers.{k}"), p)),
-            )
-        {
+        // Validate provider sections
+        for (label, section) in self.providers.iter().map(|(k, p)| (k.clone(), p)) {
             if let Some(proxy) = &section.socks5_proxy {
                 let url = reqwest::Url::parse(proxy).map_err(|error| ConfigError::Validation {
                     message: format!("{label}.socks5_proxy must be a valid SOCKS5 URL: {error}"),
@@ -1808,15 +1879,13 @@ impl Config {
     fn provider_section_for_model(&self, name: &str) -> Option<&ProviderSection> {
         name.split_once('/')
             .and_then(|(provider, _)| self.providers.get(provider))
-            .or(self.provider.as_ref())
     }
 
     /// Provider-specific request-body template for the selected model.
     pub fn reasoning_body_for_model(&self, name: &str) -> Option<serde_json::Value> {
         let section = name
             .split_once('/')
-            .and_then(|(provider, _)| self.providers.get(provider))
-            .or(self.provider.as_ref())?;
+            .and_then(|(provider, _)| self.providers.get(provider))?;
         section
             .reasoning_body
             .as_ref()
@@ -1952,8 +2021,7 @@ impl Config {
         let (_, model_id) = crate::model::registry::resolve(self, name);
         let provider_section = name
             .split_once('/')
-            .and_then(|(provider, _)| self.providers.get(provider))
-            .or(self.provider.as_ref());
+            .and_then(|(provider, _)| self.providers.get(provider));
         let reasoning_levels = self
             .model_override(name)
             .and_then(|(_, value)| value.reasoning_levels.clone())
@@ -2192,7 +2260,79 @@ thinking = true
         fn test_load_empty_config_valid() {
             let config = Config::load_from_raw(None, None).expect("empty config should load");
             assert!(config.model.is_none());
-            assert!(config.provider.is_none());
+            assert!(config.providers.is_empty());
+        }
+
+        #[test]
+        fn legacy_provider_config_fails_with_migration_guidance() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            std::fs::write(&path, "[provider]\nkind = \"openai-compatible\"\n").unwrap();
+            let error = Config::load_from_raw(Some(&path), None)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("legacy [provider]"));
+            assert!(error.contains("[providers.default]"));
+            assert!(error.contains("prefix model.name"));
+        }
+
+        #[test]
+        fn saving_changed_model_removes_old_settings_but_preserves_overrides_and_secrets() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            let original = r#"
+[model]
+name = "gateway/old"
+tier = "small"
+max_context = 8192
+max_output = 1024
+temperature = 0.2
+edit_format = "whole_file"
+reasoning = "high"
+skills_dir = "skills"
+[model.capabilities]
+max_context = 8192
+tool_calling = false
+[providers.gateway]
+api_key = "{env:TEST_KEY}"
+[models."gateway/new"]
+max_context = 64000
+tool_calling = true
+[ui]
+theme = "light"
+"#;
+            std::fs::write(&path, original).unwrap();
+            Config::save_model_name_at(&path, "gateway/old").unwrap();
+            let same: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+            assert_eq!(same["model"]["reasoning"].as_str(), Some("high"));
+            Config::save_model_name_at(&path, "gateway/new").unwrap();
+            let changed: toml::Table = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+            let model = changed["model"].as_table().unwrap();
+            assert_eq!(model["name"].as_str(), Some("gateway/new"));
+            assert_eq!(model["skills_dir"].as_str(), Some("skills"));
+            for key in [
+                "tier",
+                "max_context",
+                "max_output",
+                "temperature",
+                "edit_format",
+                "reasoning",
+                "capabilities",
+            ] {
+                assert!(
+                    !model.contains_key(key),
+                    "{key} must not carry to the new model"
+                );
+            }
+            assert_eq!(
+                changed["providers"]["gateway"]["api_key"].as_str(),
+                Some("{env:TEST_KEY}")
+            );
+            assert_eq!(
+                changed["models"]["gateway/new"]["max_context"].as_integer(),
+                Some(64000)
+            );
+            assert_eq!(changed["ui"]["theme"].as_str(), Some("light"));
         }
 
         #[test]
@@ -2214,7 +2354,7 @@ thinking = true
             write_file(
                 &global_path,
                 r#"
-[provider]
+[providers.global]
 kind = "openai-compatible"
 base_url = "https://global.example.com"
 api_key = "{env:OKEANOS_GLOBAL_KEY}"
@@ -2227,7 +2367,7 @@ max_iterations = 10
             write_file(
                 &project_path,
                 r#"
-[provider]
+[providers.global]
 base_url = "https://project.example.com"
 
 [context]
@@ -2245,17 +2385,26 @@ cap = 8192
 
             // project overrides global for base_url
             assert_eq!(
-                config.provider.as_ref().and_then(|p| p.base_url.as_deref()),
+                config
+                    .providers
+                    .get("global")
+                    .and_then(|p| p.base_url.as_deref()),
                 Some("https://project.example.com")
             );
             // global value preserved where project doesn't override
             assert_eq!(
-                config.provider.as_ref().and_then(|p| p.kind.as_deref()),
+                config
+                    .providers
+                    .get("global")
+                    .and_then(|p| p.kind.as_deref()),
                 Some("openai-compatible")
             );
             // env var was set, so the secret reference is substituted to its value
             assert_eq!(
-                config.provider.as_ref().and_then(|p| p.api_key.as_deref()),
+                config
+                    .providers
+                    .get("global")
+                    .and_then(|p| p.api_key.as_deref()),
                 Some("gk")
             );
             // project overrides cap
@@ -2274,7 +2423,7 @@ cap = 8192
             write_file(
                 &path,
                 r#"
-[provider]
+[providers.default]
 api_key = "{env:OKEANOS_MISSING_SECRET_12345}"
 "#,
             );
@@ -2297,7 +2446,7 @@ api_key = "{env:OKEANOS_MISSING_SECRET_12345}"
                 &config_path,
                 &format!(
                     r#"
-[provider]
+[providers.default]
 api_key = '{{file:{}}}'
 "#,
                     secret_path.display()
@@ -2306,7 +2455,10 @@ api_key = '{{file:{}}}'
             let config =
                 Config::load_from_raw(None, Some(&config_path)).expect("file secret should load");
             assert_eq!(
-                config.provider.as_ref().and_then(|p| p.api_key.as_deref()),
+                config
+                    .providers
+                    .get("default")
+                    .and_then(|p| p.api_key.as_deref()),
                 Some("sk-file-secret")
             );
         }
@@ -2643,7 +2795,7 @@ edit_format = "str_replace"
             write_file(
                 &path,
                 r#"
-[provider]
+[providers.default]
 kind = "invalid"
 "#,
             );
@@ -2651,7 +2803,7 @@ kind = "invalid"
             let err = config.validate().unwrap_err();
             assert!(
                 err.to_string()
-                    .contains("provider.kind must be 'openai-compatible'")
+                    .contains("default.kind must be 'openai-compatible'")
             );
         }
 
@@ -2662,13 +2814,16 @@ kind = "invalid"
             write_file(
                 &path,
                 r#"
-[provider]
+[providers.default]
 kind = "openai-compatible"
 "#,
             );
             let config = Config::load_from_raw(None, Some(&path)).expect("valid kind should load");
             assert_eq!(
-                config.provider.as_ref().and_then(|p| p.kind.as_deref()),
+                config
+                    .providers
+                    .get("default")
+                    .and_then(|p| p.kind.as_deref()),
                 Some("openai-compatible")
             );
         }
@@ -2719,7 +2874,7 @@ name = "gpt-4o"
         fn provider_socks5_proxy_validation_rejects_non_socks_and_malformed_urls() {
             let config = |proxy: &str| -> Config {
                 toml::from_str(&format!(
-                    "[provider]\napi_key = \"test\"\nsocks5_proxy = \"{proxy}\"\n"
+                    "[providers.default]\napi_key = \"test\"\nsocks5_proxy = \"{proxy}\"\n"
                 ))
                 .unwrap()
             };
@@ -2753,11 +2908,14 @@ reasoning_levels = ["high"]
             config.validate().unwrap();
 
             let mut bad = config.clone();
-            bad.provider = Some(ProviderSection {
-                kind: Some("anthropic".into()),
-                wire_api: Some("responses".into()),
-                ..Default::default()
-            });
+            bad.providers = std::collections::HashMap::from([(
+                "default".into(),
+                ProviderSection {
+                    kind: Some("anthropic".into()),
+                    wire_api: Some("responses".into()),
+                    ..Default::default()
+                },
+            )]);
             assert!(bad.validate().is_err());
         }
 
@@ -2770,7 +2928,7 @@ reasoning_levels = ["high"]
             crate::model::list::write_cached_listing(
                 &base_url,
                 &[crate::model::list::ListedModel {
-                    id: "vendor/thinker".into(),
+                    id: "thinker".into(),
                     reasoning: Some(true),
                     reasoning_levels: Some(vec!["low".into(), "high".into()]),
                     ..Default::default()
@@ -2782,7 +2940,7 @@ reasoning_levels = ["high"]
                     r#"
 [model]
 name = "vendor/thinker"
-[provider]
+[providers.vendor]
 kind = "openai-compatible"
 base_url = "{base_url}"
 api_key = "test"
@@ -2845,7 +3003,7 @@ api_key = "test"
         fn reasoning_body_rejects_unknown_placeholders_and_allows_nested_templates() {
             let invalid: Config = toml::from_str(
                 r#"
-[provider]
+[providers.default]
 reasoning_body = { reasoning = { effort = "{effort}" } }
 "#,
             )
@@ -2860,7 +3018,7 @@ reasoning_body = { reasoning = { effort = "{effort}" } }
 
             let valid: Config = toml::from_str(
                 r#"
-[provider]
+[providers.default]
 reasoning_body = { reasoning = { effort = "{level}" } }
 "#,
             )

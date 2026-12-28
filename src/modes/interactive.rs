@@ -109,8 +109,6 @@ pub(crate) async fn run_interactive_tui(
             )
         };
 
-    eprintln!("Session ID: {}", session_id);
-
     // Print resume warnings
     for warning in &resume_warnings {
         eprintln!("[WARN] {}", warning);
@@ -122,7 +120,7 @@ pub(crate) async fn run_interactive_tui(
     // Get the prompt from CLI (for initial prompt if provided)
     let initial_prompt = match (cli.resume.is_some(), prompt) {
         (true, Some(p)) => p,
-        (true, None) => "Continue from previous session.".to_string(),
+        (true, None) => String::new(), // Resume restores history; no auto-submitted prompt
         (false, Some(p)) => p,
         (false, None) => String::new(), // No initial prompt - wait for user input in TUI
     };
@@ -291,10 +289,36 @@ pub(crate) async fn run_interactive_tui(
     tui_app.set_permission_mode(permission_mode);
     tui_app.set_current_model(&model_name);
     let config_root = cli.root.clone();
+    let config_root_for_providers = config_root.clone();
     tui_app.set_model_sources(Arc::new(move || {
         Config::load_raw(config_root.as_deref())
             .map(|c| okeanos::ui::components::ModelSource::from_config(&c))
             .unwrap_or_default()
+    }));
+    tui_app.set_providers_loader(Arc::new(move || {
+        let config = Config::load_raw(config_root_for_providers.as_deref()).unwrap_or_default();
+        let mut providers: Vec<_> = config
+            .providers
+            .iter()
+            .map(|(name, section)| {
+                let kind = section.kind.clone().unwrap_or_else(|| "default".into());
+                let base_url = section
+                    .base_url
+                    .clone()
+                    .unwrap_or_else(|| "default".to_string());
+                let api_key = section.api_key.as_deref().unwrap_or("");
+                let label = section.label.clone();
+                okeanos::ui::components::ConfiguredProviderInfo {
+                    name: name.clone(),
+                    kind,
+                    base_url,
+                    has_api_key: !api_key.is_empty(),
+                    label,
+                }
+            })
+            .collect();
+        providers.sort_by_key(|p| p.name.clone());
+        providers
     }));
     tui_app.set_config_status(provider_configured, configured_model);
     let skip_welcome = !initial_prompt.is_empty() || cli.resume.is_some();
@@ -458,18 +482,21 @@ mod tests {
     #[tokio::test]
     async fn recovery_never_builds_a_provider_with_guessed_capabilities() {
         let config = Config {
-            provider: Some(okeanos::config::ProviderSection {
-                base_url: Some("https://example.invalid/v1".into()),
-                api_key: Some("test-key".into()),
-                ..Default::default()
-            }),
+            providers: std::collections::HashMap::from([(
+                "default".into(),
+                okeanos::config::ProviderSection {
+                    base_url: Some("https://example.invalid/v1".into()),
+                    api_key: Some("test-key".into()),
+                    ..Default::default()
+                },
+            )]),
             ..Default::default()
         };
         let caps = ModelCapabilities::default();
-        let normal = interactive_startup_model(&config, "some-model", &caps, false);
+        let normal = interactive_startup_model(&config, "default/some-model", &caps, false);
         assert!(!normal.is_mock());
         assert!(!normal.is_unavailable());
-        let recovery = interactive_startup_model(&config, "unavailable-model", &caps, true);
+        let recovery = interactive_startup_model(&config, "default/unavailable-model", &caps, true);
         assert!(recovery.is_unavailable());
         let params = GenerationParams::default();
         assert!(matches!(
@@ -491,14 +518,17 @@ mod tests {
         let cli = Cli::parse_from(["okeanos"]);
         let config = Config {
             model: Some(okeanos::config::ModelSection {
-                name: Some("fixture-chat".into()),
+                name: Some("default/fixture-chat".into()),
                 ..Default::default()
             }),
-            provider: Some(okeanos::config::ProviderSection {
-                base_url: Some("https://example.invalid/v1".into()),
-                api_key: Some("test-key".into()),
-                ..Default::default()
-            }),
+            providers: std::collections::HashMap::from([(
+                "default".into(),
+                okeanos::config::ProviderSection {
+                    base_url: Some("https://example.invalid/v1".into()),
+                    api_key: Some("test-key".into()),
+                    ..Default::default()
+                },
+            )]),
             models: [(
                 "fixture-chat".into(),
                 okeanos::config::ModelOverride {
@@ -551,17 +581,19 @@ mod tests {
                 .unwrap(),
         ));
 
-        let (name, caps, params) = apply_cli_overrides(&cli, &config).unwrap();
+        let (_name, caps, params) = apply_cli_overrides(&cli, &config).unwrap();
         assert_eq!(caps.tier, ModelTier::Mid);
         let expected =
             interactive_model_settings(&config, caps, params, &cwd, &cwd, &model_tools.todos)
                 .unwrap();
         apply_saved_provider(&cli, &config, &mut loop_, &mut model_tools).unwrap();
 
+        assert!(!loop_.model().is_mock());
+        assert!(!loop_.model().is_unavailable());
         let Event::Status(status) = events.try_recv().unwrap() else {
             panic!("provider reload must emit updated status before any prompt");
         };
-        assert_eq!(status.model, name);
+        assert_eq!(status.model, "fixture-chat");
         assert_eq!(status.tier, Some(ModelTier::Mid));
         assert_eq!(
             status.tier_source,
@@ -886,7 +918,7 @@ fn apply_saved_provider(
 }
 
 /// Switch the running loop to `name` (`model` or `<provider>/<model>`) picked with `/model`.
-/// This session only; nothing is written to the config. History is kept.
+/// Update this session and persist the last-used default. History is kept.
 #[cfg(feature = "tui")]
 async fn switch_model(
     cli: &Cli,
@@ -913,6 +945,8 @@ async fn switch_model(
             section.max_output = None;
             section.temperature = None;
             section.capabilities = None;
+            section.edit_format = None;
+            section.reasoning = None;
             if let Some(missing) = config.missing_required_model_capabilities(name).first() {
                 let key = if *missing == "context size" {
                     "max_context"
@@ -971,6 +1005,14 @@ async fn switch_model(
                     .await;
             }
             tui_app.set_current_model(name);
+            if let Err(error) = Config::save_model_name(name) {
+                tui_app
+                    .emit_log(
+                        LogLevel::Warn,
+                        format!("Model switched, but could not save the selection: {error}"),
+                    )
+                    .await;
+            }
             tui_app.set_reasoning_options(
                 name,
                 loop_.reasoning_levels(),
@@ -978,11 +1020,7 @@ async fn switch_model(
             );
             tui_app.offer_reasoning_picker();
             let offer = tier_prompt_for(cli, loop_, name);
-            (
-                LogLevel::Info,
-                format!("Now using {name} (this session only)."),
-                offer,
-            )
+            (LogLevel::Info, format!("Now using {name}."), offer)
         }
         Err(e) => (
             LogLevel::Error,
