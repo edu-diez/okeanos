@@ -151,15 +151,15 @@ impl LayoutRects {
         }
     }
 
-    /// The composer's height on screen: what it asks for, leaving the panes 3 rows.
+    /// The composer's height on screen, leaving 3 pane rows and a blank row above it.
     pub fn composer_height(&self, required: u16) -> u16 {
-        required.min(self.conversation.height.saturating_sub(3))
+        required.min(self.conversation.height.saturating_sub(4))
     }
 
-    /// `region` (the conversation or the rail) ending where a composer of `height` begins.
+    /// `region` (the conversation or the rail) ending one blank row before the composer.
     pub fn above_composer(region: Rect, height: u16) -> Rect {
         Rect {
-            height: region.height.saturating_sub(height),
+            height: region.height.saturating_sub(height).saturating_sub(1),
             ..region
         }
     }
@@ -319,11 +319,19 @@ mod tests {
         let theme = Theme::default_dark();
         let layout = LayoutRects::new(Rect::new(0, 0, 80, 24), &theme);
         assert_eq!(layout.composer_height(3), 3);
-        // The panes keep at least 3 rows.
-        assert_eq!(layout.composer_height(40), 19);
+        // The panes keep at least 3 rows, plus a blank row above the composer.
+        assert_eq!(layout.composer_height(40), 18);
         assert_eq!(layout.composer_area(3), Rect::new(0, 20, 80, 3));
         let conversation = LayoutRects::above_composer(layout.conversation, 3);
-        assert_eq!(conversation.bottom(), layout.composer_area(3).y);
+        assert_eq!(conversation.height, 18);
+        assert_eq!(
+            layout.composer_area(3).y - conversation.bottom(),
+            1,
+            "leave one blank row between the pane and composer"
+        );
+        let max_height = layout.composer_height(40);
+        let conversation = LayoutRects::above_composer(layout.conversation, max_height);
+        assert_eq!(conversation.height, 3);
     }
 
     #[test]
