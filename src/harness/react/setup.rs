@@ -72,6 +72,7 @@ impl<M: Model + 'static> ReactLoop<M> {
             tokens_out_total: 0,
             meta_emitted: false,
             last_call: None,
+            deferred_model_events: None,
             context_warned: None,
         };
         loop_.refresh_tool_overhead();

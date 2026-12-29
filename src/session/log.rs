@@ -345,6 +345,9 @@ pub struct ResumedSession {
 /// Events that are not written to the log: live tool output is ephemeral (`tool_result` has
 /// the final output) and so are streaming deltas (the final `Message` has the full text).
 fn is_ephemeral(event: &Event) -> bool {
+    if let Event::SubAgentEvent(child) = event {
+        return is_ephemeral(&child.event);
+    }
     matches!(
         event,
         Event::ToolOutput(_) | Event::Token(_) | Event::Thinking(_) | Event::Diff(_)

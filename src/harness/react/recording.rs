@@ -106,7 +106,7 @@ impl<M: Model + 'static> ReactLoop<M> {
             percent: 0.0,
             elapsed_ms: self.start_time.elapsed().as_millis() as u64,
         };
-        let _ = self.event_tx.send(Event::SnapshotProgress(progress));
+        self.emit_ephemeral_event(Event::SnapshotProgress(progress));
 
         // Create the snapshot - release the lock before calling emit_log
         let snapshot_result = store.lock().unwrap().snapshot(description, event_index);
@@ -119,7 +119,7 @@ impl<M: Model + 'static> ReactLoop<M> {
                     percent: 100.0,
                     elapsed_ms: self.start_time.elapsed().as_millis() as u64,
                 };
-                let _ = self.event_tx.send(Event::SnapshotProgress(progress));
+                self.emit_ephemeral_event(Event::SnapshotProgress(progress));
 
                 // Log the snapshot creation
                 self.emit_log(
@@ -150,9 +150,47 @@ impl<M: Model + 'static> ReactLoop<M> {
 
     /// Broadcast an event and append it to the session log (if any).
     pub(super) fn emit_event(&self, event: Event) {
+        let event = self.scope_event(event);
         let _ = self.event_tx.send(event.clone());
         if let Some(session) = &self.session {
             let _ = session.lock().unwrap().log_event(event);
+        }
+    }
+
+    pub(super) fn emit_ephemeral_event(&self, event: Event) {
+        let _ = self.event_tx.send(self.scope_event(event));
+    }
+
+    fn scope_event(&self, event: Event) -> Event {
+        if self.delegation_depth == 0
+            || self.approval_prefix.is_empty()
+            || matches!(
+                &event,
+                Event::ApprovalRequest(_)
+                    | Event::Approval(_)
+                    | Event::Question(_)
+                    | Event::Answer(_)
+            )
+        {
+            return event;
+        }
+        Event::SubAgentEvent(crate::events::SubAgentEvent {
+            subagent_id: self.approval_prefix.trim_end_matches('/').to_string(),
+            event: Box::new(event),
+        })
+    }
+
+    pub(super) fn emit_model_delta(&mut self, event: Event) {
+        if let Some(buffer) = &mut self.deferred_model_events {
+            buffer.push(event);
+        } else {
+            self.emit_ephemeral_event(event);
+        }
+    }
+
+    pub(super) fn flush_model_events(&mut self) {
+        for event in self.deferred_model_events.take().unwrap_or_default() {
+            self.emit_ephemeral_event(event);
         }
     }
 
@@ -168,15 +206,13 @@ impl<M: Model + 'static> ReactLoop<M> {
 
     /// Emit a live tool output chunk. Ephemeral: broadcast only, never session-logged.
     pub(super) fn emit_tool_output(&self, call: &ToolCall, seq: u64, chunk: String) {
-        let _ = self
-            .event_tx
-            .send(Event::ToolOutput(crate::events::ToolOutput {
-                id: call.id.clone(),
-                name: call.name.clone(),
-                seq,
-                chunk,
-                ts: current_timestamp(),
-            }));
+        self.emit_ephemeral_event(Event::ToolOutput(crate::events::ToolOutput {
+            id: call.id.clone(),
+            name: call.name.clone(),
+            seq,
+            chunk,
+            ts: current_timestamp(),
+        }));
     }
 
     /// Emit a tool result event.

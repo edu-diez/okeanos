@@ -162,6 +162,8 @@ pub struct ReactLoop<M: Model> {
     meta_emitted: bool,
     /// Timing of the last successful model call, consumed by `iterate`.
     last_call: Option<CallTiming>,
+    /// Hold parent deltas until a reply can be classified while children are outstanding.
+    deferred_model_events: Option<Vec<Event>>,
     /// Highest context warning already announced; reset once usage drops (e.g. compaction).
     context_warned: Option<ContextWarningLevel>,
 }
@@ -690,6 +692,13 @@ impl<M: Model + 'static> ReactLoop<M> {
                 ts: current_timestamp(),
             }));
         }
+        if self
+            .collect_reports_before_completion(&response, shutdown_rx)
+            .await?
+        {
+            return Ok(LoopDecision::Continue);
+        }
+        self.flush_model_events();
         // Add assistant message to conversation
         self.conversation
             .add_assistant_message_with(

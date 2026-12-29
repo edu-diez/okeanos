@@ -117,7 +117,7 @@ impl<M: Model + 'static> ReactLoop<M> {
     /// never session-logged (the approval request and tool result are).
     fn emit_diff(&self, tool_call: &ToolCall, diff: Option<FileDiff>) {
         if let Some(diff) = diff {
-            let _ = self.event_tx.send(Event::diff(tool_call.id.clone(), diff));
+            self.emit_ephemeral_event(Event::diff(tool_call.id.clone(), diff));
         }
     }
 

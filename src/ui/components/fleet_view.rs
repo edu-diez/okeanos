@@ -34,6 +34,7 @@ pub struct RenderedSubAgent {
     pub status: SubAgentStatus,
     pub iteration: usize,
     pub message: String,
+    pub report: String,
     pub tokens_used: u64,
     pub depth: u32,
     pub started_at: Instant,
@@ -94,6 +95,28 @@ impl FleetView {
             Event::SubAgentError(error) => {
                 self.handle_error(error);
             }
+            Event::SubAgentEvent(child) => {
+                if let Some(agent) = self.agents.get_mut(&child.subagent_id) {
+                    match child.event.as_ref() {
+                        Event::ToolCall(call) => {
+                            agent.message = format!("Running {}", call.name);
+                        }
+                        Event::ModelCall(call) => {
+                            agent.iteration = call.iteration;
+                            if let Some(usage) = &call.usage {
+                                agent.tokens_used += usage.total_tokens as u64;
+                            }
+                            agent.message = if call.retried {
+                                format!("Retrying model call (attempt {})", call.attempt + 1)
+                            } else {
+                                "Analyzing".to_string()
+                            };
+                        }
+                        _ => {}
+                    }
+                    agent.last_update = Instant::now();
+                }
+            }
             _ => {}
         }
     }
@@ -110,6 +133,7 @@ impl FleetView {
                 status: SubAgentStatus::Starting,
                 iteration: 0,
                 message: String::new(),
+                report: String::new(),
                 tokens_used: 0,
                 depth: 0,
                 started_at: now,
@@ -128,6 +152,7 @@ impl FleetView {
         if let Some(entry) = self.agents.get_mut(&complete.subagent_id) {
             entry.status = SubAgentStatus::Completed;
             entry.message = complete.summary.clone();
+            entry.report = complete.result.output.clone();
             entry.tokens_used = complete.tokens_used;
             entry.last_update = Instant::now();
         }
@@ -153,6 +178,7 @@ impl FleetView {
                 status: SubAgentStatus::Starting,
                 iteration: 0,
                 message: "Starting...".to_string(),
+                report: String::new(),
                 tokens_used: 0,
                 depth,
                 started_at: now,
@@ -308,7 +334,14 @@ impl FleetView {
             .enumerate()
             .map(|(idx, agent)| {
                 let detail = if self.detailed.contains(&agent.subagent_id) {
-                    wrap_text(&agent.message, wrap_width)
+                    wrap_text(
+                        if agent.report.is_empty() {
+                            &agent.message
+                        } else {
+                            &agent.report
+                        },
+                        wrap_width,
+                    )
                 } else {
                     Vec::new()
                 };
@@ -538,6 +571,34 @@ mod tests {
         assert_eq!(agent.status, SubAgentStatus::Completed);
         assert_eq!(agent.tokens_used, 1500);
         assert_eq!(agent.message, "Task completed successfully");
+        assert_eq!(agent.report, "done");
+        fleet.detailed.insert("subagent-1".into());
+        for (width, height) in [(80, 24), (120, 40)] {
+            let area = RRect::new(0, 0, width, height);
+            let mut buffer = Buffer::empty(area);
+            fleet.render(area, &mut buffer);
+            let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+            assert!(text.contains("done"));
+        }
+    }
+
+    #[test]
+    fn scoped_activity_updates_only_its_child() {
+        let mut fleet = FleetView::new(Theme::default_dark());
+        for id in ["one", "two"] {
+            fleet.add_subagent(id.into(), "explore".into(), 1);
+        }
+        fleet.handle_event(&Event::SubAgentEvent(crate::events::SubAgentEvent {
+            subagent_id: "two".into(),
+            event: Box::new(Event::ToolCall(crate::events::ToolCall {
+                id: "read-1".into(),
+                name: "read".into(),
+                args: serde_json::json!({}),
+                status: crate::events::ToolCallStatus::Pending,
+            })),
+        }));
+        assert_eq!(fleet.agents["one"].message, "Starting...");
+        assert_eq!(fleet.agents["two"].message, "Running read");
     }
 
     #[test]

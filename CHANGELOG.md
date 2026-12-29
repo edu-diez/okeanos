@@ -6,6 +6,10 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 
 ## [Unreleased]
 
+### Fixed
+- Sub-agent output, thinking, activity and status no longer mix into the parent transcript or resume history. FleetView shows child activity separately and exposes completed reports.
+- Parent answers are withheld until outstanding background-agent reports have been collected and incorporated, preventing a premature answer followed by a second answer.
+
 ## [0.54.0]
 
 ### Added

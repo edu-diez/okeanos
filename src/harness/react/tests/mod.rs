@@ -8,4 +8,5 @@ mod proactive_clarification;
 mod prompt;
 mod recording;
 mod steering;
+mod subagents;
 mod turns;
