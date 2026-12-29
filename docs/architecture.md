@@ -518,6 +518,12 @@ Headless/RPC parity: `question`/`answer` events work identically; the model can 
 
 ## Background git fetch
 
+The interactive shell owns the pending consent offer and its dialog state.
+`git::should_prompt` checks repository membership and the optional preference;
+an absent config section is treated as unset. Choices are persisted through
+`Config::save_git_auto_fetch` before an accepted offer starts the worker.
+Dialog behavior and input priority are specified in [the TUI design](design/tui-design.md).
+
 When okeanos runs inside a git repository, `[git] auto_fetch` can start a
 background task that runs `git fetch` from each configured remote on a
 refresh interval (default 5 minutes). Fetches are best-effort: failures are

@@ -837,6 +837,7 @@ async fn pump_ui(
             &tui_app.reasoning_picker,
             &tui_app.tier_picker,
             &tui_app.sessions_picker,
+            &mut tui_app.report_viewer,
             &theme,
             Some((&tui_app.tab_labels, tui_app.selected_tab)),
         );

@@ -1,5 +1,6 @@
 //! UI Components — conversation, approval modal, todo panel, status bar, command palette, log tail, input composer, welcome screen, markdown, fleet view.
 
+pub mod agent_report;
 pub mod approval_modal;
 pub mod command_palette;
 pub mod config_modal;
@@ -22,6 +23,7 @@ pub mod todo_panel;
 pub mod tool_summary;
 pub mod welcome_screen;
 
+pub use agent_report::AgentReportViewer;
 pub use approval_modal::ApprovalModal;
 pub use command_palette::{CommandAction, CommandPalette};
 pub use config_modal::ConfiguredProviderInfo;

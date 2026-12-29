@@ -6,9 +6,9 @@
 
 use super::components::test_util::{assert_golden, buffer_text};
 use super::components::{
-    ApprovalModal, CommandPalette, ConfigModal, ConversationPane, FleetView, Header, InputComposer,
-    LogTailPanel, ModelPicker, QuestionCard, ReasoningPicker, SessionsPicker, StatusBar,
-    TierPicker, TodoPanel, WelcomeScreen,
+    AgentReportViewer, ApprovalModal, CommandPalette, ConfigModal, ConversationPane, FleetView,
+    Header, InputComposer, LogTailPanel, ModelPicker, QuestionCard, ReasoningPicker,
+    SessionsPicker, StatusBar, TierPicker, TodoPanel, WelcomeScreen,
 };
 use super::layout::LayoutRects;
 use super::project::ProjectInfo;
@@ -32,6 +32,7 @@ enum Overlay {
     Palette,
     Question,
     Welcome,
+    AgentReport,
 }
 
 struct Scene {
@@ -46,6 +47,7 @@ struct Scene {
     question: QuestionCard,
     palette: CommandPalette,
     welcome: WelcomeScreen,
+    report_viewer: AgentReportViewer,
     theme: Arc<Theme>,
 }
 
@@ -82,6 +84,7 @@ impl Scene {
             question: QuestionCard::new(theme.clone()),
             palette: CommandPalette::new(theme.clone(), true),
             welcome: WelcomeScreen::new(theme.clone(), "0.0.0".into()),
+            report_viewer: AgentReportViewer::new(theme.clone()),
             theme,
         };
         scene.conversation.set_reduced_motion(true);
@@ -113,6 +116,29 @@ impl Scene {
             Overlay::Approval => scene.approval.show(approval_request()),
             Overlay::Palette => scene.palette.show(),
             Overlay::Question => scene.question.show(question()),
+            Overlay::AgentReport => {
+                scene
+                    .fleet
+                    .add_subagent("explore-1".into(), "explore".into(), 1);
+                scene.fleet.handle_event(&Event::SubAgentComplete(crate::events::SubAgentComplete {
+                    subagent_id: "explore-1".into(),
+                    todo_id: "todo-1".into(),
+                    summary: "Completed exploration".into(),
+                    tokens_used: 1200,
+                    result: ToolResult {
+                        id: "report-1".into(), name: "subagent".into(), args: serde_json::json!({}),
+                        output: "## Findings\n\nThe session log is an append-only JSONL file.\n\n\
+                            - Every completed message is persisted.\n- Resume restores the conversation.\n\n\
+                            ```rust\nsession.append(&event)?;\n```\n\nThe parent receives this report separately.".into(),
+                        ok: true, duration_ms: 1, truncated: false, exit_code: Some(0),
+                        timed_out: false, cancelled: false, images: Vec::new(),
+                    },
+                    ts: 0,
+                }));
+                scene
+                    .report_viewer
+                    .show(scene.fleet.agent("explore-1").unwrap().clone());
+            }
         }
         scene
     }
@@ -204,6 +230,7 @@ impl Scene {
                     &ReasoningPicker::new(self.theme.clone()),
                     &TierPicker::new(self.theme.clone()),
                     &SessionsPicker::new(self.theme.clone()),
+                    &mut self.report_viewer,
                     &self.theme,
                     None,
                 );
@@ -305,4 +332,9 @@ fn golden_question_card() {
 #[test]
 fn golden_welcome() {
     check("welcome", Overlay::Welcome, false);
+}
+
+#[test]
+fn golden_agent_report() {
+    check("agent_report", Overlay::AgentReport, false);
 }

@@ -1,0 +1,40 @@
+ ◆ okeanos                                                                                     interactive ●  ≡ sidebar
+      ╭ Agent report ────────────────────────────────────────────────────────────────────────────────────────────╮
+  ▌ Wh│                                                                                                          │
+      │  explore-1                                                                                               │
+  ● Le│  explore · completed · depth 1 · 1200 tokens                                                             │
+    │ │                                                                                                          │
+▎   Se│  Findings                                                                                                │
+      │                                                                                                          │
+    Ea│  The session log is an append-only JSONL file.                                                           │
+      │                                                                                                          │
+    • │  • Every completed message is persisted.                                                                 │
+    • │  • Resume restores the conversation.                                                                     │
+      │                                                                                                          │
+      │                                                                                                   rust   │ust
+      │    session.append(&event)?;                                                                              │
+      │                                                                                                          │
+      │                                                                                                          │
+      │  The parent receives this report separately.                                                             │
+      │                                                                                                          │
+      │                                                                                                          │
+      │                                                                                                          │
+      │                                                                                                          │
+      │                                                                                                          │
+      │                                                                                                          │
+      │                                                                                                          │
+      │                                                                                                          │
+      │                                                                                                          │
+      │                                                                                                          │
+      │                                                                                                          │
+      │                                                                                                          │
+      │                                                                                                          │
+      │                                                                                                          │
+      │                                                                                                          │
+      │                                                                                                          │
+      │                                                                                                          │
+      │                                                                                                          │
+╭ okea│                                                                                                          │─────╮
+│ ›  D│                                                                                                          │     │
+╰─────╰────────────────────────────────────────────────────── 1-15/15 · ↑/↓ · PgUp/PgDn · Tab agents · Esc close ╯exit ╯
+ demo-model    tier mid    ~18.4K (14%) ▰▱▱▱▱   ~$0.01
