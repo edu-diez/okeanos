@@ -6,6 +6,8 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 
 ## [Unreleased]
 
+## [0.54.2]
+
 ### Fixed
 - `@path` prompt attachments now apply the same credential-file protection as `read`, so a protected file such as `.env` is never attached to a model request.
 - Diff edits whose hunk bodies do not match their declared line counts, that overlap, or that have malformed headers are rejected instead of deleting unchecked lines or crashing the tool.
