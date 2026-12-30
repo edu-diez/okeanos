@@ -9,8 +9,22 @@ pub(crate) struct AcpPrompt {
 pub(crate) struct AcpSession {
     prompt_tx: mpsc::Sender<AcpPrompt>,
     cancel: Arc<std::sync::Mutex<Option<mpsc::Sender<()>>>>,
+    /// Set (under the `cancel` lock) once the client is gone: no further turn may start.
+    closing: Arc<std::sync::atomic::AtomicBool>,
     /// The session's prompt loop; it ends once `prompt_tx` is dropped and the running turn ends.
     task: tokio::task::JoinHandle<()>,
+}
+
+impl AcpSession {
+    /// Stop serving: cancel the running turn and discard queued prompts.
+    fn close(&self) {
+        let cancel = self.cancel.lock().unwrap();
+        self.closing
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(stop) = cancel.as_ref() {
+            let _ = stop.try_send(());
+        }
+    }
 }
 
 pub(crate) type AcpPending = Arc<
@@ -253,13 +267,22 @@ pub(crate) async fn acp_new_session(
     let (prompt_tx, mut prompt_rx) = mpsc::channel::<AcpPrompt>(8);
     let cancel: Arc<std::sync::Mutex<Option<mpsc::Sender<()>>>> = Arc::default();
     let cancel_task = cancel.clone();
+    let closing = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let closing_task = closing.clone();
 
     let task = tokio::spawn(async move {
         use okeanos::harness::{LoopDecision, ReactError};
         let mut event_rx = event_rx;
         while let Some(job) = prompt_rx.recv().await {
             let (stop_tx, stop_rx) = mpsc::channel(1);
-            *cancel_task.lock().unwrap() = Some(stop_tx);
+            {
+                let mut cancel = cancel_task.lock().unwrap();
+                // The client is gone: drop this and every queued prompt unstarted.
+                if closing_task.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                *cancel = Some(stop_tx);
+            }
 
             let result = {
                 let turn = loop_.run_turn_with_images(job.text, job.images, stop_rx);
@@ -306,6 +329,7 @@ pub(crate) async fn acp_new_session(
         AcpSession {
             prompt_tx,
             cancel,
+            closing,
             task,
         },
     ))
@@ -520,9 +544,7 @@ pub(crate) async fn run_acp(cli: &Cli, config: &Config) -> anyhow::Result<()> {
     let deadline = tokio::time::Instant::now() + grace;
     let mut tasks = Vec::with_capacity(sessions.len());
     for (_, session) in sessions.drain() {
-        if let Some(stop) = session.cancel.lock().unwrap().clone() {
-            let _ = stop.try_send(());
-        }
+        session.close();
         tasks.push(session.task);
     }
     pending.lock().unwrap().clear();
@@ -718,6 +740,60 @@ mod tests {
         assert!(output.contains(&session_id));
 
         drop(session);
+    }
+
+    #[tokio::test]
+    async fn acp_closed_session_starts_no_queued_turn() {
+        isolate_session_storage();
+        let workspace = tempfile::tempdir().unwrap();
+        let cli = Cli::try_parse_from(["okeanos", "--acp", "--approval-policy", "auto"]).unwrap();
+        let mut config = Config::default();
+        config.model = Some(okeanos::config::ModelSection {
+            tier: Some("frontier".into()),
+            ..Default::default()
+        });
+        let (model_name, capabilities, _) = apply_cli_overrides(&cli, &config).unwrap();
+        let mock = MockModel::new(capabilities, model_name);
+        mock.push_response(MockModel::tool_call_response(
+            "",
+            vec![call(
+                "write",
+                "write",
+                serde_json::json!({"path":"late.txt","content":"ran after disconnect"}),
+            )],
+        ));
+        mock.push_response(MockModel::text_response("done"));
+        let (out_tx, _out_rx) = mpsc::unbounded_channel();
+        let (_, session) = acp_new_session(
+            &cli,
+            &config,
+            Some(workspace.path().to_string_lossy().into_owned()),
+            out_tx,
+            Arc::default(),
+            Some(Arc::new(ActiveModel::Mock(mock))),
+        )
+        .await
+        .unwrap();
+
+        session.close();
+        session
+            .prompt_tx
+            .send(AcpPrompt {
+                id: serde_json::json!("queued"),
+                text: "write a file".into(),
+                images: Vec::new(),
+            })
+            .await
+            .unwrap();
+        let AcpSession {
+            prompt_tx, task, ..
+        } = session;
+        drop(prompt_tx);
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("closed session should stop")
+            .unwrap();
+        assert!(!workspace.path().join("late.txt").exists());
     }
 
     #[tokio::test]

@@ -3,7 +3,9 @@
 //!
 //! Decision order for a call:
 //!
-//! 1. a matching `deny` rule denies it (always, in every mode);
+//! 1. a matching `deny` rule denies it (always, in every mode); a `run` of a shell
+//!    whose script cannot be analysed is denied while any `run:<pattern>` deny rule
+//!    exists, and always asks while any `run:<pattern>` ask rule exists;
 //! 2. in `plan` mode anything that is not read-only is denied;
 //! 3. a matching `ask` rule always asks (no grant or hook can skip it);
 //! 4. `yolo` mode allows the rest;
@@ -145,6 +147,9 @@ pub struct Policy {
     rules: Rules,
     session: Vec<Rule>,
     mode: ModeHandle,
+    /// Directory the tools resolve relative paths against (the session workspace);
+    /// the process working directory when `None`.
+    base_dir: Option<std::path::PathBuf>,
 }
 
 impl Policy {
@@ -178,6 +183,16 @@ impl Policy {
         self
     }
 
+    /// Match path rules against relative paths as resolved in `dir`, the directory the
+    /// tools of this session resolve them against.
+    pub fn set_base_dir(&mut self, dir: &std::path::Path) {
+        self.base_dir = Some(dir.to_path_buf());
+    }
+
+    fn subjects(&self, tool: &str, args: &Value) -> Subjects {
+        Subjects::of_in(tool, args, self.base_dir.as_deref())
+    }
+
     /// Handle for switching the mode while the loop runs.
     pub fn mode_handle(&self) -> ModeHandle {
         self.mode.clone()
@@ -194,6 +209,7 @@ impl Policy {
         p.rules.deny = self.rules.deny.clone();
         p.rules.ask = self.rules.ask.clone();
         p.mode = self.mode.clone();
+        p.base_dir = self.base_dir.clone();
         p
     }
 
@@ -208,10 +224,20 @@ impl Policy {
     /// matches `cargo test --all`), so approving one command never approves
     /// arbitrary execution. A bare `run` allow entry still allows everything.
     pub fn check_call(&self, tool: &str, spec: &ToolSpec, args: &Value) -> PolicyDecision {
-        let subjects = Subjects::of(tool, args);
+        let subjects = self.subjects(tool, args);
         if let Some(rule) = self.rules.denied_by(tool, &subjects) {
             return PolicyDecision::Deny(format!(
                 "'{tool}' denied by permission rule '{}'",
+                rule.as_str()
+            ));
+        }
+        // A shell script the rules cannot see into could hide a denied or always-ask command.
+        let opaque_shell =
+            tool == RUN_TOOL && RunCall::parse(args).is_some_and(|c| c.is_opaque_shell());
+        if opaque_shell && let Some(rule) = self.rules.deny_command_rule(tool) {
+            return PolicyDecision::Deny(format!(
+                "'{tool}' denied: this shell command line cannot be checked against permission \
+                 rule '{}'; run each command directly (command + args) instead of through a shell",
                 rule.as_str()
             ));
         }
@@ -233,7 +259,9 @@ impl Policy {
             }
         }
 
-        if self.rules.asked_by(tool, &subjects).is_some() {
+        if self.rules.asked_by(tool, &subjects).is_some()
+            || (opaque_shell && self.rules.has_ask_command_rule(tool))
+        {
             return PolicyDecision::AlwaysAsk;
         }
         if mode == PermissionMode::Yolo {
@@ -300,7 +328,7 @@ impl Policy {
     pub fn allow_always_call(&mut self, tool: &str, args: &Value) -> bool {
         if self
             .rules
-            .asked_by(tool, &Subjects::of(tool, args))
+            .asked_by(tool, &self.subjects(tool, args))
             .is_some()
         {
             return false;
@@ -326,7 +354,7 @@ impl Policy {
 
     /// Whether this specific call is covered by a session grant.
     pub fn has_session_allow_call(&self, tool: &str, args: &Value) -> bool {
-        let subjects = Subjects::of(tool, args);
+        let subjects = self.subjects(tool, args);
         self.covered(tool, args, &subjects, false, true)
     }
 
@@ -520,9 +548,16 @@ mod tests {
             check("git status; cargo publish"),
             PolicyDecision::AlwaysAsk
         );
-        // Opaque scripts are never auto-allowed, even if text looks allowed.
+        // Opaque scripts are never auto-allowed, even if text looks allowed, and are
+        // denied while a command deny rule exists (they could hide `git push`).
+        let allow_only = Policy::new(vec![]).with_rules(rules(&[], &[], &["run:cargo test*"]));
         for s in ["cargo test $(echo x)", "cargo test > out.txt"] {
-            assert_eq!(check(s), PolicyDecision::RequireApproval, "{s}");
+            assert_eq!(
+                allow_only.check_call("run", &spec, &sh(s)),
+                PolicyDecision::RequireApproval,
+                "{s}"
+            );
+            assert!(matches!(check(s), PolicyDecision::Deny(_)), "{s}");
         }
     }
 
@@ -724,6 +759,96 @@ mod tests {
             policy.check_call("read", &read_spec(), &json!({"path": "a/b.txt"})),
             PolicyDecision::Allow
         );
+    }
+
+    #[test]
+    fn opaque_shells_cannot_hide_denied_or_asked_commands() {
+        let deny = Policy::new(vec!["run".into()])
+            .with_rules(rules(&["run:git push*"], &[], &[]))
+            .with_mode(PermissionMode::Yolo);
+        for call in [
+            json!({"command": "cmd", "args": ["/C", "g^it push"]}),
+            json!({"command": "C:\\Windows\\System32\\cmd.exe", "args": ["/C", "git push"]}),
+            json!({"command": "pwsh", "args": ["-Command", "git push"]}),
+            json!({"command": "sh", "args": ["-c", "$(echo git) push"]}),
+            json!({"command": "sh", "args": ["-c", "ls && cmd /C 'git push'"]}),
+        ] {
+            assert!(
+                matches!(
+                    deny.check_call("run", &run_spec(), &call),
+                    PolicyDecision::Deny(_)
+                ),
+                "{call}"
+            );
+        }
+        // Analysable scripts are still judged by their commands.
+        let ls = json!({"command": "sh", "args": ["-c", "ls | wc -l"]});
+        assert_eq!(
+            deny.check_call("run", &run_spec(), &ls),
+            PolicyDecision::Allow
+        );
+
+        let ask = Policy::new(vec!["run".into()]).with_rules(rules(&[], &["run:git push*"], &[]));
+        let call = json!({"command": "cmd", "args": ["/C", "echo hi"]});
+        assert_eq!(
+            ask.check_call("run", &run_spec(), &call),
+            PolicyDecision::AlwaysAsk
+        );
+        // Without command rules nothing changes.
+        assert_eq!(
+            Policy::new(vec!["run".into()]).check_call("run", &run_spec(), &call),
+            PolicyDecision::Allow
+        );
+    }
+
+    #[test]
+    fn name_grants_do_not_cover_executables_named_by_path() {
+        let mut policy = Policy::new(vec![]).with_rules(rules(&[], &[], &["run:cargo test"]));
+        let bare = json!({"command": "cargo", "args": ["test"]});
+        assert_eq!(
+            policy.check_call("run", &run_spec(), &bare),
+            PolicyDecision::Allow
+        );
+        assert!(policy.allow_always_call("run", &json!({"command": "cargo", "args": ["build"]})));
+        for command in ["./cargo", "target/cargo", "C:\\tmp\\cargo.exe"] {
+            for sub in ["test", "build"] {
+                let call = json!({"command": command, "args": [sub]});
+                assert_eq!(
+                    policy.check_call("run", &run_spec(), &call),
+                    PolicyDecision::RequireApproval,
+                    "{call}"
+                );
+                assert!(!policy.allow_always_call("run", &call), "{call}");
+            }
+        }
+    }
+
+    #[test]
+    fn path_rules_resolve_against_the_session_workspace() {
+        let workspace = std::env::temp_dir().join("okeanos-policy-workspace");
+        let rule = format!(
+            "read:{}/secret/**",
+            workspace.to_string_lossy().replace('\\', "/")
+        );
+        let mut policy = Policy::new(vec![]).with_rules(rules(&[&rule], &[], &[]));
+        policy.set_base_dir(&workspace);
+        assert!(matches!(
+            policy.check_call("read", &read_spec(), &json!({"path": "secret/x"})),
+            PolicyDecision::Deny(_)
+        ));
+        assert_eq!(
+            policy.check_call("read", &read_spec(), &json!({"path": "public/x"})),
+            PolicyDecision::Allow
+        );
+        // Canonical Windows workspaces carry a verbatim prefix rules never spell out.
+        policy.set_base_dir(std::path::Path::new(r"\\?\C:\proj"));
+        let policy = policy.with_rules(rules(&["read:C:/proj/secret/**"], &[], &[]));
+        if cfg!(windows) {
+            assert!(matches!(
+                policy.check_call("read", &read_spec(), &json!({"path": "secret/x"})),
+                PolicyDecision::Deny(_)
+            ));
+        }
     }
 
     #[test]

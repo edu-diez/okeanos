@@ -49,6 +49,16 @@ pub fn check_unchanged(path: &Path, current: &[u8]) -> Result<(), ToolError> {
 /// The cap is enforced while reading, so a file that grows after the size check
 /// is still refused, and special files (devices, FIFOs) are rejected.
 pub fn read_existing(path: &Path) -> Result<Option<Vec<u8>>, ToolError> {
+    read_existing_checked(path, &|_| Ok(()))
+}
+
+/// [`read_existing`], running `check` on the real path of the file actually opened
+/// (see [`opened_path`]) before reading it, so a path re-pointed after an earlier
+/// check cannot redirect the read.
+pub fn read_existing_checked(
+    path: &Path,
+    check: &dyn Fn(&Path) -> Result<(), ToolError>,
+) -> Result<Option<Vec<u8>>, ToolError> {
     use std::io::Read;
     let fail = |e: std::io::Error| {
         ToolError::ExecutionFailed(format!("failed to read '{}': {e}", path.display()))
@@ -85,6 +95,7 @@ pub fn read_existing(path: &Path) -> Result<Option<Vec<u8>>, ToolError> {
     if !file.metadata().map_err(fail)?.is_file() {
         return Err(not_regular());
     }
+    check(&opened_path(&file, path).map_err(fail)?)?;
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     file.take(MAX_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -99,6 +110,18 @@ pub fn read_existing(path: &Path) -> Result<Option<Vec<u8>>, ToolError> {
 /// renamed over the target, so a crash never leaves a truncated file.
 /// Symlinks are written through to their target.
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    atomic_write_checked(path, bytes, &|_| Ok(()))
+}
+
+/// [`atomic_write`], running `check` on the final path as located through the temp
+/// file actually created (its real directory, see [`opened_path`]) before writing.
+/// The temp name is unique, so the final rename only succeeds in the directory that
+/// was checked.
+pub fn atomic_write_checked(
+    path: &Path,
+    bytes: &[u8],
+    check: &dyn Fn(&Path) -> Result<(), ToolError>,
+) -> std::io::Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent)?;
     }
@@ -111,6 +134,14 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
             .write(true)
             .create_new(true)
             .open(&tmp)?;
+        let created = opened_path(&file, &tmp)?;
+        let final_path = match target.file_name() {
+            Some(name) => created.with_file_name(name),
+            None => created,
+        };
+        check(&final_path).map_err(|e| {
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string())
+        })?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
@@ -123,6 +154,57 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
     }
     result
+}
+
+/// The real path of the object `file` refers to, so checks bind to what was opened
+/// rather than to a name that can be re-pointed afterwards. Symlinks, junctions and
+/// other reparse points are resolved. `path` is the name it was opened by.
+pub fn opened_path(file: &std::fs::File, path: &Path) -> std::io::Result<PathBuf> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+        let _ = path;
+        let mut buf = vec![0u16; 512];
+        loop {
+            // SAFETY: valid open handle; `buf` holds `buf.len()` u16s.
+            let n = unsafe {
+                GetFinalPathNameByHandleW(
+                    file.as_raw_handle(),
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    0,
+                )
+            } as usize;
+            if n == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if n < buf.len() {
+                buf.truncate(n);
+                return Ok(PathBuf::from(std::ffi::OsString::from_wide(&buf)));
+            }
+            buf.resize(n + 1, 0);
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        // Resolve the name, then prove it still names the very object that is open.
+        let real = std::fs::canonicalize(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let (open, named) = (file.metadata()?, std::fs::metadata(&real)?);
+            if (open.dev(), open.ino()) != (named.dev(), named.ino()) {
+                return Err(std::io::Error::other(
+                    "the path changed while it was being opened",
+                ));
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = file;
+        Ok(real)
+    }
 }
 
 const BOM: &str = "\u{feff}";
@@ -218,6 +300,46 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("not a regular file"), "{err}");
+        }
+    }
+
+    #[test]
+    fn checks_bind_to_the_opened_object() {
+        let dir = tempfile::tempdir().unwrap();
+        let real_dir = std::fs::canonicalize(dir.path()).unwrap();
+        let file = dir.path().join("real.txt");
+        std::fs::write(&file, "x").unwrap();
+        let seen = Mutex::new(Vec::new());
+        let record = |p: &Path| -> Result<(), ToolError> {
+            seen.lock().unwrap().push(p.to_path_buf());
+            Ok(())
+        };
+        let deny = |_: &Path| -> Result<(), ToolError> {
+            Err(ToolError::ExecutionFailed("blocked".into()))
+        };
+
+        read_existing_checked(&file, &record).unwrap();
+        assert!(read_existing_checked(&file, &deny).is_err());
+        let new = dir.path().join("new.txt");
+        atomic_write_checked(&new, b"y", &record).unwrap();
+        let blocked = dir.path().join("blocked.txt");
+        assert!(atomic_write_checked(&blocked, b"y", &deny).is_err());
+        assert!(!blocked.exists());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [real_dir.join("real.txt"), real_dir.join("new.txt")]
+        );
+
+        // A link is checked as its target, not as its name.
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&file, dir.path().join("link.txt"));
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&file, dir.path().join("link.txt"));
+        if linked.is_ok() {
+            seen.lock().unwrap().clear();
+            read_existing_checked(&dir.path().join("link.txt"), &record).unwrap();
+            assert_eq!(*seen.lock().unwrap(), [real_dir.join("real.txt")]);
         }
     }
 

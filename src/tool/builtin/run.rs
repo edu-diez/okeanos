@@ -13,8 +13,9 @@
 //! - Completion is detected from process exit, not pipe EOF; a grandchild holding the pipe open
 //!   delays the result by at most `DRAIN_GRACE_MS`.
 //! - On timeout the whole process tree is killed (Unix: SIGTERM → grace → SIGKILL on the process
-//!   group; Windows: Job Object) and the output produced so far is returned with
-//!   `timed_out: true`. If the future is dropped (cancellation) the tree is killed as well.
+//!   group; Windows: Job Object, joined while the child is still suspended) and the output
+//!   produced so far is returned with `timed_out: true`. If the future is dropped
+//!   (cancellation) the tree is killed as well; a child that cannot be contained is not run.
 //! - stdin is closed, there is no TTY (Unix: the child starts a new session without a
 //!   controlling terminal) and secret-looking environment variables are not passed to the
 //!   child (set `OKEANOS_RUN_INHERIT_ENV=1` to disable scrubbing).
@@ -412,6 +413,9 @@ pub(super) fn spawn_piped_in_dir(
 
     // Backstop in case the guard below cannot run.
     cmd.kill_on_drop(true);
+    // Start suspended so the child joins its Job Object before it can start anything.
+    #[cfg(windows)]
+    cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
 
     #[cfg(unix)]
     {
@@ -459,7 +463,11 @@ pub(super) fn spawn_piped_in_dir(
     })?;
 
     // Kills the whole tree if the owning future is dropped (cancellation).
-    let guard = TreeGuard::new(&child);
+    let guard = TreeGuard::new(&mut child).map_err(|e| {
+        ToolError::ExecutionFailed(format!(
+            "failed to contain '{command}' for cancellation: {e}"
+        ))
+    })?;
 
     let stdout = child
         .stdout
@@ -625,14 +633,32 @@ pub(super) struct TreeGuard {
 }
 
 impl TreeGuard {
-    fn new(child: &Child) -> Self {
-        Self {
+    /// Take ownership of `child`'s tree. On Windows the child must have been created
+    /// suspended: it joins the Job Object before it runs, and is killed (and an error
+    /// returned) if it cannot join, so no descendant can escape containment.
+    fn new(child: &mut Child) -> std::io::Result<Self> {
+        #[cfg(windows)]
+        let job = {
+            let contained = child.raw_handle().and_then(job::Job::containing);
+            let started = match (&contained, child.id()) {
+                (Some(_), Some(pid)) => job::resume(pid),
+                _ => Err(std::io::Error::other(
+                    "could not assign the process to a Job Object",
+                )),
+            };
+            if let Err(e) = started {
+                let _ = child.start_kill();
+                return Err(e);
+            }
+            contained
+        };
+        Ok(Self {
             armed: true,
             #[cfg(unix)]
             pgid: child.id(),
             #[cfg(windows)]
-            job: child.raw_handle().and_then(job::Job::containing),
-        }
+            job,
+        })
     }
 
     pub(super) fn kill(&self) {
@@ -729,6 +755,45 @@ mod job {
         }
     }
 
+    /// Resume the threads of a process created suspended (a new process has one).
+    pub fn resume(pid: u32) -> std::io::Result<()> {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+        };
+        use windows_sys::Win32::System::Threading::{
+            OpenThread, ResumeThread, THREAD_SUSPEND_RESUME,
+        };
+        // SAFETY: plain Win32 calls; every handle opened here is closed here and
+        // `entry` is a valid struct with its size set.
+        unsafe {
+            let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+            if snapshot == INVALID_HANDLE_VALUE {
+                return Err(std::io::Error::last_os_error());
+            }
+            let mut entry: THREADENTRY32 = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<THREADENTRY32>() as u32;
+            let mut resumed = false;
+            let mut more = Thread32First(snapshot, &mut entry) != 0;
+            while more {
+                if entry.th32OwnerProcessID == pid {
+                    let thread = OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID);
+                    if !thread.is_null() {
+                        resumed |= ResumeThread(thread) != u32::MAX;
+                        CloseHandle(thread);
+                    }
+                }
+                more = Thread32Next(snapshot, &mut entry) != 0;
+            }
+            CloseHandle(snapshot);
+            if resumed {
+                Ok(())
+            } else {
+                Err(std::io::Error::other("could not resume the process"))
+            }
+        }
+    }
+
     impl Drop for Job {
         fn drop(&mut self) {
             // SAFETY: closing the handle we own exactly once.
@@ -754,8 +819,9 @@ pub(super) async fn terminate(child: &mut Child, guard: &TreeGuard) {
 }
 
 /// Run a prepared command to completion with the same bounded head/tail capture
-/// (stdout and stderr merged) and process-tree handling as `run`: on timeout the
-/// whole tree is stopped. Returns `None` as the status when it timed out.
+/// (stdout and stderr merged), scrubbed environment and process-tree handling as
+/// `run`: on timeout the whole tree is stopped. Returns `None` as the status when
+/// it timed out.
 pub(crate) async fn run_bounded(
     mut cmd: Command,
     limit: Duration,
@@ -764,6 +830,9 @@ pub(crate) async fn run_bounded(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    scrub_env(&mut cmd, None);
+    #[cfg(windows)]
+    cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_SUSPENDED);
     #[cfg(unix)]
     {
         // New session, so the whole tree can be signalled on timeout.
@@ -777,7 +846,7 @@ pub(crate) async fn run_bounded(
         }
     }
     let mut child = cmd.spawn()?;
-    let mut guard = TreeGuard::new(&child);
+    let mut guard = TreeGuard::new(&mut child)?;
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
     let readers = [
         child

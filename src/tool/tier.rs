@@ -101,7 +101,8 @@ fn builtin_registry_inner(
 
 /// Shrink `tools` in place after a mid-session downgrade to `tier`, so the
 /// registry matches what [`builtin_registry`] would have produced. Never adds
-/// tools a larger tier would have.
+/// tools a larger tier would have, and the simplified `edit` keeps the workspace
+/// scope of the one it replaces.
 pub fn downgrade_registry(
     tools: &mut ToolRegistry,
     tier: ModelTier,
@@ -111,7 +112,15 @@ pub fn downgrade_registry(
     if tier != ModelTier::Small {
         return;
     }
-    tools.register(EditTool::with_format(edit_format).simplified());
+    if let Some(edit) = tools.get("edit")
+        && let Some(current) = edit.as_any().downcast_ref::<EditTool>()
+    {
+        let simplified = EditTool::with_format(edit_format).simplified();
+        match current.workspace_scope() {
+            Some(scope) => tools.register(simplified.with_workspace_scope(scope.clone())),
+            None => tools.register(simplified),
+        }
+    }
     if tier.resource_tier(max_context) != ModelTier::Small {
         return;
     }
@@ -171,6 +180,42 @@ mod tests {
             let edit = reg.specs().into_iter().find(|s| s.name == "edit").unwrap();
             assert!(edit.input_schema.get("oneOf").is_none());
         }
+    }
+
+    #[test]
+    fn downgrade_keeps_the_edit_workspace_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let scope = crate::tool::workspace::WorkspaceScope::new(
+            dir.path(),
+            Vec::new(),
+            Default::default(),
+            true,
+            None,
+        )
+        .unwrap();
+        let mut reg = builtin_registry_with_workspace(
+            ModelTier::Mid,
+            ROOMY,
+            EditFormat::Diff,
+            &TodoList::new(),
+            scope.clone(),
+        );
+        downgrade_registry(&mut reg, ModelTier::Small, ROOMY, EditFormat::StrReplace);
+        let edit = reg.get("edit").unwrap();
+        let edit = edit.as_any().downcast_ref::<EditTool>().unwrap();
+        assert!(std::sync::Arc::ptr_eq(
+            edit.workspace_scope().unwrap(),
+            &scope
+        ));
+
+        let mut without_edit = ToolRegistry::new();
+        downgrade_registry(
+            &mut without_edit,
+            ModelTier::Small,
+            ROOMY,
+            EditFormat::StrReplace,
+        );
+        assert!(!without_edit.has("edit"));
     }
 
     #[test]

@@ -149,15 +149,25 @@ impl ProjectContext {
                     .min(SMALL_TIER_MAX_INSTRUCTION_BYTES),
                 _ => cfg.max_instruction_bytes,
             };
-            ctx.instructions = load_instructions(&dirs, budget);
+            ctx.instructions = load_instructions(&dirs, project_root, budget);
         }
 
         if cfg.enabled && tier != ModelTier::Small {
             let mut indexes = Vec::new();
             let project_dir = project_memory_dir(project_root);
-            indexes.push(load_index("Project", project_dir, cfg.max_index_lines));
+            indexes.push(load_index(
+                "Project",
+                project_dir,
+                Some(project_root),
+                cfg.max_index_lines,
+            ));
             if let Some(u) = user_dir {
-                indexes.push(load_index("User", u.join("memory"), cfg.max_index_lines));
+                indexes.push(load_index(
+                    "User",
+                    u.join("memory"),
+                    None,
+                    cfg.max_index_lines,
+                ));
             }
             ctx.memory = Some(indexes);
         }
@@ -255,16 +265,18 @@ fn walk_dirs(project_root: &Path, cwd: &Path) -> Vec<PathBuf> {
 }
 
 /// Read the first instruction file found in each directory, then apply the
-/// byte budget giving priority to the last (closest) files.
-fn load_instructions(dirs: &[PathBuf], budget: usize) -> Vec<InstructionFile> {
+/// byte budget giving priority to the last (closest) files. Files in directories
+/// under `project_root` must resolve inside it.
+fn load_instructions(dirs: &[PathBuf], project_root: &Path, budget: usize) -> Vec<InstructionFile> {
     let mut found: Vec<(PathBuf, String)> = Vec::new();
     for dir in dirs {
+        let confine = dir.starts_with(project_root).then_some(project_root);
         for name in INSTRUCTION_FILES {
             let path = dir.join(name);
             if !path.is_file() {
                 continue;
             }
-            match std::fs::read_to_string(&path) {
+            match read_confined(&path, confine) {
                 Ok(text) if !text.trim().is_empty() => found.push((path, text)),
                 Ok(_) => {}
                 Err(e) => tracing::warn!("skipping instruction file {}: {e}", path.display()),
@@ -290,8 +302,21 @@ fn load_instructions(dirs: &[PathBuf], budget: usize) -> Vec<InstructionFile> {
     out
 }
 
-fn load_index(label: &'static str, dir: PathBuf, max_lines: usize) -> MemoryIndex {
-    let raw = std::fs::read_to_string(dir.join(MEMORY_INDEX_FILE)).unwrap_or_default();
+fn load_index(
+    label: &'static str,
+    dir: PathBuf,
+    confine: Option<&Path>,
+    max_lines: usize,
+) -> MemoryIndex {
+    let path = dir.join(MEMORY_INDEX_FILE);
+    let raw = match read_confined(&path, confine) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            tracing::warn!("skipping memory index {}: {e}", path.display());
+            String::new()
+        }
+    };
     let mut truncated = false;
     let mut content = String::new();
     for (i, line) in raw.lines().enumerate() {
@@ -308,6 +333,22 @@ fn load_index(label: &'static str, dir: PathBuf, max_lines: usize) -> MemoryInde
         content,
         truncated,
     }
+}
+
+/// Read `path` as text; with `root`, refuse it unless it resolves inside `root`, so a
+/// repository link cannot pull a file from elsewhere into the prompt.
+fn read_confined(path: &Path, root: Option<&Path>) -> std::io::Result<String> {
+    if let Some(root) = root {
+        let target = std::fs::canonicalize(path)?;
+        if !target.starts_with(std::fs::canonicalize(root)?) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                format!("it resolves outside the project ({})", target.display()),
+            ));
+        }
+        return std::fs::read_to_string(target);
+    }
+    std::fs::read_to_string(path)
 }
 
 /// Longest prefix of `s` that is at most `max` bytes and ends on a char boundary.
@@ -385,6 +426,32 @@ mod tests {
         assert_eq!(ctx.instructions[0].content.len(), 20);
         assert_eq!(ctx.instructions[0].omitted_bytes, 80);
         assert!(ctx.render().contains("[truncated: 80 bytes omitted"));
+    }
+
+    #[test]
+    fn links_out_of_the_project_are_not_loaded() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().join("repo");
+        let secret = tmp.path().join("private.txt");
+        write(&secret, "outside secret");
+        std::fs::create_dir_all(project_memory_dir(&root)).unwrap();
+        #[cfg(unix)]
+        let link = |src: &Path, dst: &Path| std::os::unix::fs::symlink(src, dst);
+        #[cfg(windows)]
+        let link = |src: &Path, dst: &Path| std::os::windows::fs::symlink_file(src, dst);
+        // Creating symlinks needs a privilege on some Windows hosts.
+        if link(&secret, &root.join("AGENTS.md")).is_err() {
+            return;
+        }
+        link(&secret, &project_memory_dir(&root).join(MEMORY_INDEX_FILE)).unwrap();
+        let ctx = ProjectContext::load(
+            &root,
+            &root,
+            None,
+            ModelTier::Frontier,
+            &MemoryConfig::default(),
+        );
+        assert!(!ctx.render().contains("outside secret"), "{}", ctx.render());
     }
 
     #[test]

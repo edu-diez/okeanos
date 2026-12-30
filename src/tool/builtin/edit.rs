@@ -103,6 +103,12 @@ impl EditTool {
         self
     }
 
+    pub(crate) fn workspace_scope(
+        &self,
+    ) -> Option<&std::sync::Arc<crate::tool::workspace::WorkspaceScope>> {
+        self.scope.as_ref()
+    }
+
     fn simple_spec(&self) -> ToolSpec {
         let (description, properties, required) = match self.default_format {
             EditFormat::StrReplace => (
@@ -208,8 +214,12 @@ impl Tool for EditTool {
         // Write the new content
         let bytes = text_format.restore(&new_content);
         let write_path = path.clone();
+        let scope = self.scope.clone();
         tokio::task::spawn_blocking(move || {
-            fsio::atomic_write(&write_path, &bytes)?;
+            fsio::atomic_write_checked(&write_path, &bytes, &|real| match &scope {
+                Some(scope) => scope.guard_write(real),
+                None => crate::tool::workspace::guard_write(real),
+            })?;
             fsio::record(&write_path, &bytes);
             Ok::<_, std::io::Error>(())
         })

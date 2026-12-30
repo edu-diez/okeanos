@@ -90,6 +90,7 @@ impl<M: Model + 'static> ReactLoop<M> {
         mut self,
         scope: Arc<crate::tool::workspace::WorkspaceScope>,
     ) -> Self {
+        self.policy.set_base_dir(scope.base_dir());
         self.workspace_scope = Some(scope);
         self.refresh_tool_overhead();
         self
@@ -297,6 +298,9 @@ impl<M: Model + 'static> ReactLoop<M> {
     /// Set the permission policy used to gate tool execution.
     pub fn with_policy(mut self, policy: Policy) -> Self {
         self.policy = policy;
+        if let Some(scope) = &self.workspace_scope {
+            self.policy.set_base_dir(scope.base_dir());
+        }
         self
     }
 

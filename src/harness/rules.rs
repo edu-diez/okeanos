@@ -21,6 +21,9 @@ pub const RUN_TOOL: &str = "run";
 /// POSIX-style shells whose `-c "<script>"` is analysed into simple commands.
 const SHELL_PROGRAMS: &[&str] = &["sh", "bash", "zsh", "dash", "ash", "ksh"];
 
+/// Shells whose command lines are never analysed (different quoting and escapes).
+const OPAQUE_SHELL_PROGRAMS: &[&str] = &["cmd", "powershell", "pwsh"];
+
 /// Shell builtins that neither run other programs nor touch files; dropped
 /// from a script's segments so `cd src && cargo test` is judged by `cargo test`.
 const HARMLESS_BUILTINS: &[&str] = &["cd", "pwd", "true", "false", ":", "echo"];
@@ -356,6 +359,12 @@ pub struct RunCall {
     /// simple commands it runs. `None` for everything else (including shell
     /// scripts that are opaque to the analysis).
     script: Option<Vec<RunCall>>,
+    /// The command names an executable by path (`./cargo`, `C:\x\git.exe`) rather than
+    /// a bare name resolved on `PATH`; name-based allow rules and grants never cover it.
+    qualified: bool,
+    /// A shell whose script the analysis cannot see into: `cmd`, PowerShell, or a
+    /// POSIX `-c` script that does not split into simple commands.
+    opaque_shell: bool,
 }
 
 impl RunCall {
@@ -403,6 +412,9 @@ impl RunCall {
         } else {
             None
         };
+        let opaque_shell = OPAQUE_SHELL_PROGRAMS.contains(&program.as_str())
+            || (SHELL_PROGRAMS.contains(&program.as_str())
+                && shell_script_arg(&argv).is_some_and(|s| split_script(s).is_none()));
 
         Some(Self {
             program,
@@ -411,7 +423,18 @@ impl RunCall {
             normalized_line,
             args_lower,
             script,
+            qualified: command.contains(['/', '\\']),
+            opaque_shell,
         })
+    }
+
+    /// Whether the call, or a command inside its script, is a shell whose commands
+    /// cannot be checked against `run:<pattern>` rules.
+    pub fn is_opaque_shell(&self) -> bool {
+        self.opaque_shell
+            || self
+                .script_leaves()
+                .is_some_and(|leaves| leaves.iter().any(|c| c.opaque_shell))
     }
 
     /// The simple commands behind a parsed `sh -c "<script>"` call, with
@@ -430,8 +453,11 @@ impl RunCall {
     }
 
     /// Session-grant / allow-rule key, e.g. `run:cargo test`. `None` when the
-    /// subcommand could not be determined.
+    /// subcommand could not be determined or the executable is named by path.
     pub fn key(&self) -> Option<String> {
+        if self.qualified {
+            return None;
+        }
         self.normalized_line.as_ref()?;
         Some(match &self.sub {
             Some(sub) => format!("{RUN_TOOL}:{} {sub}", self.program),
@@ -562,7 +588,9 @@ impl Subjects {
             if *n != call.raw_line {
                 all.push(n.clone());
             }
-            strict.push(n.clone());
+            if !call.qualified {
+                strict.push(n.clone());
+            }
         }
         for leaf in call.script_leaves().unwrap_or_default() {
             for line in [Some(&leaf.raw_line), leaf.normalized_line.as_ref()]
@@ -583,6 +611,12 @@ impl Subjects {
 
     /// Build the subjects of a call.
     pub fn of(tool: &str, args: &Value) -> Self {
+        Self::of_in(tool, args, None)
+    }
+
+    /// Build the subjects of a call whose relative paths the tool resolves against
+    /// `base` (its workspace); the process working directory when `None`.
+    pub fn of_in(tool: &str, args: &Value, base: Option<&std::path::Path>) -> Self {
         if tool == "web_fetch" {
             let Some(url) = args
                 .get("url")
@@ -609,8 +643,19 @@ impl Subjects {
         };
         let rel = normalize_path(path);
         let mut all = vec![rel];
-        if let Ok(cwd) = std::env::current_dir() {
-            let abs = normalize_path(&cwd.join(path).to_string_lossy());
+        let base = base
+            .map(std::path::Path::to_path_buf)
+            .or_else(|| std::env::current_dir().ok());
+        if let Some(base) = base {
+            let abs = normalize_path(&base.join(path).to_string_lossy());
+            // Canonical Windows paths carry a verbatim prefix rules never spell out.
+            let abs = match abs.strip_prefix("//?/") {
+                Some(rest) => match rest.strip_prefix("UNC/") {
+                    Some(unc) => format!("//{unc}"),
+                    None => rest.to_string(),
+                },
+                None => abs,
+            };
             if !all.contains(&abs) {
                 all.push(abs);
             }
@@ -750,6 +795,21 @@ impl Rules {
 
     pub fn allowed_by(&self, tool: &str, subjects: &Subjects) -> bool {
         self.allow.iter().any(|r| r.matches(tool, subjects, true))
+    }
+
+    /// First `deny` rule naming specific commands (`run:<pattern>`), which an opaque
+    /// shell script could hide.
+    pub fn deny_command_rule(&self, tool: &str) -> Option<&Rule> {
+        self.deny
+            .iter()
+            .find(|r| r.pattern.is_some() && r.tool_matches(tool))
+    }
+
+    /// Whether an `ask` rule names specific commands (`run:<pattern>`).
+    pub fn has_ask_command_rule(&self, tool: &str) -> bool {
+        self.ask
+            .iter()
+            .any(|r| r.pattern.is_some() && r.tool_matches(tool))
     }
 }
 

@@ -175,6 +175,20 @@ mod tests {
         assert!(!fail.passed && fail.note.contains("FAILED") && fail.output.contains("boom"));
     }
 
+    #[tokio::test]
+    async fn verifier_does_not_inherit_secret_variables() {
+        // SAFETY: test-only; the name is unique to this test.
+        unsafe { std::env::set_var("VERIFY_TEST_API_KEY", "leaked-value") };
+        let print = if cfg!(windows) {
+            "echo [%VERIFY_TEST_API_KEY%] && exit 1"
+        } else {
+            "echo [$VERIFY_TEST_API_KEY] && exit 1"
+        };
+        let out = run(&cfg(print), &std::env::temp_dir()).await;
+        assert!(!out.passed);
+        assert!(!out.note.contains("leaked-value"), "{}", out.note);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn timeout_kills_processes_the_verifier_started() {

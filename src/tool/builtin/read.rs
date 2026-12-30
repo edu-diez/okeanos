@@ -97,12 +97,18 @@ impl Tool for ReadTool {
             None => crate::tool::workspace::guard_read(&path_buf)?,
         }
         let read_path = path_buf.clone();
-        let bytes = tokio::task::spawn_blocking(move || fsio::read_existing(&read_path))
-            .await
-            .map_err(|e| ToolError::ExecutionFailed(format!("read task failed: {e}")))??
-            .ok_or_else(|| {
-                ToolError::ExecutionFailed(format!("failed to read '{path}': file not found"))
-            })?;
+        let scope = self.scope.clone();
+        let bytes = tokio::task::spawn_blocking(move || {
+            fsio::read_existing_checked(&read_path, &|real| match &scope {
+                Some(scope) => scope.guard_read(real),
+                None => crate::tool::workspace::guard_read(real),
+            })
+        })
+        .await
+        .map_err(|e| ToolError::ExecutionFailed(format!("read task failed: {e}")))??
+        .ok_or_else(|| {
+            ToolError::ExecutionFailed(format!("failed to read '{path}': file not found"))
+        })?;
         if bytes[..bytes.len().min(8192)].contains(&0) {
             return Err(ToolError::ExecutionFailed(format!(
                 "'{path}' looks like a binary file ({} bytes)",

@@ -17,6 +17,15 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 - Post-edit verification captures output with the same bounds as `run` and kills processes the command started when it times out.
 - Config values containing non-ASCII text (for example a path with `é`) are no longer corrupted by secret substitution.
 - Edit and write previews render their diff off the async runtime and never build the full text of a huge diff.
+- After an adaptive tier downgrade, `edit` keeps writing in the session's workspace (ACP session or TUI worktree) instead of the launch directory.
+- `cmd`, PowerShell and unanalysable `sh -c` command lines can no longer hide a command covered by a `run:<pattern>` deny or ask rule: they are denied, or always ask, while such a rule exists.
+- Allow rules and allow-always grants for a command name (`run:cargo test`) no longer cover an executable named by path (`./cargo test`).
+- Absolute-path permission rules now match relative paths as the tools resolve them in an ACP session or worktree, not against the process working directory.
+- Project `AGENTS.md`/`CLAUDE.md` and `MEMORY.md` files that are symlinks leading outside the project are no longer loaded into the prompt.
+- Post-edit verification commands no longer inherit secret-looking environment variables.
+- `read`, `write` and `edit` re-check the file actually opened or created, so a path swapped for a link after the permission check cannot redirect them.
+- On Windows, `run` and verification children join their Job Object before they start running, and a child that cannot be contained is not run.
+- When an ACP client disconnects, queued prompts are discarded instead of starting new turns.
 
 ## [0.54.1]
 
