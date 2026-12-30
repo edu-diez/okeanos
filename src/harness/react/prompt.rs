@@ -138,8 +138,16 @@ impl<M: Model + 'static> ReactLoop<M> {
         let config = self.conversation.selective_config().clone();
         let counter = crate::context::tokens::TokenCounter;
 
-        let mut files =
-            crate::context::selective::expand_mentions(&project_root, prompt, &config, &counter);
+        let mut files = crate::context::selective::expand_mentions(
+            &project_root,
+            prompt,
+            &config,
+            &counter,
+            &|path| match &self.workspace_scope {
+                Some(scope) => scope.guard_read(path).is_ok(),
+                None => crate::tool::workspace::guard_read(path).is_ok(),
+            },
+        );
 
         if config.auto_scan {
             let terms = self.build_search_terms(prompt);

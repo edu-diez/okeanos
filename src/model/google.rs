@@ -861,6 +861,7 @@ impl Model for GoogleModel {
 pub(crate) struct SseStream {
     inner: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
     buffer: Vec<u8>,
+    received: usize,
     pending_function_calls: Vec<StreamingFunctionCall>,
     finished: bool,
     usage: Option<Usage>,
@@ -874,6 +875,7 @@ impl SseStream {
         Self {
             inner: Box::pin(byte_stream),
             buffer: Vec::new(),
+            received: 0,
             pending_function_calls: Vec::new(),
             finished: false,
             usage: None,
@@ -1036,6 +1038,14 @@ impl Stream for SseStream {
             // Need more data from the underlying stream
             match Pin::new(&mut this.inner).poll_next(cx) {
                 std::task::Poll::Ready(Some(Ok(bytes))) => {
+                    if let Err(e) = super::model_trait::check_sse_bytes(
+                        &this.buffer,
+                        &mut this.received,
+                        bytes.len(),
+                    ) {
+                        this.finished = true;
+                        return std::task::Poll::Ready(Some(Err(e)));
+                    }
                     this.buffer.extend_from_slice(&bytes);
                     continue;
                 }

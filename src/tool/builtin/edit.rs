@@ -498,13 +498,16 @@ struct DiffHunk<'a> {
 fn parse_hunk_header(line: &str) -> Result<(usize, usize, usize, usize), ToolError> {
     // Format: @@ -old_start,old_count +new_start,new_count @@
     let line = line.trim();
-    if !line.starts_with("@@") || !line.ends_with("@@") {
+    let Some(inner) = line
+        .strip_prefix("@@")
+        .and_then(|rest| rest.strip_suffix("@@"))
+    else {
         return Err(ToolError::InvalidArgs(format!(
             "invalid hunk header: {line}"
         )));
-    }
+    };
 
-    let inner = line[3..line.len() - 3].trim();
+    let inner = inner.trim();
     let parts: Vec<&str> = inner.split_whitespace().collect();
     if parts.len() != 2 {
         return Err(ToolError::InvalidArgs(format!(
@@ -537,11 +540,19 @@ fn parse_hunk_header(line: &str) -> Result<(usize, usize, usize, usize), ToolErr
 /// Validate that a diff can be applied to the original content.
 fn validate_diff<'a>(original: &str, hunks: &[DiffHunk<'a>]) -> Result<(), ToolError> {
     let original_lines: Vec<&str> = original.lines().collect();
+    let mut prev_end = 0;
 
     for hunk in hunks {
         // Check bounds (1-indexed in diff, 0-indexed in vec)
         let start = hunk.old_start.saturating_sub(1);
-        let end = start + hunk.old_count;
+        if hunk.old_start == 0 && hunk.old_count > 0 {
+            return Err(ToolError::InvalidArgs(
+                "hunk starts at line 0 but removes or keeps existing lines".into(),
+            ));
+        }
+        let end = start.checked_add(hunk.old_count).ok_or_else(|| {
+            ToolError::InvalidArgs(format!("hunk line count {} is too large", hunk.old_count))
+        })?;
 
         if start > original_lines.len() {
             return Err(ToolError::InvalidArgs(format!(
@@ -558,6 +569,15 @@ fn validate_diff<'a>(original: &str, hunks: &[DiffHunk<'a>]) -> Result<(), ToolE
                 original_lines.len()
             )));
         }
+
+        if start < prev_end {
+            return Err(ToolError::InvalidArgs(format!(
+                "hunk at line {} overlaps or precedes the previous hunk; \
+                 hunks must be in order and must not overlap",
+                hunk.old_start
+            )));
+        }
+        prev_end = end;
 
         // Verify context lines match
         // Track original line index separately from hunk line index
@@ -584,6 +604,24 @@ fn validate_diff<'a>(original: &str, hunks: &[DiffHunk<'a>]) -> Result<(), ToolE
             }
             // '+' lines are additions - don't increment orig_idx
         }
+
+        let old_lines = hunk
+            .lines
+            .iter()
+            .filter(|l| l.starts_with(' ') || l.starts_with('-'))
+            .count();
+        let new_lines = hunk
+            .lines
+            .iter()
+            .filter(|l| l.starts_with(' ') || l.starts_with('+'))
+            .count();
+        if old_lines != hunk.old_count || new_lines != hunk._new_count {
+            return Err(ToolError::InvalidArgs(format!(
+                "hunk at line {} declares {} old and {} new lines but its body has \
+                 {old_lines} old and {new_lines} new lines",
+                hunk.old_start, hunk.old_count, hunk._new_count
+            )));
+        }
     }
 
     Ok(())
@@ -598,7 +636,15 @@ fn apply_diff<'a>(original: &str, hunks: &[DiffHunk<'a>]) -> Result<String, Tool
     let mut line_offset: isize = 0; // Track line shifts from previous hunks
 
     for hunk in hunks {
-        let start = (hunk.old_start as isize - 1 + line_offset) as usize;
+        let start = isize::try_from(hunk.old_start.saturating_sub(1))
+            .ok()
+            .and_then(|s| s.checked_add(line_offset))
+            .and_then(|s| usize::try_from(s).ok())
+            .ok_or_else(|| {
+                ToolError::ExecutionFailed(
+                    "diff application failed: hunk bounds changed during application".into(),
+                )
+            })?;
         let old_count = hunk.old_count;
 
         // Build new lines from hunk
@@ -615,18 +661,18 @@ fn apply_diff<'a>(original: &str, hunks: &[DiffHunk<'a>]) -> Result<String, Tool
         }
 
         // Replace the old lines with new lines
-        let end = start + old_count;
+        let end = start.saturating_add(old_count);
         if end > original_lines.len() {
             return Err(ToolError::ExecutionFailed(
                 "diff application failed: hunk bounds changed during application".into(),
             ));
         }
 
-        original_lines.splice(start..end, new_lines.iter().cloned());
+        let inserted = new_lines.len();
+        original_lines.splice(start..end, new_lines);
 
         // Update offset for subsequent hunks
-        let new_count = hunk._new_count;
-        line_offset += new_count as isize - old_count as isize;
+        line_offset += inserted as isize - old_count as isize;
     }
 
     let mut result = original_lines.join("\n");
@@ -1017,6 +1063,30 @@ mod tests {
         assert!(result.is_err());
         let err = result.unwrap_err().to_string();
         assert!(err.contains("spans to line") || err.contains("starts at line"));
+    }
+
+    #[test]
+    fn diff_body_must_match_declared_counts() {
+        let err = apply_diff_with_validation("a\nb\nc\n", "@@ -1,3 +1,1 @@\n a\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("declares 3 old"), "{err}");
+    }
+
+    #[test]
+    fn malformed_or_overlapping_hunks_are_errors_not_panics() {
+        for patch in [
+            "@@ @@\n a\n",
+            "@@ \n a\n",
+            "@@ -0,1 +0,1 @@\n a\n",
+            format!("@@ -1,{} +1,1 @@\n a\n", usize::MAX).as_str(),
+            "@@ -1,2 +1,2 @@\n a\n b\n@@ -2,1 +2,1 @@\n b\n",
+        ] {
+            assert!(
+                apply_diff_with_validation("a\nb\nc\n", patch).is_err(),
+                "{patch:?}"
+            );
+        }
     }
 
     #[tokio::test]

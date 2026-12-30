@@ -107,10 +107,9 @@ impl<M: Model + 'static> ReactLoop<M> {
     async fn preview_diff(&self, tool_call: &ToolCall) -> Option<FileDiff> {
         let tool = self.tools.get(&tool_call.name)?;
         let args = tool_call.args.clone();
-        let change = tokio::task::spawn_blocking(move || tool.preview(&args))
+        tokio::task::spawn_blocking(move || tool.preview(&args).map(|change| change.to_diff()))
             .await
-            .ok()??;
-        Some(change.to_diff())
+            .ok()?
     }
 
     /// Tell renderers what an allowed call is about to change. Ephemeral: broadcast only,

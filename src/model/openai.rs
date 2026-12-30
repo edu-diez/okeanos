@@ -570,6 +570,7 @@ impl Model for OpenRouterModel {
 pub(crate) struct SseStream {
     inner: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
     buffer: Vec<u8>,
+    received: usize,
     pending_tool_calls: Vec<StreamingToolCall>,
     finished: bool,
     usage: Option<Usage>,
@@ -583,6 +584,7 @@ impl SseStream {
         Self {
             inner: Box::pin(byte_stream),
             buffer: Vec::new(),
+            received: 0,
             pending_tool_calls: Vec::new(),
             finished: false,
             usage: None,
@@ -760,6 +762,14 @@ impl Stream for SseStream {
             // Need more data from the underlying stream
             match Pin::new(&mut this.inner).poll_next(cx) {
                 std::task::Poll::Ready(Some(Ok(bytes))) => {
+                    if let Err(e) = super::model_trait::check_sse_bytes(
+                        &this.buffer,
+                        &mut this.received,
+                        bytes.len(),
+                    ) {
+                        this.finished = true;
+                        return std::task::Poll::Ready(Some(Err(e)));
+                    }
                     this.buffer.extend_from_slice(&bytes);
                     continue;
                 }
@@ -1094,6 +1104,30 @@ mod tests {
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0]["type"], "function");
         assert_eq!(request["tool_choice"], "auto");
+    }
+
+    #[tokio::test]
+    async fn oversized_sse_line_fails_without_flushing_tool_calls() {
+        use futures::StreamExt;
+        let tool_delta = Bytes::from_static(
+            b"data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c\",\"function\":{\"name\":\"run\",\"arguments\":\"{\\\"cmd\\\"\"}}]}}]}\n",
+        );
+        let filler = Bytes::from(vec![b'a'; 1024 * 1024]);
+        let chunks = std::iter::once(tool_delta)
+            .chain(std::iter::repeat_n(filler, 18))
+            .map(Ok::<_, reqwest::Error>);
+        let items: Vec<_> = SseStream::new(futures::stream::iter(chunks))
+            .collect()
+            .await;
+        assert!(
+            items
+                .iter()
+                .all(|i| !matches!(i, Ok(c) if c.tool_calls.is_some()))
+        );
+        assert!(matches!(items.last(), Some(Err(ModelError::Streaming(_)))));
+
+        let mut received = crate::model::model_trait::MAX_SSE_RESPONSE_BYTES;
+        assert!(crate::model::model_trait::check_sse_bytes(&[], &mut received, 1).is_err());
     }
 
     #[test]

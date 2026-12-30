@@ -358,6 +358,36 @@ pub struct ModelStreamChunk {
     pub truncated: bool,
 }
 
+/// Longest unterminated SSE line a provider stream buffers before failing.
+pub const MAX_SSE_LINE_BYTES: usize = 16 * 1024 * 1024;
+
+/// Most bytes one provider response stream may deliver before failing, whatever
+/// the requested token limit (a provider that ignores it cannot grow memory forever).
+pub const MAX_SSE_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
+
+/// Account for `incoming` new bytes and fail when the partial SSE line in `buffer`
+/// (no newline yet) exceeds [`MAX_SSE_LINE_BYTES`] or the response total exceeds
+/// [`MAX_SSE_RESPONSE_BYTES`]. The error is not retryable, and pending tool calls
+/// are never flushed after it.
+pub(crate) fn check_sse_bytes(
+    buffer: &[u8],
+    received: &mut usize,
+    incoming: usize,
+) -> Result<(), ModelError> {
+    if buffer.len() > MAX_SSE_LINE_BYTES {
+        return Err(ModelError::Streaming(format!(
+            "provider sent an SSE line longer than {MAX_SSE_LINE_BYTES} bytes; aborting the response"
+        )));
+    }
+    *received = received.saturating_add(incoming);
+    if *received > MAX_SSE_RESPONSE_BYTES {
+        return Err(ModelError::Streaming(format!(
+            "provider response exceeded {MAX_SSE_RESPONSE_BYTES} bytes; aborting the response"
+        )));
+    }
+    Ok(())
+}
+
 /// Errors from model providers.
 #[derive(Debug, Clone, Error)]
 pub enum ModelError {

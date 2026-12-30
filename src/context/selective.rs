@@ -335,12 +335,14 @@ pub fn extract_mentions(prompt: &str) -> Vec<String> {
 /// Read files explicitly mentioned with `@path` in the prompt.
 ///
 /// Paths are resolved under `project_root`; anything that escapes it, is not a
-/// regular file, or is not valid UTF-8 is skipped.
+/// regular file, is refused by `allow_read` (checked on both the mentioned and the
+/// resolved path) or is not valid UTF-8 is skipped.
 pub fn expand_mentions(
     project_root: &Path,
     prompt: &str,
     config: &SelectiveContextConfig,
     token_counter: &TokenCounter,
+    allow_read: &dyn Fn(&Path) -> bool,
 ) -> Vec<IncludedFile> {
     let Ok(root) = project_root.canonicalize() else {
         return Vec::new();
@@ -350,10 +352,14 @@ pub fn expand_mentions(
         if results.len() >= config.max_files {
             break;
         }
-        let Ok(full) = root.join(&mention).canonicalize() else {
+        let joined = root.join(&mention);
+        let Ok(full) = joined.canonicalize() else {
             continue;
         };
         if !full.starts_with(&root) || !full.is_file() {
+            continue;
+        }
+        if !allow_read(&joined) || !allow_read(&full) {
             continue;
         }
         let Ok(content) = std::fs::read_to_string(&full) else {
@@ -669,6 +675,23 @@ mod tests {
             "see @src/a.rs and @../secret.txt",
             &config,
             &TokenCounter,
+            &|_| true,
+        );
+        assert_eq!(files.len(), 1);
+        assert!(files[0].content.contains("fn a()"));
+    }
+
+    #[test]
+    fn test_expand_mentions_applies_read_guard() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join(".env"), "API_KEY=x").unwrap();
+        fs::write(dir.path().join("a.rs"), "fn a() {}").unwrap();
+        let files = expand_mentions(
+            dir.path(),
+            "see @.env and @a.rs",
+            &SelectiveContextConfig::default(),
+            &TokenCounter,
+            &|p| !crate::tool::workspace::is_secret_path(p),
         );
         assert_eq!(files.len(), 1);
         assert!(files[0].content.contains("fn a()"));

@@ -38,8 +38,10 @@ mod inner {
                 out.push('{');
                 i += 1;
             } else {
-                out.push(bytes[i] as char);
-                i += 1;
+                // Copy up to the next '{' as a whole &str so multi-byte UTF-8 stays intact.
+                let next = value[i..].find('{').map_or(value.len(), |n| i + n);
+                out.push_str(&value[i..next]);
+                i = next;
             }
         }
 

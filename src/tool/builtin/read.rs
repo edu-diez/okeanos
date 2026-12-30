@@ -120,7 +120,7 @@ impl Tool for ReadTool {
                     "no outline for this file type: '{path}'; use read without outline=true"
                 )));
             };
-            fsio::record(std::path::Path::new(path), &bytes);
+            fsio::record(&path_buf, &bytes);
             let (output, truncated) = super::truncate_output(&output, MAX_READ_BYTES);
             return Ok(ToolExecutionResult {
                 output,
@@ -131,7 +131,7 @@ impl Tool for ReadTool {
                 images: Vec::new(),
             });
         }
-        fsio::record(std::path::Path::new(path), &bytes);
+        fsio::record(&path_buf, &bytes);
         let content = String::from_utf8_lossy(&bytes);
 
         let (mut output, truncated) = format_window(&content, offset, limit);
@@ -207,6 +207,27 @@ mod tests {
     use serde_json::json;
     use std::fs;
     use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn scoped_relative_read_stamps_the_resolved_path() {
+        let dir = tempdir().unwrap();
+        fs::write(dir.path().join("scoped-stamp.txt"), "v1\n").unwrap();
+        let scope = crate::tool::workspace::WorkspaceScope::new(
+            dir.path(),
+            [],
+            crate::tool::sandbox::SandboxPolicy::default(),
+            true,
+            None,
+        )
+        .unwrap();
+        ReadTool::new()
+            .with_workspace_scope(scope.clone())
+            .execute(json!({"path": "scoped-stamp.txt"}))
+            .await
+            .unwrap();
+        let resolved = scope.resolve_path(std::path::Path::new("scoped-stamp.txt"));
+        assert!(fsio::check_unchanged(&resolved, b"v2\n").is_err());
+    }
 
     #[tokio::test]
     async fn test_read_tool_basic() {

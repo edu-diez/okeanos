@@ -311,19 +311,99 @@ pub(crate) async fn acp_new_session(
     ))
 }
 
+/// Longest JSON-RPC message accepted from the client; longer ones are skipped.
+const MAX_ACP_FRAME_BYTES: usize = 64 * 1024 * 1024;
+/// Messages queued behind a stalled stdout before the client is treated as gone.
+const MAX_ACP_OUTPUT_BACKLOG: usize = 10_000;
+
+enum AcpFrame {
+    Line(String),
+    TooLong(usize),
+    Eof,
+}
+
+/// Read one newline-delimited frame, holding at most `max` bytes of it in memory.
+async fn read_acp_frame<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    max: usize,
+) -> std::io::Result<AcpFrame> {
+    use tokio::io::AsyncBufReadExt;
+    let mut buf = Vec::new();
+    let mut total = 0usize;
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if total == 0 {
+                return Ok(AcpFrame::Eof);
+            }
+            break;
+        }
+        let (chunk, done) = match available.iter().position(|b| *b == b'\n') {
+            Some(i) => (&available[..=i], true),
+            None => (available, false),
+        };
+        let n = chunk.len();
+        total += n;
+        if total <= max {
+            buf.extend_from_slice(chunk);
+        } else {
+            buf = Vec::new();
+        }
+        reader.consume(n);
+        if done {
+            break;
+        }
+    }
+    if total > max {
+        return Ok(AcpFrame::TooLong(total));
+    }
+    if buf.last() == Some(&b'\n') {
+        buf.pop();
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+    }
+    String::from_utf8(buf)
+        .map(AcpFrame::Line)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
 /// Agent Client Protocol server over stdio (newline-delimited JSON-RPC).
 /// stdout carries protocol messages only; diagnostics go to stderr.
 pub(crate) async fn run_acp(cli: &Cli, config: &Config) -> anyhow::Result<()> {
     use okeanos::acp::{self, AcpRequest};
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<serde_json::Value>();
+    // Resolves once the writer stops (stdout closed or the client stopped reading).
+    let (gone_tx, mut gone_rx) = tokio::sync::oneshot::channel::<()>();
     let writer = tokio::spawn(async move {
+        let _gone = gone_tx;
         let mut stdout = tokio::io::stdout();
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(100));
         while let Some(msg) = out_rx.recv().await {
             let mut line = msg.to_string();
             line.push('\n');
-            if stdout.write_all(line.as_bytes()).await.is_err() || stdout.flush().await.is_err() {
+            let write = async {
+                stdout.write_all(line.as_bytes()).await?;
+                stdout.flush().await
+            };
+            tokio::pin!(write);
+            let written = loop {
+                tokio::select! {
+                    r = &mut write => break r.is_ok(),
+                    _ = tick.tick() => {
+                        if out_rx.len() > MAX_ACP_OUTPUT_BACKLOG {
+                            eprintln!(
+                                "[ACP] client is not reading output ({} messages queued); disconnecting",
+                                out_rx.len()
+                            );
+                            break false;
+                        }
+                    }
+                }
+            };
+            if !written {
                 break;
             }
         }
@@ -332,9 +412,23 @@ pub(crate) async fn run_acp(cli: &Cli, config: &Config) -> anyhow::Result<()> {
     let pending: AcpPending = Arc::default();
     let mut sessions: std::collections::HashMap<String, AcpSession> =
         std::collections::HashMap::new();
-    let mut lines = tokio::io::BufReader::new(tokio::io::stdin()).lines();
+    let mut reader = tokio::io::BufReader::new(tokio::io::stdin());
 
-    while let Some(line) = lines.next_line().await? {
+    loop {
+        let frame = tokio::select! {
+            frame = read_acp_frame(&mut reader, MAX_ACP_FRAME_BYTES) => frame?,
+            _ = &mut gone_rx => break,
+        };
+        let line = match frame {
+            AcpFrame::Eof => break,
+            AcpFrame::TooLong(n) => {
+                eprintln!(
+                    "[ACP] ignoring message of {n} bytes (limit {MAX_ACP_FRAME_BYTES} bytes)"
+                );
+                continue;
+            }
+            AcpFrame::Line(line) => line,
+        };
         if line.trim().is_empty() {
             continue;
         }
@@ -418,18 +512,45 @@ pub(crate) async fn run_acp(cli: &Cli, config: &Config) -> anyhow::Result<()> {
         }
     }
 
-    // Stdin closed: let running turns finish so their session logs end cleanly, then flush
-    // output. Both waits are bounded: a turn stuck on an approval that can no longer arrive
-    // must not keep the process open.
+    // Stdin closed (or the client stopped reading): interrupt running turns, resolve
+    // permission prompts the client can no longer answer, and wait for every session together
+    // under one deadline so their logs end cleanly. Stragglers are aborted, then output is
+    // flushed within a short bound.
     let grace = std::time::Duration::from_secs(10);
-    let tasks: Vec<_> = sessions.drain().map(|(_, session)| session.task).collect();
-    for task in tasks {
-        if tokio::time::timeout(grace, task).await.is_err() {
-            eprintln!("[ACP] a session did not finish after stdin closed; exiting");
+    let deadline = tokio::time::Instant::now() + grace;
+    let mut tasks = Vec::with_capacity(sessions.len());
+    for (_, session) in sessions.drain() {
+        if let Some(stop) = session.cancel.lock().unwrap().clone() {
+            let _ = stop.try_send(());
+        }
+        tasks.push(session.task);
+    }
+    pending.lock().unwrap().clear();
+    if tokio::time::timeout_at(deadline, futures::future::join_all(tasks.iter_mut()))
+        .await
+        .is_err()
+    {
+        let stragglers: Vec<_> = tasks.into_iter().filter(|t| !t.is_finished()).collect();
+        eprintln!(
+            "[ACP] {} session(s) did not finish after stdin closed; aborting",
+            stragglers.len()
+        );
+        for task in &stragglers {
+            task.abort();
+        }
+        for task in stragglers {
+            let _ = task.await;
         }
     }
     drop(out_tx);
-    if tokio::time::timeout(grace, writer).await.is_err() {
+    let flush_deadline =
+        deadline.max(tokio::time::Instant::now() + std::time::Duration::from_secs(2));
+    let writer_abort = writer.abort_handle();
+    if tokio::time::timeout_at(flush_deadline, writer)
+        .await
+        .is_err()
+    {
+        writer_abort.abort();
         eprintln!("[ACP] output did not flush after stdin closed; exiting");
     }
     Ok(())
@@ -461,6 +582,26 @@ mod tests {
             args,
             status: ToolCallStatus::Pending,
         }
+    }
+
+    #[tokio::test]
+    async fn oversized_acp_frames_are_skipped_without_buffering() {
+        let input = format!("{}\n{{\"a\":1}}\r\ntail", "x".repeat(100));
+        let mut reader = tokio::io::BufReader::with_capacity(8, input.as_bytes());
+        assert!(matches!(
+            read_acp_frame(&mut reader, 16).await.unwrap(),
+            AcpFrame::TooLong(101)
+        ));
+        assert!(
+            matches!(read_acp_frame(&mut reader, 16).await.unwrap(), AcpFrame::Line(l) if l == "{\"a\":1}")
+        );
+        assert!(
+            matches!(read_acp_frame(&mut reader, 16).await.unwrap(), AcpFrame::Line(l) if l == "tail")
+        );
+        assert!(matches!(
+            read_acp_frame(&mut reader, 16).await.unwrap(),
+            AcpFrame::Eof
+        ));
     }
 
     #[tokio::test]

@@ -44,28 +44,55 @@ pub fn check_unchanged(path: &Path, current: &[u8]) -> Result<(), ToolError> {
     }
 }
 
-/// Read a file as UTF-8 text with a size cap. Missing files yield `None`.
+/// Read a regular file with a size cap. Missing files yield `None`.
+///
+/// The cap is enforced while reading, so a file that grows after the size check
+/// is still refused, and special files (devices, FIFOs) are rejected.
 pub fn read_existing(path: &Path) -> Result<Option<Vec<u8>>, ToolError> {
+    use std::io::Read;
+    let fail = |e: std::io::Error| {
+        ToolError::ExecutionFailed(format!("failed to read '{}': {e}", path.display()))
+    };
+    let not_regular =
+        || ToolError::ExecutionFailed(format!("'{}' is not a regular file", path.display()));
+    let too_large = |len: u64| {
+        ToolError::ExecutionFailed(format!(
+            "'{}' is too large ({len} bytes, limit {MAX_FILE_BYTES})",
+            path.display()
+        ))
+    };
     let meta = match std::fs::metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(ToolError::ExecutionFailed(format!(
-                "failed to read '{}': {e}",
-                path.display()
-            )));
-        }
+        Err(e) => return Err(fail(e)),
     };
-    if meta.len() > MAX_FILE_BYTES {
-        return Err(ToolError::ExecutionFailed(format!(
-            "'{}' is too large ({} bytes, limit {MAX_FILE_BYTES})",
-            path.display(),
-            meta.len()
-        )));
+    if !meta.is_file() {
+        return Err(not_regular());
     }
-    std::fs::read(path).map(Some).map_err(|e| {
-        ToolError::ExecutionFailed(format!("failed to read '{}': {e}", path.display()))
-    })
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(too_large(meta.len()));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // Never block on open if the path was swapped for a FIFO after the check above.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, nix::libc::O_NONBLOCK);
+    let file = match options.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(fail(e)),
+    };
+    if !file.metadata().map_err(fail)?.is_file() {
+        return Err(not_regular());
+    }
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    file.take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(fail)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(too_large(bytes.len() as u64));
+    }
+    Ok(Some(bytes))
 }
 
 /// Write `bytes` to `path` atomically: a sibling temp file is fsynced and
@@ -178,6 +205,20 @@ mod tests {
         record(&p, b"v1");
         check_unchanged(&p, b"v1").unwrap();
         assert!(check_unchanged(&p, b"v2").is_err());
+    }
+
+    #[test]
+    fn read_existing_refuses_non_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = read_existing(dir.path()).unwrap_err().to_string();
+        assert!(err.contains("not a regular file"), "{err}");
+        #[cfg(unix)]
+        {
+            let err = read_existing(Path::new("/dev/zero"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("not a regular file"), "{err}");
+        }
     }
 
     #[test]

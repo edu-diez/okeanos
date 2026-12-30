@@ -753,6 +753,69 @@ pub(super) async fn terminate(child: &mut Child, guard: &TreeGuard) {
     let _ = child.kill().await;
 }
 
+/// Run a prepared command to completion with the same bounded head/tail capture
+/// (stdout and stderr merged) and process-tree handling as `run`: on timeout the
+/// whole tree is stopped. Returns `None` as the status when it timed out.
+pub(crate) async fn run_bounded(
+    mut cmd: Command,
+    limit: Duration,
+) -> std::io::Result<(Option<std::process::ExitStatus>, String)> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    {
+        // New session, so the whole tree can be signalled on timeout.
+        // SAFETY: setsid is async-signal-safe and touches no parent state.
+        unsafe {
+            cmd.pre_exec(|| {
+                nix::unistd::setsid()
+                    .map(drop)
+                    .map_err(std::io::Error::from)
+            });
+        }
+    }
+    let mut child = cmd.spawn()?;
+    let mut guard = TreeGuard::new(&child);
+    let (tx, mut rx) = mpsc::channel::<Vec<u8>>(64);
+    let readers = [
+        child
+            .stdout
+            .take()
+            .map(|s| tokio::spawn(pump(s, tx.clone()))),
+        child.stderr.take().map(|s| tokio::spawn(pump(s, tx))),
+    ];
+
+    let mut capture = Capture::default();
+    let deadline = Instant::now() + limit;
+    let mut rx_open = true;
+    let status = loop {
+        tokio::select! {
+            chunk = rx.recv(), if rx_open => match chunk {
+                Some(c) => capture.push(&c),
+                None => rx_open = false,
+            },
+            status = child.wait() => break Some(status?),
+            _ = tokio::time::sleep_until(deadline) => break None,
+        }
+    };
+    if status.is_none() {
+        terminate(&mut child, &guard).await;
+    }
+    guard.disarm();
+    if rx_open {
+        let drain_deadline = Instant::now() + Duration::from_millis(DRAIN_GRACE_MS);
+        while let Ok(Some(c)) = timeout_at(drain_deadline, rx.recv()).await {
+            capture.push(&c);
+        }
+    }
+    for r in readers.iter().flatten() {
+        r.abort();
+    }
+    Ok((status, capture.finish()))
+}
+
 /// Restrict the child's environment: to the allowlist when one is configured,
 /// otherwise by removing credentials.
 fn scrub_env(cmd: &mut Command, scope_allowlist: Option<Option<&[String]>>) {

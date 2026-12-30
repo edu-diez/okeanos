@@ -6,6 +6,18 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 
 ## [Unreleased]
 
+### Fixed
+- `@path` prompt attachments now apply the same credential-file protection as `read`, so a protected file such as `.env` is never attached to a model request.
+- Diff edits whose hunk bodies do not match their declared line counts, that overlap, or that have malformed headers are rejected instead of deleting unchecked lines or crashing the tool.
+- `read` in a session rooted outside the process working directory now records the file it actually read, so a later `edit` detects external changes made in between.
+- File reads refuse devices, FIFOs and other non-regular files and enforce the size cap while reading.
+- Provider streams fail with a clear error when one SSE line exceeds 16 MiB or a response exceeds 256 MiB, before any incomplete tool call can run.
+- `grep` skips files over the read size cap, shortens very long result lines and stops collecting once 1 MiB of results is gathered.
+- ACP skips oversized input messages, disconnects a client that stops reading output, and on shutdown cancels and waits for all sessions together under one deadline.
+- Post-edit verification captures output with the same bounds as `run` and kills processes the command started when it times out.
+- Config values containing non-ASCII text (for example a path with `é`) are no longer corrupted by secret substitution.
+- Edit and write previews render their diff off the async runtime and never build the full text of a huge diff.
+
 ## [0.54.1]
 
 ### Fixed
