@@ -113,10 +113,15 @@ impl FileChange {
             return diff;
         }
 
-        let unified = text_diff.unified_diff().context_radius(3).to_string();
-        let total = unified.lines().count();
+        let mut writer = LineCapWriter::default();
+        let _ = std::fmt::Write::write_fmt(
+            &mut writer,
+            format_args!("{}", text_diff.unified_diff().context_radius(3)),
+        );
+        let total = writer.newlines + usize::from(writer.tail);
         if total > MAX_DIFF_LINES {
-            diff.unified = unified
+            diff.unified = writer
+                .kept
                 .lines()
                 .take(MAX_DIFF_LINES)
                 .collect::<Vec<_>>()
@@ -126,9 +131,34 @@ impl FileChange {
                 "diff truncated: showing the first {MAX_DIFF_LINES} of {total} lines"
             ));
         } else {
-            diff.unified = unified;
+            diff.unified = writer.kept;
         }
         diff
+    }
+}
+
+/// Keeps the first [`MAX_DIFF_LINES`] lines written to it and counts the rest,
+/// so a huge diff is never materialised in full.
+#[derive(Default)]
+struct LineCapWriter {
+    kept: String,
+    newlines: usize,
+    /// Text follows the last newline.
+    tail: bool,
+}
+
+impl std::fmt::Write for LineCapWriter {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        for piece in s.split_inclusive('\n') {
+            if self.newlines < MAX_DIFF_LINES {
+                self.kept.push_str(piece);
+            }
+            self.tail = !piece.ends_with('\n');
+            if !self.tail {
+                self.newlines += 1;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -271,6 +301,28 @@ mod tests {
         assert_eq!(diff.added, MAX_DIFF_LINES + 500);
         assert_eq!(diff.unified.lines().count(), MAX_DIFF_LINES);
         assert!(diff.note.as_deref().unwrap().contains("truncated"));
+    }
+
+    #[test]
+    fn bounded_formatting_matches_full_formatting() {
+        let big: String = (0..MAX_DIFF_LINES + 7).map(|i| format!("{i}\n")).collect();
+        for (old, new) in [("a\nb", "a\nc"), ("x\n", big.as_str())] {
+            let full = TextDiff::from_lines(old, new)
+                .unified_diff()
+                .context_radius(3)
+                .to_string();
+            let expected = if full.lines().count() > MAX_DIFF_LINES {
+                full.lines()
+                    .take(MAX_DIFF_LINES)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    + "\n"
+            } else {
+                full
+            };
+            let diff = FileChange::new("f", text(old), text(new)).to_diff();
+            assert_eq!(diff.unified, expected);
+        }
     }
 
     #[test]

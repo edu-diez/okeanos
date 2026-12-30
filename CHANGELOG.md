@@ -6,6 +6,27 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 
 ## [Unreleased]
 
+### Fixed
+- `@path` prompt attachments now apply the same credential-file protection as `read`, so a protected file such as `.env` is never attached to a model request.
+- Diff edits whose hunk bodies do not match their declared line counts, that overlap, or that have malformed headers are rejected instead of deleting unchecked lines or crashing the tool.
+- `read` in a session rooted outside the process working directory now records the file it actually read, so a later `edit` detects external changes made in between.
+- File reads refuse devices, FIFOs and other non-regular files and enforce the size cap while reading.
+- Provider streams fail with a clear error when one SSE line exceeds 16 MiB or a response exceeds 256 MiB, before any incomplete tool call can run.
+- `grep` skips files over the read size cap, shortens very long result lines and stops collecting once 1 MiB of results is gathered.
+- ACP skips oversized input messages, disconnects a client that stops reading output, and on shutdown cancels and waits for all sessions together under one deadline.
+- Post-edit verification captures output with the same bounds as `run` and kills processes the command started when it times out.
+- Config values containing non-ASCII text (for example a path with `é`) are no longer corrupted by secret substitution.
+- Edit and write previews render their diff off the async runtime and never build the full text of a huge diff.
+- After an adaptive tier downgrade, `edit` keeps writing in the session's workspace (ACP session or TUI worktree) instead of the launch directory.
+- `cmd`, PowerShell and unanalysable `sh -c` command lines can no longer hide a command covered by a `run:<pattern>` deny or ask rule: they are denied, or always ask, while such a rule exists.
+- Allow rules and allow-always grants for a command name (`run:cargo test`) no longer cover an executable named by path (`./cargo test`).
+- Absolute-path permission rules now match relative paths as the tools resolve them in an ACP session or worktree, not against the process working directory.
+- Project `AGENTS.md`/`CLAUDE.md` and `MEMORY.md` files that are symlinks leading outside the project are no longer loaded into the prompt.
+- Post-edit verification commands no longer inherit secret-looking environment variables.
+- `read`, `write` and `edit` re-check the file actually opened or created, so a path swapped for a link after the permission check cannot redirect them.
+- On Windows, `run` and verification children join their Job Object before they start running, and a child that cannot be contained is not run.
+- When an ACP client disconnects, queued prompts are discarded instead of starting new turns.
+
 ## [0.54.1]
 
 ### Fixed

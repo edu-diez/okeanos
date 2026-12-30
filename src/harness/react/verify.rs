@@ -85,25 +85,23 @@ pub async fn run(cfg: &VerifyConfig, cwd: &Path) -> VerifyOutcome {
         c.arg("-c").arg(&cfg.command);
         c
     };
-    cmd.current_dir(cwd).kill_on_drop(true);
+    cmd.current_dir(cwd);
 
     let failed = |note: String| VerifyOutcome {
         passed: false,
         output: note.clone(),
         note,
     };
-    match tokio::time::timeout(cfg.timeout, cmd.output()).await {
-        Err(_) => failed(format!(
+    match crate::tool::builtin::run::run_bounded(cmd, cfg.timeout).await {
+        Ok((None, _)) => failed(format!(
             "[verify] `{}` timed out after {}s",
             cfg.command,
             cfg.timeout.as_secs()
         )),
-        Ok(Err(e)) => failed(format!("[verify] could not run `{}`: {e}", cfg.command)),
-        Ok(Ok(out)) => {
-            let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-            text.push_str(&String::from_utf8_lossy(&out.stderr));
+        Err(e) => failed(format!("[verify] could not run `{}`: {e}", cfg.command)),
+        Ok((Some(status), text)) => {
             let (text, _) = crate::tool::builtin::truncate_output(text.trim(), OUTPUT_BUDGET);
-            if out.status.success() {
+            if status.success() {
                 VerifyOutcome {
                     passed: true,
                     note: format!("[verify] `{}` passed", cfg.command),
@@ -175,5 +173,35 @@ mod tests {
         assert!(run(&cfg("exit 0"), &dir).await.note.contains("passed"));
         let fail = run(&cfg("echo boom && exit 3"), &dir).await;
         assert!(!fail.passed && fail.note.contains("FAILED") && fail.output.contains("boom"));
+    }
+
+    #[tokio::test]
+    async fn verifier_does_not_inherit_secret_variables() {
+        // SAFETY: test-only; the name is unique to this test.
+        unsafe { std::env::set_var("VERIFY_TEST_API_KEY", "leaked-value") };
+        let print = if cfg!(windows) {
+            "echo [%VERIFY_TEST_API_KEY%] && exit 1"
+        } else {
+            "echo [$VERIFY_TEST_API_KEY] && exit 1"
+        };
+        let out = run(&cfg(print), &std::env::temp_dir()).await;
+        assert!(!out.passed);
+        assert!(!out.note.contains("leaked-value"), "{}", out.note);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_kills_processes_the_verifier_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = cfg("(sleep 2; touch survived) & sleep 100");
+        c.timeout = Duration::from_secs(1);
+        let out = run(&c, dir.path()).await;
+        assert!(
+            !out.passed && out.note.contains("timed out"),
+            "{}",
+            out.note
+        );
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(!dir.path().join("survived").exists());
     }
 }

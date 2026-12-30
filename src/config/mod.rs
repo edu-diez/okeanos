@@ -2231,6 +2231,14 @@ thinking = true
     }
 
     #[test]
+    fn test_substitute_preserves_non_ascii_literals() {
+        assert_eq!(
+            substitute("C:/Users/José/{x} ünï", "key").unwrap(),
+            "C:/Users/José/{x} ünï"
+        );
+    }
+
+    #[test]
     fn test_substitute_multiple_refs_in_one_string() {
         unsafe {
             std::env::set_var("OKEANOS_HOST", "example.com");

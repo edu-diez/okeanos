@@ -68,8 +68,13 @@ impl Tool for WriteTool {
 
         let write_path = path.clone();
         let bytes = content.as_bytes().to_vec();
+        let scope = self.scope.clone();
         tokio::task::spawn_blocking(move || {
-            fsio::atomic_write(&write_path, &bytes).map_err(|e| {
+            fsio::atomic_write_checked(&write_path, &bytes, &|real| match &scope {
+                Some(scope) => scope.guard_write(real),
+                None => crate::tool::workspace::guard_write(real),
+            })
+            .map_err(|e| {
                 ToolError::ExecutionFailed(format!(
                     "failed to write '{}': {e}",
                     write_path.display()

@@ -430,6 +430,7 @@ impl Model for OpenAIResponsesModel {
 pub(crate) struct SseStream {
     inner: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
     buffer: Vec<u8>,
+    received: usize,
     finished: bool,
 }
 
@@ -440,6 +441,7 @@ impl SseStream {
         Self {
             inner: Box::pin(byte_stream),
             buffer: Vec::new(),
+            received: 0,
             finished: false,
         }
     }
@@ -553,7 +555,17 @@ impl Stream for SseStream {
             }
 
             match Pin::new(&mut this.inner).poll_next(cx) {
-                Poll::Ready(Some(Ok(bytes))) => this.buffer.extend_from_slice(&bytes),
+                Poll::Ready(Some(Ok(bytes))) => {
+                    if let Err(e) = super::model_trait::check_sse_bytes(
+                        &this.buffer,
+                        &mut this.received,
+                        bytes.len(),
+                    ) {
+                        this.finished = true;
+                        return Poll::Ready(Some(Err(e)));
+                    }
+                    this.buffer.extend_from_slice(&bytes)
+                }
                 Poll::Ready(Some(Err(e))) => {
                     this.finished = true;
                     return Poll::Ready(Some(Err(ModelError::StreamInterrupted(e.to_string()))));

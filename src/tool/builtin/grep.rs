@@ -14,6 +14,11 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 
 const DEFAULT_HEAD_LIMIT: usize = 200;
+/// Longest matching or context line kept in a result.
+const MAX_LINE_BYTES: usize = 2_000;
+/// Result bytes collected before the search stops. The reply is then capped at
+/// `MAX_OUTPUT_BYTES`, with the full collection spilled to a file.
+const MAX_COLLECT_BYTES: usize = 1024 * 1024;
 
 /// Built-in tool for searching file contents with a regex pattern.
 #[derive(Debug, Default)]
@@ -196,6 +201,7 @@ fn search(p: &Params, protect_secrets: bool) -> Result<(Vec<String>, bool), Tool
     let mut results = Vec::new();
     let mut matches = 0usize;
     let mut capped = false;
+    let mut collected = 0usize;
 
     'files: for entry in walker.build().flatten() {
         if !entry.file_type().is_some_and(|t| t.is_file()) {
@@ -204,7 +210,7 @@ fn search(p: &Params, protect_secrets: bool) -> Result<(Vec<String>, bool), Tool
         if protect_secrets && crate::tool::workspace::is_secret_path(entry.path()) {
             continue;
         }
-        let Ok(bytes) = std::fs::read(entry.path()) else {
+        let Ok(Some(bytes)) = crate::tool::builtin::fsio::read_existing(entry.path()) else {
             continue;
         };
         if bytes[..bytes.len().min(8192)].contains(&0) {
@@ -232,7 +238,14 @@ fn search(p: &Params, protect_secrets: bool) -> Result<(Vec<String>, bool), Tool
             }
             for (j, text) in lines.iter().enumerate().take(end + 1).skip(from) {
                 let sep = if j == i { ':' } else { '-' };
-                results.push(format!("{}:{}{sep} {}", display(entry.path()), j + 1, text));
+                let text = clip_line(text);
+                let line = format!("{}:{}{sep} {}", display(entry.path()), j + 1, text);
+                collected += line.len() + 1;
+                if collected > MAX_COLLECT_BYTES {
+                    capped = true;
+                    break 'files;
+                }
+                results.push(line);
             }
             last_printed = Some(end);
         }
@@ -244,6 +257,18 @@ fn display(path: &Path) -> String {
     path.display().to_string().replace('\\', "/")
 }
 
+/// Keep at most [`MAX_LINE_BYTES`] of a result line (on a char boundary).
+fn clip_line(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.len() <= MAX_LINE_BYTES {
+        return text.into();
+    }
+    let mut end = MAX_LINE_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{} [line truncated: {} bytes]", &text[..end], text.len()).into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,6 +278,25 @@ mod tests {
 
     async fn run(args: Value) -> Result<ToolExecutionResult, ToolError> {
         GrepTool::new().execute(args).await
+    }
+
+    #[test]
+    fn search_bounds_long_lines_and_collected_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let long = format!("{}é\n", "x".repeat(MAX_LINE_BYTES * 4));
+        fs::write(dir.path().join("long.txt"), long.repeat(2_000)).unwrap();
+        let params = Params {
+            pattern: "x".into(),
+            path: dir.path().to_path_buf(),
+            glob: None,
+            context: 0,
+            ignore_case: false,
+            head_limit: usize::MAX,
+        };
+        let (lines, capped) = search(&params, true).unwrap();
+        assert!(capped);
+        assert!(lines[0].contains("[line truncated"));
+        assert!(lines.iter().map(|l| l.len() + 1).sum::<usize>() <= MAX_COLLECT_BYTES);
     }
 
     #[tokio::test]

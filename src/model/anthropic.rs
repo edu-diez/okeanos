@@ -841,6 +841,7 @@ impl Model for AnthropicModel {
 pub(crate) struct SseStream {
     inner: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
     buffer: Vec<u8>,
+    received: usize,
     pending_tool_calls: Vec<StreamingToolCall>,
     pending_thinking: StreamingThinking,
     completed_reasoning: Vec<ReasoningBlock>,
@@ -860,6 +861,7 @@ impl SseStream {
         Self {
             inner: Box::pin(byte_stream),
             buffer: Vec::new(),
+            received: 0,
             pending_tool_calls: Vec::new(),
             pending_thinking: StreamingThinking::default(),
             completed_reasoning: Vec::new(),
@@ -1155,6 +1157,14 @@ impl Stream for SseStream {
             // Need more data from the underlying stream
             match Pin::new(&mut this.inner).poll_next(cx) {
                 std::task::Poll::Ready(Some(Ok(bytes))) => {
+                    if let Err(e) = super::model_trait::check_sse_bytes(
+                        &this.buffer,
+                        &mut this.received,
+                        bytes.len(),
+                    ) {
+                        this.finished = true;
+                        return std::task::Poll::Ready(Some(Err(e)));
+                    }
                     this.buffer.extend_from_slice(&bytes);
                     continue;
                 }
