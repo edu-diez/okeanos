@@ -16,10 +16,10 @@ pub mod theme;
 use crate::events::{Event, EventReceiver, EventSender, event_channel};
 use crate::ui::components::welcome_screen::WelcomeAction;
 use crate::ui::components::{
-    ApprovalModal, CommandAction, CommandPalette, ComposerMouse, ConfigModal, ConfigModalResult,
-    ConfiguredProviderInfo, ConversationMouse, ConversationPane, FleetView, InputComposer,
-    LogTailPanel, ModelPicker, ModelSource, QuestionCard, ReasoningPicker, SessionsPicker,
-    StatusBar, TierPicker, TodoPanel, WelcomeScreen,
+    AgentReportViewer, ApprovalModal, CommandAction, CommandPalette, ComposerMouse, ConfigModal,
+    ConfigModalResult, ConfiguredProviderInfo, ConversationMouse, ConversationPane, FleetView,
+    InputComposer, LogTailPanel, ModelPicker, ModelSource, QuestionCard, ReasoningPicker,
+    SessionsPicker, StatusBar, TierPicker, TodoPanel, WelcomeScreen,
 };
 use crate::ui::layout::LayoutRects;
 
@@ -68,6 +68,7 @@ pub struct TerminalApp {
     pub conversation: ConversationPane,
     pub todo_panel: TodoPanel,
     pub fleet_view: FleetView,
+    pub report_viewer: AgentReportViewer,
     pub status_bar: StatusBar,
     /// Shared permission mode, changed with `/permissions` or Shift+Tab.
     pub permission_mode: Option<crate::harness::ModeHandle>,
@@ -256,8 +257,13 @@ impl TerminalApp {
         #[cfg(not(feature = "markdown"))]
         let conversation = ConversationPane::new(theme.clone());
         #[cfg(feature = "markdown")]
+        let mut report_viewer = AgentReportViewer::new(theme.clone());
+        #[cfg(not(feature = "markdown"))]
+        let report_viewer = AgentReportViewer::new(theme.clone());
+        #[cfg(feature = "markdown")]
         {
             conversation.set_render_mode(render_mode);
+            report_viewer.set_render_mode(render_mode);
         }
         let todo_panel = TodoPanel::new(theme.clone());
         let fleet_view = FleetView::new(theme.clone());
@@ -295,6 +301,7 @@ impl TerminalApp {
             conversation,
             todo_panel,
             fleet_view,
+            report_viewer,
             status_bar,
             permission_mode: None,
             log_tail,
@@ -764,6 +771,7 @@ impl TerminalApp {
         self.conversation.load_events(events);
         self.todo_panel.replace(todos);
         self.fleet_view.clear();
+        self.report_viewer.hide();
         self.welcome_screen.hide();
     }
 
@@ -1072,6 +1080,7 @@ impl TerminalApp {
                     &self.reasoning_picker,
                     &self.tier_picker,
                     &self.sessions_picker,
+                    &mut self.report_viewer,
                     &theme,
                     None,
                 )
@@ -1118,7 +1127,7 @@ impl TerminalApp {
     /// An empty paste is the signal some terminals send when the clipboard holds
     /// non-text content (typically an image); we then read the image ourselves.
     pub fn handle_paste(&mut self, text: &str) {
-        if self.tab_dialog.is_some() {
+        if self.tab_dialog.is_some() || self.report_viewer.is_visible() {
             return;
         }
         if text.is_empty() {
@@ -1188,6 +1197,7 @@ impl TerminalApp {
             && !self.reasoning_picker.is_visible()
             && !self.tier_picker.is_visible()
             && !self.sessions_picker.is_visible()
+            && !self.report_viewer.is_visible()
             && !self.question_card.is_visible()
             && !self.approval_modal.is_visible()
             && !self.command_palette.is_visible()
@@ -1217,6 +1227,7 @@ impl TerminalApp {
             return;
         }
         if mouse.row == 1
+            && !self.report_viewer.is_visible()
             && !self.tab_labels.is_empty()
             && matches!(
                 mouse.kind,
@@ -1303,6 +1314,10 @@ impl TerminalApp {
             self.command_palette.handle_mouse(mouse);
             return;
         }
+        if self.report_viewer.is_visible() {
+            self.report_viewer.handle_mouse(mouse);
+            return;
+        }
 
         if mouse.kind == MouseEventKind::Down(crossterm::event::MouseButton::Left)
             && self.layout.sidebar_available
@@ -1345,10 +1360,18 @@ impl TerminalApp {
         }
 
         // Right-rail panels have their own non-overlapping regions.
-        if self.todo_panel.handle_mouse(mouse)
-            || self.fleet_view.handle_mouse(mouse)
-            || self.log_tail.handle_mouse(mouse)
-        {
+        if self.todo_panel.handle_mouse(mouse) {
+            return;
+        }
+        if self.fleet_view.handle_mouse(mouse) {
+            if let Some(id) = self.fleet_view.take_report_request()
+                && let Some(agent) = self.fleet_view.agent(&id)
+            {
+                self.report_viewer.show(agent.clone());
+            }
+            return;
+        }
+        if self.log_tail.handle_mouse(mouse) {
             return;
         }
 
@@ -1404,7 +1427,10 @@ impl TerminalApp {
             return Ok(true);
         }
 
-        if !self.welcome_screen.is_visible() && clipboard::is_paste_key(key) {
+        if !self.welcome_screen.is_visible()
+            && !self.report_viewer.is_visible()
+            && clipboard::is_paste_key(key)
+        {
             // Windows Terminal races the clipboard on Ctrl+V press (and also injects
             // text keystrokes). Act on key-*up* only: image paste after the lock is
             // free, and never arboard-paste text for Ctrl+V (that would duplicate the
@@ -1469,6 +1495,23 @@ impl TerminalApp {
                 self.command_palette.show();
             } else if let Some(answer) = self.question_card.handle_key(key) {
                 let _ = self.answer_tx.send(answer).await;
+            }
+            return Ok(true);
+        }
+        if self.report_viewer.is_visible()
+            && !self.approval_modal.is_visible()
+            && !self.command_palette.is_visible()
+        {
+            match key.code {
+                KeyCode::Tab => {
+                    self.fleet_view.select_next();
+                    self.open_agent_report();
+                }
+                KeyCode::BackTab => {
+                    self.fleet_view.select_prev();
+                    self.open_agent_report();
+                }
+                _ => self.report_viewer.handle_key(key),
             }
             return Ok(true);
         }
@@ -1639,14 +1682,31 @@ impl TerminalApp {
         Ok(true)
     }
 
+    fn open_agent_report(&mut self) {
+        if self.fleet_view.selected_subagent().is_none() {
+            self.fleet_view.select_next();
+        }
+        if let Some(id) = self.fleet_view.selected_subagent()
+            && let Some(agent) = self.fleet_view.agent(&id)
+        {
+            self.report_viewer.show(agent.clone());
+        } else {
+            self.input_composer
+                .set_error("No agents in this session".into());
+        }
+    }
+
     /// Handle a command palette action.
     async fn handle_command_action(&mut self, action: CommandAction) {
         match action {
             CommandAction::Tabs => self.tab_action = Some(TabAction::List),
+            CommandAction::Agents
+                if self.approval_modal.is_visible() || self.question_card.is_visible() => {}
+            CommandAction::Agents => self.open_agent_report(),
             CommandAction::Help => {
                 self.emit_log(
                     crate::events::LogLevel::Info,
-                    "Help: Ctrl+P opens the command palette; type a command (/undo, /redo, /todos, /logs, /compact, /context, /sidebar, /mcp, /rotate, /provider, /model, /thinking, /sessions, /permissions) in the prompt to run it"
+                    "Help: Ctrl+P opens the command palette; type a command (/undo, /redo, /todos, /agents, /logs, /compact, /context, /sidebar, /mcp, /rotate, /provider, /model, /thinking, /sessions, /permissions) in the prompt to run it"
                         .to_string(),
                 )
                 .await;
@@ -1769,6 +1829,7 @@ impl TerminalApp {
             self.conversation.set_theme(theme.clone());
             self.todo_panel.set_theme(theme.clone());
             self.fleet_view.set_theme(theme.clone());
+            self.report_viewer.set_theme(theme.clone());
             self.config_modal.set_theme(theme.clone());
             self.status_bar.set_theme(theme.clone());
             self.log_tail.set_theme(theme.clone());
@@ -1796,6 +1857,7 @@ impl TerminalApp {
             self.conversation.handle_event(&event);
             self.todo_panel.handle_event(&event);
             self.fleet_view.handle_event(&event);
+            self.report_viewer.handle_event(&event, &self.fleet_view);
             self.log_tail.handle_event(&event);
             self.input_composer.handle_event(&event);
 
@@ -1813,6 +1875,7 @@ impl TerminalApp {
 
             // Show approval modal
             if let Event::ApprovalRequest(req) = &event {
+                self.report_viewer.hide();
                 if self.command_palette.is_visible() {
                     self.command_palette.hide();
                 }
@@ -1822,7 +1885,10 @@ impl TerminalApp {
             // Questions open the card; an answer (or the end of the turn or of the asking
             // sub-agent) closes it, wherever it came from.
             match &event {
-                Event::Question(q) => self.question_card.show(q.clone()),
+                Event::Question(q) => {
+                    self.report_viewer.hide();
+                    self.question_card.show(q.clone());
+                }
                 Event::Answer(a) => self.question_card.resolve(&a.id),
                 Event::Interrupted(_) | Event::Error(_) => self.question_card.dismiss_all(),
                 Event::SubAgentComplete(c) => self
@@ -1870,6 +1936,7 @@ impl TerminalApp {
         reasoning_picker: &ReasoningPicker,
         tier_picker: &TierPicker,
         sessions_picker: &SessionsPicker,
+        report_viewer: &mut AgentReportViewer,
         theme: &Theme,
         tabs: Option<(&[String], usize)>,
     ) {
@@ -1926,6 +1993,7 @@ impl TerminalApp {
             || reasoning_picker.is_visible()
             || tier_picker.is_visible()
             || sessions_picker.is_visible()
+            || report_viewer.is_visible()
             || approval_modal.is_visible()
             || question_card.is_visible()
             || command_palette.is_visible();
@@ -1935,6 +2003,7 @@ impl TerminalApp {
 
         status_bar.render_mcp_popup(area, frame.buffer_mut());
         status_bar.render_context_popup(area, frame.buffer_mut());
+        report_viewer.render(area, frame.buffer_mut());
 
         // Render modal overlays on top
         if welcome_screen.is_visible() {
@@ -2081,6 +2150,163 @@ mod tests {
     use super::*;
     use crate::events::{Message, MessageRole};
     use crate::ui::theme::ThemeVariant;
+
+    async fn agent_report_app() -> TerminalApp {
+        let mut app = TerminalApp::new_session(
+            ThemeVariant::Dark,
+            None,
+            false,
+            #[cfg(feature = "markdown")]
+            crate::ui::components::RenderMode::Plain,
+        )
+        .unwrap();
+        app.welcome_screen.hide();
+        app.fleet_view
+            .add_subagent("child".into(), "explore".into(), 1);
+        app.event_tx
+            .send(Event::SubAgentComplete(crate::events::SubAgentComplete {
+                subagent_id: "child".into(),
+                todo_id: "todo".into(),
+                summary: "Completed".into(),
+                tokens_used: 100,
+                result: crate::events::ToolResult {
+                    id: "report".into(),
+                    name: "subagent".into(),
+                    args: serde_json::json!({}),
+                    output: "# Report\n\nFull report contents.".into(),
+                    ok: true,
+                    duration_ms: 1,
+                    truncated: false,
+                    exit_code: Some(0),
+                    timed_out: false,
+                    cancelled: false,
+                    images: Vec::new(),
+                },
+                ts: 1,
+            }))
+            .unwrap();
+        app.process_pending().await;
+        let panel = ratatui::layout::Rect::new(50, 5, 28, 6);
+        app.fleet_view
+            .render(panel, &mut ratatui::buffer::Buffer::empty(panel));
+        app.handle_mouse(components::test_util::click(52, 6)).await;
+        assert!(app.report_viewer.is_visible());
+        app
+    }
+
+    #[tokio::test]
+    async fn agent_report_input_never_changes_the_composer_or_cancels_a_turn() {
+        let mut app = agent_report_app().await;
+        let area = ratatui::layout::Rect::new(0, 0, 80, 24);
+        let mut buffer = ratatui::buffer::Buffer::empty(area);
+        app.report_viewer.render(area, &mut buffer);
+        let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(
+            text.contains("# Report"),
+            "the viewer inherits plain-text mode"
+        );
+        app.input_composer.paste("draft");
+        app.turn_in_progress = true;
+        let (shutdown_tx, mut shutdown_rx) = mpsc::channel(1);
+        app.turn_shutdown_tx = Some(shutdown_tx);
+        let before = app.conversation.len();
+        for code in [KeyCode::Char('x'), KeyCode::Enter, KeyCode::PageDown] {
+            app.handle_key(KeyEvent::new(code, KeyModifiers::NONE))
+                .await
+                .unwrap();
+        }
+        app.handle_paste("not a prompt");
+        app.handle_paste("");
+        app.handle_image_paste(crate::model::ImagePart {
+            media_type: "image/png".into(),
+            data: "AA==".into(),
+        });
+        assert_eq!(app.input_composer.get_input(), "draft");
+        assert_eq!(app.conversation.len(), before);
+        app.handle_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert!(!app.report_viewer.is_visible());
+        assert!(app.turn_in_progress && app.turn_shutdown_tx.is_some());
+        assert!(matches!(
+            shutdown_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        app.handle_mouse(components::test_util::click(52, 6)).await;
+        app.handle_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL))
+            .await
+            .unwrap();
+        assert!(!app.report_viewer.is_visible());
+        assert!(matches!(
+            shutdown_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        app.handle_mouse(components::test_util::click(52, 6)).await;
+        app.tab_labels = vec!["first".into(), "second".into()];
+        app.handle_mouse(components::test_util::click(0, 1)).await;
+        assert!(!app.report_viewer.is_visible());
+        assert!(
+            app.tab_action.is_none(),
+            "outside clicks must not pass through"
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_report_yields_to_questions_and_approvals() {
+        for event in [
+            Event::Question(crate::events::Question {
+                id: "child/question".into(),
+                question: "Which port?".into(),
+                options: Vec::new(),
+                allow_free_text: true,
+            }),
+            Event::ApprovalRequest(crate::events::ApprovalRequest {
+                id: "child/approval".into(),
+                tool: "run".into(),
+                args: serde_json::json!({}),
+                diff: None,
+            }),
+        ] {
+            let question = matches!(event, Event::Question(_));
+            let mut app = agent_report_app().await;
+            app.event_tx.send(event).unwrap();
+            app.process_pending().await;
+            assert!(!app.report_viewer.is_visible());
+            assert_eq!(app.question_card.is_visible(), question);
+            assert_eq!(app.approval_modal.is_visible(), !question);
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_report_keyboard_access_cycles_agents_without_sending_a_prompt() {
+        let mut app = agent_report_app().await;
+        app.report_viewer.hide();
+        app.fleet_view
+            .add_subagent("second".into(), "plan".into(), 1);
+        app.input_composer.set_input("/agents");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
+            .await
+            .unwrap();
+        app.process_pending().await;
+        assert!(app.report_viewer.is_visible());
+        assert!(app.input_composer.get_input().is_empty());
+        assert_eq!(app.fleet_view.selected_subagent().as_deref(), Some("child"));
+        let before = app.conversation.len();
+        app.handle_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE))
+            .await
+            .unwrap();
+        assert_eq!(
+            app.fleet_view.selected_subagent().as_deref(),
+            Some("second")
+        );
+        app.handle_key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT))
+            .await
+            .unwrap();
+        assert_eq!(app.fleet_view.selected_subagent().as_deref(), Some("child"));
+        assert_eq!(app.conversation.len(), before);
+        app.show_restored_session(&[], Vec::new());
+        assert!(!app.report_viewer.is_visible());
+    }
 
     #[tokio::test]
     async fn additional_tabs_inherit_provider_management_and_removal_refreshes_sources() {
@@ -2390,6 +2616,7 @@ mod tests {
                         &ReasoningPicker::new(theme.clone()),
                         &TierPicker::new(theme.clone()),
                         &SessionsPicker::new(theme.clone()),
+                        &mut AgentReportViewer::new(theme.clone()),
                         &theme,
                         None,
                     );

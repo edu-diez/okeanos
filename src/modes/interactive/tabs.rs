@@ -203,6 +203,45 @@ enum DialogPurpose {
     GitFetch,
 }
 
+fn offer_git_fetch_prompt(app: &mut TerminalApp) -> bool {
+    if app.turn_in_progress
+        || !app.input_composer.get_input().is_empty()
+        || app.tab_dialog.is_some()
+        || app.welcome_screen.is_visible()
+        || app.config_modal.is_visible()
+        || app.model_picker.is_visible()
+        || app.reasoning_picker.is_visible()
+        || app.tier_picker.is_visible()
+        || app.sessions_picker.is_visible()
+        || app.question_card.is_visible()
+        || app.approval_modal.is_visible()
+        || app.command_palette.is_visible()
+        || app.report_viewer.is_visible()
+        || app.status_bar.is_popup_open()
+    {
+        return false;
+    }
+    app.tab_dialog = Some(TabDialog::new(
+        "Keep branches current?",
+        "This project is a git repository. Enable background `git fetch` so remote-tracking refs stay up to date while you work?".into(),
+        &["Enable", "Don't enable", "Don't ask again"],
+    ));
+    true
+}
+
+fn save_git_fetch_choice(
+    choice: usize,
+    save: impl FnOnce(bool) -> Result<(), String>,
+) -> Result<Option<bool>, String> {
+    let enabled = match choice {
+        0 => true,
+        1 | 2 => false,
+        _ => return Ok(None),
+    };
+    save(enabled)?;
+    Ok(Some(enabled))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run(
     cli: &Cli,
@@ -259,14 +298,7 @@ pub(super) async fn run(
         );
     }
     // One-time prompt to enable background `git fetch` in git repositories.
-    let mut git_prompt_pending = false;
-    let mut git_prompted = false;
-    if let Some(git) = &config.git
-        && okeanos::git::should_prompt(git)
-        && okeanos::git::is_git_repo(&root)
-    {
-        git_prompt_pending = true;
-    }
+    let mut git_prompt_pending = okeanos::git::should_prompt(&root, config.git.as_ref());
     let result = async {
         while app.running && shutdown_rx.try_recv().is_err() {
             // Every parked session keeps consuming events and draining its own log.
@@ -343,34 +375,23 @@ pub(super) async fn run(
                         }
                         Some(DialogPurpose::Restore { .. }) => {}
                         Some(DialogPurpose::GitFetch) => {
-                            match choice {
-                                0 => {
-                                    // Enable auto-fetch, persist, and start the background worker.
-                                    if let Err(e) = okeanos::config::Config::save_git_auto_fetch(true) {
-                                        app.emit_log(
-                                            okeanos::events::LogLevel::Error,
-                                            format!("Failed to enable background git fetch: {e}"),
-                                        ).await;
-                                    } else {
-                                        okeanos::git::start_background_fetch(
-                                            &root,
-                                            &okeanos::config::GitSection {
-                                                auto_fetch: Some(true),
-                                                ..Default::default()
-                                            },
-                                        );
-                                    }
+                            match save_git_fetch_choice(choice, okeanos::config::Config::save_git_auto_fetch) {
+                                Ok(Some(true)) => {
+                                    okeanos::git::start_background_fetch(
+                                        &root,
+                                        &okeanos::config::GitSection {
+                                            auto_fetch: Some(true),
+                                            ..config.git.clone().unwrap_or_default()
+                                        },
+                                    );
                                 }
-                                1 => {
-                                    // Don't enable, but record the choice so we don't prompt again.
-                                    if let Err(e) = okeanos::config::Config::save_git_auto_fetch(false) {
-                                        app.emit_log(
-                                            okeanos::events::LogLevel::Error,
-                                            format!("Failed to save git fetch preference: {e}"),
-                                        ).await;
-                                    }
+                                Err(e) => {
+                                    app.emit_log(
+                                        okeanos::events::LogLevel::Error,
+                                        format!("Failed to save git fetch preference: {e}"),
+                                    ).await;
                                 }
-                                _ => {} // "Don't ask again" — just don't prompt again
+                                Ok(_) => {}
                             }
                         }
                         None => {}
@@ -482,14 +503,9 @@ pub(super) async fn run(
                 }
             }
             // One-time prompt to enable background `git fetch`.
-            if git_prompt_pending && !git_prompted && app.tab_dialog.is_none() && !app.question_card.is_visible() {
-                app.tab_dialog = Some(TabDialog::new(
-                    "Keep branches current?",
-                    "This project is a git repository. Enable background `git fetch` so remote-tracking refs stay up to date while you work?".into(),
-                    &["Enable", "Don't enable", "Don't ask again"],
-                ));
+            if git_prompt_pending && offer_git_fetch_prompt(&mut app) {
                 dialog_purpose = Some(DialogPurpose::GitFetch);
-                git_prompted = true;
+                git_prompt_pending = false;
             }
             tokio::time::sleep(FRAME).await;
         }
@@ -1072,6 +1088,90 @@ mod tests {
             },
         );
         (session, app)
+    }
+
+    #[test]
+    fn git_fetch_prompt_waits_for_dialogs_turns_and_drafts() {
+        let root = tempfile::tempdir().unwrap();
+        let (_, mut app) = fixture(root.path(), "fetch", None);
+        app.welcome_screen.show();
+        assert!(!offer_git_fetch_prompt(&mut app));
+        app.welcome_screen.hide();
+        app.config_modal.show();
+        assert!(!offer_git_fetch_prompt(&mut app));
+        app.config_modal.hide();
+        app.set_turn_in_progress(true);
+        assert!(!offer_git_fetch_prompt(&mut app));
+        app.set_turn_in_progress(false);
+        app.input_composer.set_input("An unsent prompt");
+        assert!(!offer_git_fetch_prompt(&mut app));
+        assert_eq!(app.input_composer.get_input(), "An unsent prompt");
+        app.input_composer.set_input("");
+        app.question_card.show(okeanos::events::Question {
+            id: "question".into(),
+            question: "Choose a port".into(),
+            options: Vec::new(),
+            allow_free_text: true,
+        });
+        assert!(!offer_git_fetch_prompt(&mut app));
+        app.question_card.dismiss_all();
+        app.tab_dialog = Some(TabDialog::new("Existing dialog", String::new(), &["OK"]));
+        assert!(!offer_git_fetch_prompt(&mut app));
+        assert_eq!(app.tab_dialog.as_ref().unwrap().title, "Existing dialog");
+        app.tab_dialog = None;
+        app.fleet_view
+            .add_subagent("child".into(), "explore".into(), 1);
+        app.report_viewer
+            .show(app.fleet_view.agent("child").unwrap().clone());
+        assert!(!offer_git_fetch_prompt(&mut app));
+        app.report_viewer.hide();
+        assert!(offer_git_fetch_prompt(&mut app));
+        assert!(app.tab_dialog.is_some());
+    }
+
+    #[test]
+    fn git_fetch_answers_persist_and_suppress_next_launch() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .args(["init", "--quiet"])
+                .current_dir(root.path())
+                .status()
+                .unwrap()
+                .success()
+        );
+        let path = root.path().join("global.toml");
+        for (choice, enabled) in [(0, true), (1, false), (2, false)] {
+            std::fs::write(&path, "[git]\nrefresh_secs = 600\n[context]\ncap = 8192\n").unwrap();
+            let config = Config::load_from_raw(Some(&path), None).unwrap();
+            assert!(okeanos::git::should_prompt(
+                root.path(),
+                config.git.as_ref()
+            ));
+            let result = save_git_fetch_choice(choice, |enabled| {
+                Config::save_git_auto_fetch_at(&path, enabled)
+            })
+            .unwrap();
+            assert_eq!(result, Some(enabled));
+            let reloaded = Config::load_from_raw(Some(&path), None).unwrap();
+            let git = reloaded.git.as_ref().unwrap();
+            assert_eq!(git.auto_fetch, Some(enabled));
+            assert!(!okeanos::git::should_prompt(root.path(), Some(git)));
+            assert_eq!(git.refresh_secs, Some(600));
+            assert_eq!(reloaded.context.as_ref().unwrap().cap, Some(8192));
+        }
+    }
+
+    #[test]
+    fn git_fetch_answer_reports_persistence_failure_without_overwriting_config() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("global.toml");
+        let broken = "invalid = [";
+        std::fs::write(&path, broken).unwrap();
+        let result =
+            save_git_fetch_choice(2, |enabled| Config::save_git_auto_fetch_at(&path, enabled));
+        assert!(result.is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), broken);
     }
 
     #[tokio::test]

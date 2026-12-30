@@ -1,0 +1,24 @@
+ ◆ okeanos                                                        interactive ●
+    ╭ Agent report ────────────────────────────────────────────────────────╮
+  ▌ │                                                                      │
+    │  explore-1                                                           │
+  ● │  explore · completed · depth 1 · 1200 tokens                         │
+    │                                                                      │
+▎   │  Findings                                                            │
+    │                                                                      │
+    │  The session log is an append-only JSONL file.                       │
+    │                                                                      │
+    │  • Every completed message is persisted.                             │
+    │  • Resume restores the conversation.                                 │
+    │                                                                      │
+    │                                                               rust   │t
+    │    session.append(&event)?;                                          │
+    │                                                                      │
+    │                                                                      │
+    │  The parent receives this report separately.                         │
+    │                                                                      │
+    │                                                                      │
+╭ ok│                                                                      │───╮
+│ › │                                                                      │   │
+╰───╰────────────────── 1-15/15 · ↑/↓ · PgUp/PgDn · Tab agents · Esc close ╯it ╯
+ demo-model    tier mid    ~18.4K (14%)   ~$0.01

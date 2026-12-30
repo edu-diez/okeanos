@@ -29,6 +29,7 @@ impl<M: Model + 'static> ReactLoop<M> {
         let mut compacted = false;
         let mut messages = messages.to_vec();
         self.last_truncated = false;
+        self.deferred_model_events = (!self.subagent_handles.is_empty()).then(Vec::new);
 
         // Pass native tool specs only when the model supports native function calling.
         // Models without native FC use text-based parsing via the system prompt snippet.
@@ -44,6 +45,9 @@ impl<M: Model + 'static> ReactLoop<M> {
         };
 
         'attempt: loop {
+            if let Some(buffer) = &mut self.deferred_model_events {
+                buffer.clear();
+            }
             let attempt_start = Instant::now();
             let attempt_no = attempt;
             let mut generation_params = self.config.generation_params.clone();
@@ -132,10 +136,7 @@ impl<M: Model + 'static> ReactLoop<M> {
                                 chunk.delta.clone(),
                                 current_timestamp(),
                             );
-                            let _ = self.event_tx.send(token_event.clone());
-                            if let Some(session) = &self.session {
-                                let _ = session.lock().unwrap().log_event(token_event);
-                            }
+                            self.emit_model_delta(token_event);
                             content.push_str(&chunk.delta);
                         }
 
@@ -147,10 +148,7 @@ impl<M: Model + 'static> ReactLoop<M> {
                             // Emit thinking event for TUI/headless parity
                             let thinking_event =
                                 crate::events::Event::thinking(th, current_timestamp());
-                            let _ = self.event_tx.send(thinking_event.clone());
-                            if let Some(session) = &self.session {
-                                let _ = session.lock().unwrap().log_event(thinking_event);
-                            }
+                            self.emit_model_delta(thinking_event);
                         }
                         reasoning.extend(chunk.reasoning);
                         if chunk.usage.is_some() {

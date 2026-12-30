@@ -761,7 +761,10 @@ impl ConversationPane {
         }
         let last_message = self.last_message_index();
         match last_message.and_then(|i| self.messages.get_mut(i)) {
-            Some(last) if last.thinking_pending => {
+            Some(last)
+                if last.message.role == MessageRole::Assistant
+                    && (last.thinking_pending || last.is_streaming) =>
+            {
                 last.message
                     .thinking
                     .get_or_insert_with(String::new)
@@ -3148,6 +3151,61 @@ mod tests {
         assert!(pane.messages.iter().all(|m| !m.is_streaming));
     }
 
+    #[test]
+    fn interleaved_text_and_thinking_keep_one_live_block() {
+        let mut pane = ConversationPane::new(Theme::default_dark());
+        pane.handle_event(&Event::token("Answer ".into(), 1));
+        pane.handle_event(&Event::thinking("Check it.".into(), 2));
+        pane.handle_event(&Event::token("continued.".into(), 3));
+        assert_eq!(pane.messages.len(), 1);
+        assert_eq!(pane.messages[0].message.content, "Answer continued.");
+        pane.handle_event(&Event::Message(Message {
+            role: MessageRole::Assistant,
+            content: "Answer continued.".into(),
+            tool_calls: None,
+            tool_call_id: None,
+            ts: 4,
+            thinking: Some("Check it.".into()),
+            extras: Default::default(),
+        }));
+        assert_eq!(pane.messages.len(), 1);
+        assert!(!pane.messages[0].is_streaming);
+        assert!(!pane.messages[0].thinking_pending);
+    }
+
+    #[test]
+    fn child_events_do_not_modify_the_parent_stream() {
+        for (width, height) in [(80, 24), (120, 40)] {
+            let mut pane = ConversationPane::new(Theme::default_dark());
+            pane.handle_event(&Event::token("Parent answer".into(), 1));
+            for event in [
+                Event::token("Child answer".into(), 2),
+                Event::thinking("Child thought".into(), 3),
+                Event::Message(Message {
+                    role: MessageRole::Assistant,
+                    content: "Child report".into(),
+                    tool_calls: None,
+                    tool_call_id: None,
+                    ts: 4,
+                    thinking: None,
+                    extras: Default::default(),
+                }),
+            ] {
+                pane.handle_event(&Event::SubAgentEvent(crate::events::SubAgentEvent {
+                    subagent_id: "child".into(),
+                    event: Box::new(event),
+                }));
+            }
+            assert_eq!(pane.messages.len(), 1);
+            assert_eq!(pane.messages[0].message.content, "Parent answer");
+            let area = RRect::new(0, 0, width, height);
+            let mut buffer = Buffer::empty(area);
+            pane.render(area, &mut buffer);
+            let text: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+            assert!(text.contains("Parent answer"));
+            assert!(!text.contains("Child"));
+        }
+    }
     #[test]
     fn test_tool_call_and_result() {
         let mut pane = ConversationPane::new(test_theme());

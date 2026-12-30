@@ -40,6 +40,7 @@ pub enum CommandAction {
     Tier,
     Sessions,
     Tabs,
+    Agents,
 }
 
 impl CommandAction {
@@ -64,6 +65,7 @@ impl CommandAction {
             CommandAction::Tier => "/tier",
             CommandAction::Sessions => "/sessions",
             CommandAction::Tabs => "/tabs",
+            CommandAction::Agents => "/agents",
         }
     }
 
@@ -93,6 +95,7 @@ impl CommandAction {
             CommandAction::Tier => "Set model tier (small/mid/frontier)",
             CommandAction::Sessions => "Restore an earlier session of this project",
             CommandAction::Tabs => "Switch between live sessions",
+            CommandAction::Agents => "Read sub-agent reports",
         }
     }
 
@@ -124,6 +127,7 @@ impl CommandAction {
             CommandAction::Tier,
             CommandAction::Sessions,
             CommandAction::Tabs,
+            CommandAction::Agents,
         ];
         if snapshots_enabled {
             commands.insert(1, CommandAction::Undo);

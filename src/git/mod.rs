@@ -116,10 +116,10 @@ pub fn is_git_repo(dir: &Path) -> bool {
     dir.ancestors().any(|d| d.join(".git").exists())
 }
 
-/// Whether the one-time auto-fetch prompt should be shown: auto-fetch is not
-/// explicitly configured and the prompt hasn't been shown yet.
-pub fn should_prompt(git: &GitSection) -> bool {
-    git.auto_fetch.is_none() && !git.prompted
+/// Offer auto-fetch inside a git repository unless a preference is already
+/// configured or the prompt was shown this launch. A missing section is unset.
+pub fn should_prompt(project_root: &Path, git: Option<&GitSection>) -> bool {
+    git.is_none_or(|git| git.auto_fetch.is_none() && !git.prompted) && is_git_repo(project_root)
 }
 
 /// Mark the prompt as shown so it is not repeated.
@@ -173,5 +173,28 @@ mod tests {
         assert_eq!(git.auto_fetch, None);
         assert_eq!(git.refresh_secs, None);
         assert_eq!(git.timeout_secs, None);
+    }
+
+    #[test]
+    fn git_fetch_prompt_depends_on_repository_and_saved_choice() {
+        let root = tempfile::tempdir().unwrap();
+        let config = crate::config::Config::default();
+        assert!(!should_prompt(root.path(), config.git.as_ref()));
+        init_repo(root.path());
+        assert!(should_prompt(root.path(), config.git.as_ref()));
+        assert!(should_prompt(root.path(), Some(&GitSection::default())));
+        let nested = root.path().join("src");
+        std::fs::create_dir(&nested).unwrap();
+        assert!(should_prompt(&nested, None));
+        for enabled in [false, true] {
+            let git = GitSection {
+                auto_fetch: Some(enabled),
+                ..Default::default()
+            };
+            assert!(!should_prompt(root.path(), Some(&git)));
+        }
+        let mut git = GitSection::default();
+        mark_prompted(&mut git);
+        assert!(!should_prompt(root.path(), Some(&git)));
     }
 }

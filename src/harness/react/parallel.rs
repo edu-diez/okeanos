@@ -1,6 +1,34 @@
 use super::*;
 
 impl<M: Model + 'static> ReactLoop<M> {
+    /// A no-tool reply is only a completion candidate until child reports are collected.
+    pub(super) async fn collect_reports_before_completion(
+        &mut self,
+        response: &ModelResponse,
+        shutdown_rx: &mut mpsc::Receiver<()>,
+    ) -> Result<bool, ReactError> {
+        let has_native_calls = response
+            .tool_calls
+            .as_ref()
+            .is_some_and(|calls| !calls.is_empty());
+        let has_text_calls = !self.model.capabilities().tool_calling
+            && !matches!(
+                TextToolParser::parse(&response.content),
+                Err(TextToolError::NoToolCalls)
+            );
+        if self.subagent_handles.is_empty()
+            || has_native_calls
+            || has_text_calls
+            || self.output_guard.last() != &output_limit::OutputVerdict::Complete
+        {
+            return Ok(false);
+        }
+        self.deferred_model_events = None;
+        let collected = self.settle_subagents(shutdown_rx).await?;
+        self.emit_status().await;
+        Ok(collected)
+    }
+
     /// Whether a call is a policy-allowed, read-only tool that can run
     /// concurrently with its neighbours.
     pub(super) fn is_parallel_safe(&self, tool_call: &ToolCall) -> bool {

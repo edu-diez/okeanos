@@ -2,7 +2,7 @@
 //!
 //! Per tui-design.md §5: right-rail panel for multi-agent delegation monitoring.
 
-use super::{ListHits, WHEEL_LINES, move_selection, wrap_text};
+use super::{ListHits, WHEEL_LINES, ellipsize};
 use crate::events::{Event, SubAgentComplete, SubAgentError, SubAgentProgress};
 use crate::ui::theme::{SemanticRole, Theme};
 use ratatui::{
@@ -10,9 +10,9 @@ use ratatui::{
     layout::Rect as RRect,
     prelude::Widget,
     text::{Line, Span},
-    widgets::{List, ListItem, ListState, Paragraph},
+    widgets::{ListState, Paragraph},
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -34,6 +34,7 @@ pub struct RenderedSubAgent {
     pub status: SubAgentStatus,
     pub iteration: usize,
     pub message: String,
+    pub report: String,
     pub tokens_used: u64,
     pub depth: u32,
     pub started_at: Instant,
@@ -47,8 +48,10 @@ pub struct FleetView {
     agents: HashMap<String, RenderedSubAgent>,
     list_state: ListState,
     hits: ListHits,
-    /// Ids of sub-agents whose full message is shown.
-    detailed: HashSet<String>,
+    report_request: Option<String>,
+    scroll_offset: usize,
+    scroll_limit: usize,
+    reveal_selected: bool,
     theme: Arc<Theme>,
     reduced_motion: bool,
     spinner_frame: usize,
@@ -63,7 +66,10 @@ impl FleetView {
             agents: HashMap::new(),
             list_state: ListState::default(),
             hits: ListHits::default(),
-            detailed: HashSet::new(),
+            report_request: None,
+            scroll_offset: 0,
+            scroll_limit: 0,
+            reveal_selected: true,
             theme,
             reduced_motion,
             spinner_frame: 0,
@@ -94,6 +100,28 @@ impl FleetView {
             Event::SubAgentError(error) => {
                 self.handle_error(error);
             }
+            Event::SubAgentEvent(child) => {
+                if let Some(agent) = self.agents.get_mut(&child.subagent_id) {
+                    match child.event.as_ref() {
+                        Event::ToolCall(call) => {
+                            agent.message = format!("Running {}", call.name);
+                        }
+                        Event::ModelCall(call) => {
+                            agent.iteration = call.iteration;
+                            if let Some(usage) = &call.usage {
+                                agent.tokens_used += usage.total_tokens as u64;
+                            }
+                            agent.message = if call.retried {
+                                format!("Retrying model call (attempt {})", call.attempt + 1)
+                            } else {
+                                "Analyzing".to_string()
+                            };
+                        }
+                        _ => {}
+                    }
+                    agent.last_update = Instant::now();
+                }
+            }
             _ => {}
         }
     }
@@ -110,6 +138,7 @@ impl FleetView {
                 status: SubAgentStatus::Starting,
                 iteration: 0,
                 message: String::new(),
+                report: String::new(),
                 tokens_used: 0,
                 depth: 0,
                 started_at: now,
@@ -128,6 +157,7 @@ impl FleetView {
         if let Some(entry) = self.agents.get_mut(&complete.subagent_id) {
             entry.status = SubAgentStatus::Completed;
             entry.message = complete.summary.clone();
+            entry.report = complete.result.output.clone();
             entry.tokens_used = complete.tokens_used;
             entry.last_update = Instant::now();
         }
@@ -153,6 +183,7 @@ impl FleetView {
                 status: SubAgentStatus::Starting,
                 iteration: 0,
                 message: "Starting...".to_string(),
+                report: String::new(),
                 tokens_used: 0,
                 depth,
                 started_at: now,
@@ -170,13 +201,21 @@ impl FleetView {
     /// Forget every sub-agent, for when the conversation is replaced.
     pub fn clear(&mut self) {
         self.agents.clear();
-        self.detailed.clear();
+        self.report_request = None;
+        self.hits.clear();
+        self.scroll_offset = 0;
+        self.scroll_limit = 0;
+        self.reveal_selected = true;
         self.list_state.select(None);
     }
 
     /// Remove a completed sub-agent.
     pub fn remove_subagent(&mut self, subagent_id: &str) {
         self.agents.remove(subagent_id);
+        if self.report_request.as_deref() == Some(subagent_id) {
+            self.report_request = None;
+        }
+        self.reveal_selected = true;
         // Adjust selection if needed
         if let Some(selected) = self.list_state.selected()
             && selected >= self.agents.len()
@@ -205,8 +244,15 @@ impl FleetView {
         self.hits.clear();
     }
 
-    /// Handle a mouse event. Wheel scrolls the list; a left click selects a sub-agent
-    /// and shows/hides its full message. Returns true if the pointer was over this panel.
+    pub fn agent(&self, id: &str) -> Option<&RenderedSubAgent> {
+        self.agents.get(id)
+    }
+
+    pub fn take_report_request(&mut self) -> Option<String> {
+        self.report_request.take()
+    }
+
+    /// Wheel scrolls by row; a left click selects an agent and requests its report viewer.
     pub fn handle_mouse(&mut self, mouse: crossterm::event::MouseEvent) -> bool {
         use crossterm::event::{MouseButton, MouseEventKind};
         if !self.hits.contains(mouse.column, mouse.row) {
@@ -214,10 +260,13 @@ impl FleetView {
         }
         match mouse.kind {
             MouseEventKind::ScrollUp => {
-                move_selection(&mut self.list_state, self.agents.len(), -WHEEL_LINES)
+                self.scroll_offset = self.scroll_offset.saturating_sub(WHEEL_LINES as usize);
             }
             MouseEventKind::ScrollDown => {
-                move_selection(&mut self.list_state, self.agents.len(), WHEEL_LINES)
+                self.scroll_offset = self
+                    .scroll_offset
+                    .saturating_add(WHEEL_LINES as usize)
+                    .min(self.scroll_limit);
             }
             MouseEventKind::Down(MouseButton::Left) => {
                 if let Some((idx, _)) = self.hits.item_at(mouse.column, mouse.row)
@@ -227,9 +276,8 @@ impl FleetView {
                         .map(|a| a.subagent_id.clone())
                 {
                     self.list_state.select(Some(idx));
-                    if !self.detailed.remove(&id) {
-                        self.detailed.insert(id);
-                    }
+                    self.reveal_selected = true;
+                    self.report_request = Some(id);
                 }
             }
             _ => {}
@@ -255,6 +303,7 @@ impl FleetView {
             .selected()
             .map_or(0, |i| (i + 1) % self.agents.len());
         self.list_state.select(Some(next));
+        self.reveal_selected = true;
     }
 
     /// Select previous sub-agent.
@@ -267,6 +316,7 @@ impl FleetView {
             .selected()
             .map_or(0, |i| if i == 0 { self.agents.len() - 1 } else { i - 1 });
         self.list_state.select(Some(prev));
+        self.reveal_selected = true;
     }
 
     /// Get the abort sender for the selected sub-agent (if any).
@@ -288,8 +338,14 @@ impl FleetView {
     /// Render the FleetView panel.
     pub fn render(&mut self, area: RRect, buf: &mut Buffer) {
         let inner = super::section(buf, area, "Agents", &self.theme);
+        self.hits.clear();
+        if inner.is_empty() {
+            return;
+        }
 
         if self.agents.is_empty() {
+            self.scroll_offset = 0;
+            self.scroll_limit = 0;
             let msg = Paragraph::new("No active sub-agents")
                 .style(self.theme.style(SemanticRole::CanvasMuted))
                 .alignment(ratatui::layout::Alignment::Left);
@@ -301,58 +357,66 @@ impl FleetView {
         let spinner_frame = self.spinner_frame;
         let theme = self.theme.clone();
         let agents: Vec<_> = self.ordered_agents().into_iter().cloned().collect();
-        let wrap_width = inner.width.saturating_sub(6) as usize;
         let selected = self.list_state.selected();
-        let items: Vec<ListItem> = agents
+        let items: Vec<Line> = agents
             .iter()
             .enumerate()
             .map(|(idx, agent)| {
-                let detail = if self.detailed.contains(&agent.subagent_id) {
-                    wrap_text(&agent.message, wrap_width)
-                } else {
-                    Vec::new()
-                };
-                let row = Self::render_agent_item_static(agent, spinner_frame, &theme, detail);
-                Self::mark_row(row, inner.width as usize, selected == Some(idx), &theme)
+                let row =
+                    Self::render_agent_row(agent, idx, spinner_frame, &theme, inner.width as usize);
+                super::overlay::selected_row(
+                    row.spans,
+                    inner.width as usize,
+                    selected == Some(idx),
+                    &theme,
+                )
             })
             .collect();
-        let heights: Vec<usize> = items.iter().map(ListItem::height).collect();
-
-        let list = List::new(items);
-        ratatui::widgets::StatefulWidget::render(list, inner, buf, &mut self.list_state);
-        self.hits.record(inner, self.list_state.offset(), heights);
-    }
-
-    /// Apply the shared selection style to an agent's first row and indent the rest.
-    fn mark_row<'a>(
-        lines: Vec<Line<'a>>,
-        width: usize,
-        selected: bool,
-        theme: &Theme,
-    ) -> ListItem<'a> {
-        let rows: Vec<Line<'a>> = lines
+        let heights = vec![1; items.len()];
+        let total_rows = items.len();
+        self.scroll_limit = total_rows.saturating_sub(inner.height as usize);
+        if self.reveal_selected
+            && let Some(idx) = selected.filter(|idx| *idx < heights.len())
+        {
+            let header_row: usize = heights[..idx].iter().sum();
+            if header_row < self.scroll_offset
+                || header_row + heights[idx].min(inner.height as usize)
+                    > self.scroll_offset.saturating_add(inner.height as usize)
+            {
+                self.scroll_offset = header_row;
+            }
+        }
+        self.reveal_selected = false;
+        self.scroll_offset = self.scroll_offset.min(self.scroll_limit);
+        if self.scroll_limit > 0 {
+            super::section(
+                buf,
+                area,
+                &format!(
+                    "Agents ({}-{}/{total_rows})",
+                    self.scroll_offset + 1,
+                    (self.scroll_offset + inner.height as usize).min(total_rows),
+                ),
+                &self.theme,
+            );
+        }
+        let visible: Vec<Line> = items
             .into_iter()
-            .enumerate()
-            .map(|(i, line)| {
-                if i == 0 {
-                    super::overlay::selected_row(line.spans, width, selected, theme)
-                } else {
-                    let mut spans = vec![Span::raw(super::overlay::UNSELECTED)];
-                    spans.extend(line.spans);
-                    Line::from(spans)
-                }
-            })
+            .skip(self.scroll_offset)
+            .take(inner.height as usize)
             .collect();
-        ListItem::new(rows)
+        Paragraph::new(visible).render(inner, buf);
+        self.hits
+            .record_scrolled(inner, self.scroll_offset, heights);
     }
 
-    /// Render a single agent item's rows (static to avoid borrow issues).
-    fn render_agent_item_static<'a>(
-        agent: &'a RenderedSubAgent,
+    fn render_agent_row(
+        agent: &RenderedSubAgent,
+        index: usize,
         spinner_frame: usize,
         theme: &Arc<Theme>,
-        detail: Vec<String>,
-    ) -> Vec<Line<'a>> {
+        width: usize,
+    ) -> Line<'static> {
         let status_icon = match agent.status {
             SubAgentStatus::Starting => "⏳",
             SubAgentStatus::Running => super::SPINNER[spinner_frame % super::SPINNER.len()],
@@ -369,46 +433,36 @@ impl FleetView {
             SubAgentStatus::Cancelled => theme.style(SemanticRole::System),
         };
 
-        let elapsed = agent.started_at.elapsed().as_secs();
-        let elapsed_str = format!("{:02}:{:02}", elapsed / 60, elapsed % 60);
-
-        let line = Line::from(vec![
+        let profile = if agent.profile_name == "unknown" {
+            "agent"
+        } else {
+            &agent.profile_name
+        };
+        let profile = ellipsize(profile, width.saturating_sub(8) / 2);
+        let label = format!("{} {profile} · ", index + 1);
+        let summary = if agent.report.is_empty() {
+            &agent.message
+        } else {
+            &agent.report
+        };
+        let summary = summary
+            .lines()
+            .find(|line| !line.trim().is_empty())
+            .unwrap_or("");
+        let summary = summary.trim().trim_start_matches('#').trim();
+        let summary: String = summary
+            .chars()
+            .map(|c| if c.is_control() { '·' } else { c })
+            .collect();
+        let summary = ellipsize(
+            &summary,
+            width.saturating_sub(4 + unicode_width::UnicodeWidthStr::width(label.as_str())),
+        );
+        Line::from(vec![
             Span::styled(format!("{} ", status_icon), status_color),
-            Span::styled(&agent.subagent_id, theme.style(SemanticRole::Tool)),
-            Span::raw(" "),
-            Span::styled(
-                format!("({})", agent.profile_name),
-                theme.style(SemanticRole::System),
-            ),
-            Span::raw(" "),
-            Span::styled(
-                format!("depth={}", agent.depth),
-                theme.style(SemanticRole::CanvasMuted),
-            ),
-            Span::raw(" "),
-            Span::styled(
-                format!("iter={}", agent.iteration),
-                theme.style(SemanticRole::CanvasMuted),
-            ),
-            Span::raw(" "),
-            Span::styled(
-                format!("{}tok", agent.tokens_used),
-                theme.style(SemanticRole::Warn),
-            ),
-            Span::raw(" "),
-            Span::styled(elapsed_str, theme.style(SemanticRole::CanvasMuted)),
-            Span::raw(" "),
-            Span::styled(&agent.message, theme.style(SemanticRole::CanvasFg)),
-        ]);
-
-        let mut lines = vec![line];
-        lines.extend(detail.into_iter().map(|text| {
-            Line::from(vec![
-                Span::raw("    "),
-                Span::styled(text, theme.style(SemanticRole::CanvasFg)),
-            ])
-        }));
-        lines
+            Span::styled(label, theme.style(SemanticRole::Tool)),
+            Span::styled(summary, theme.style(SemanticRole::CanvasFg)),
+        ])
     }
 
     /// Get the number of active sub-agents.
@@ -425,7 +479,99 @@ impl FleetView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ui::components::test_util::{click, mouse};
     use crate::ui::theme::Theme;
+    use crossterm::event::MouseEventKind;
+
+    fn frame(fleet: &mut FleetView, screen: RRect, panel: RRect) -> String {
+        let mut buffer = Buffer::empty(screen);
+        fleet.render(panel, &mut buffer);
+        buffer.content.iter().map(|cell| cell.symbol()).collect()
+    }
+
+    fn long_report_fleet() -> FleetView {
+        let mut fleet = FleetView::new(Theme::default_dark());
+        fleet.add_subagent("one".into(), "explore".into(), 1);
+        fleet.add_subagent("two".into(), "explore".into(), 1);
+        fleet.agents.get_mut("one").unwrap().report = (0..20)
+            .map(|line| format!("report line {line:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        fleet
+    }
+
+    #[test]
+    fn long_reports_open_separately_and_keep_the_sidebar_compact() {
+        for (width, height, panel_height) in [(80, 24, 5), (120, 40, 8)] {
+            let screen = RRect::new(0, 0, width, height);
+            let panel = RRect::new(width - 28, 1, 27, panel_height);
+            let mut fleet = long_report_fleet();
+            let collapsed = frame(&mut fleet, screen, panel);
+            assert!(collapsed.contains("1 explore") && collapsed.contains("2 explore"));
+            assert!(fleet.handle_mouse(click(panel.x + 2, panel.y + 1)));
+            let seen = frame(&mut fleet, screen, panel);
+            assert!(seen.contains("1 explore") && seen.contains("2 explore"));
+            assert_eq!(fleet.take_report_request().as_deref(), Some("one"));
+            assert!(!seen.contains("report line 19"));
+            assert!(
+                fleet
+                    .agent("one")
+                    .unwrap()
+                    .report
+                    .contains("report line 19")
+            );
+            assert_eq!(fleet.len(), 2);
+
+            assert!(fleet.handle_mouse(click(panel.x + 2, panel.y + 2)));
+            assert_eq!(fleet.take_report_request().as_deref(), Some("two"));
+            assert_eq!(fleet.selected_subagent().as_deref(), Some("two"));
+        }
+    }
+
+    #[test]
+    fn report_scrolling_moves_by_rows_without_changing_selection() {
+        let area = RRect::new(0, 0, 27, 3);
+        let mut fleet = FleetView::new(Theme::default_dark());
+        for index in 0..6 {
+            fleet.add_subagent(format!("agent-{index}"), "explore".into(), 1);
+        }
+        frame(&mut fleet, area, area);
+        fleet.handle_mouse(mouse(MouseEventKind::ScrollDown, 2, 2));
+        let scrolled = frame(&mut fleet, area, area);
+        assert!(scrolled.contains("4 explore"), "{scrolled}");
+        assert!(!scrolled.contains("1 explore"));
+        assert!(scrolled.contains("Agents (4-5/6)"), "{scrolled}");
+        assert_eq!(fleet.selected_subagent().as_deref(), Some("agent-0"));
+        fleet.handle_mouse(mouse(MouseEventKind::ScrollUp, 2, 2));
+        let first = frame(&mut fleet, area, area);
+        assert!(first.contains("1 explore"));
+    }
+
+    #[test]
+    fn resize_and_keyboard_selection_keep_agent_rows_accessible() {
+        let screen = RRect::new(0, 0, 80, 24);
+        let panel = RRect::new(50, 1, 27, 5);
+        let mut fleet = long_report_fleet();
+        frame(&mut fleet, screen, panel);
+        let tall = RRect::new(panel.x, panel.y, panel.width, 23);
+        let resized = frame(&mut fleet, screen, tall);
+        assert!(resized.contains("1 explore") && resized.contains("2 explore"));
+
+        let tiny = RRect::new(panel.x, panel.y, panel.width, 2);
+        frame(&mut fleet, screen, tiny);
+        fleet.select_next();
+        assert!(frame(&mut fleet, screen, tiny).contains("2 explore"));
+        fleet.select_prev();
+        assert!(frame(&mut fleet, screen, tiny).contains("1 explore"));
+
+        let empty = RRect::new(panel.x, panel.y, panel.width, 1);
+        frame(&mut fleet, screen, empty);
+        assert!(!fleet.handle_mouse(click(panel.x + 2, panel.y + 1)));
+        assert!(frame(&mut fleet, screen, panel).contains("1 explore"));
+        assert!(fleet.handle_mouse(click(panel.x + 2, panel.y + 1)));
+        assert_eq!(fleet.take_report_request().as_deref(), Some("one"));
+        assert_eq!(fleet.len(), 2);
+    }
 
     #[test]
     fn test_fleet_view_new() {
@@ -456,7 +602,7 @@ mod tests {
         // Content starts at (1, 1); one row per collapsed agent.
         assert!(fleet.handle_mouse(click(5, 2)));
         assert_eq!(fleet.selected_subagent().as_deref(), Some("subagent-2"));
-        assert!(fleet.detailed.contains("subagent-2"));
+        assert_eq!(fleet.take_report_request().as_deref(), Some("subagent-2"));
     }
 
     #[test]
@@ -538,6 +684,26 @@ mod tests {
         assert_eq!(agent.status, SubAgentStatus::Completed);
         assert_eq!(agent.tokens_used, 1500);
         assert_eq!(agent.message, "Task completed successfully");
+        assert_eq!(agent.report, "done");
+    }
+
+    #[test]
+    fn scoped_activity_updates_only_its_child() {
+        let mut fleet = FleetView::new(Theme::default_dark());
+        for id in ["one", "two"] {
+            fleet.add_subagent(id.into(), "explore".into(), 1);
+        }
+        fleet.handle_event(&Event::SubAgentEvent(crate::events::SubAgentEvent {
+            subagent_id: "two".into(),
+            event: Box::new(Event::ToolCall(crate::events::ToolCall {
+                id: "read-1".into(),
+                name: "read".into(),
+                args: serde_json::json!({}),
+                status: crate::events::ToolCallStatus::Pending,
+            })),
+        }));
+        assert_eq!(fleet.agents["one"].message, "Starting...");
+        assert_eq!(fleet.agents["two"].message, "Running read");
     }
 
     #[test]

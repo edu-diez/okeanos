@@ -641,6 +641,15 @@ pub enum Event {
     SubAgentComplete(SubAgentComplete),
     #[serde(rename = "subagent_error", alias = "SubAgentError")]
     SubAgentError(SubAgentError),
+    #[serde(rename = "subagent_event", alias = "SubAgentEvent")]
+    SubAgentEvent(SubAgentEvent),
+}
+
+/// A child transcript event, kept separate from the parent's conversation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SubAgentEvent {
+    pub subagent_id: String,
+    pub event: Box<Event>,
 }
 
 impl Event {

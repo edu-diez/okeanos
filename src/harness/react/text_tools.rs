@@ -43,6 +43,14 @@ impl<M: Model + 'static> ReactLoop<M> {
                 let simpler_response = self.call_model(&simpler_messages, shutdown_rx).await?;
                 self.observe_output_limit().await;
 
+                if self
+                    .collect_reports_before_completion(&simpler_response, shutdown_rx)
+                    .await?
+                {
+                    return Ok(LoopDecision::Continue);
+                }
+                self.flush_model_events();
+
                 // Add assistant message from fallback attempt.
                 self.conversation
                     .add_assistant_message_with(
