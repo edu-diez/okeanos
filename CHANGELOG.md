@@ -6,6 +6,8 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 
 ## [Unreleased]
 
+## [0.54.1]
+
 ### Fixed
 - The one-time background Git fetch question now depends on being inside a Git repository, not on having a `[git]` config section. Explicit answers, including "Don't ask again", are remembered; the question waits for other dialogs and running turns to finish.
 - Sub-agent output, thinking, activity and status no longer mix into the parent transcript or resume history. FleetView shows child activity separately and exposes completed reports.
