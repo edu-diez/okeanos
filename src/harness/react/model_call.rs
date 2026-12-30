@@ -27,6 +27,8 @@ impl<M: Model + 'static> ReactLoop<M> {
     ) -> Result<ModelResponse, ReactError> {
         let mut attempt = 0usize;
         let mut compacted = false;
+        // Deliberate copy: overflow recovery rebuilds `messages`, and one clone per call is
+        // small next to serializing the request, so taking ownership isn't worth it.
         let mut messages = messages.to_vec();
         self.last_truncated = false;
         self.deferred_model_events = (!self.subagent_handles.is_empty()).then(Vec::new);
