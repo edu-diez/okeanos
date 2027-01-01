@@ -616,7 +616,7 @@ impl InputComposer {
         match &self.mode {
             ComposerMode::Question {
                 id,
-                question,
+                question: _,
                 options,
                 allow_free_text,
                 ..
@@ -830,20 +830,28 @@ impl InputComposer {
         use crossterm::event::{KeyCode, KeyModifiers};
 
         // Extract question data
-        let (mut selected, mut typing, mut input, mut cursor, options, allow_free_text) = if let ComposerMode::Question {
-            selected,
-            typing,
-            input,
-            cursor,
-            options,
-            allow_free_text,
-            ..
-        } = &mut self.mode
-        {
-            (*selected, *typing, input.clone(), *cursor, options.clone(), *allow_free_text)
-        } else {
-            return false;
-        };
+        let (mut selected, typing, mut input, mut cursor, options, allow_free_text) =
+            if let ComposerMode::Question {
+                selected,
+                typing,
+                input,
+                cursor,
+                options,
+                allow_free_text,
+                ..
+            } = &mut self.mode
+            {
+                (
+                    *selected,
+                    *typing,
+                    input.clone(),
+                    *cursor,
+                    options.clone(),
+                    *allow_free_text,
+                )
+            } else {
+                return false;
+            };
 
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         if ctrl && key.code == KeyCode::Char('c') {
@@ -853,9 +861,20 @@ impl InputComposer {
         }
 
         if typing {
-            let result = self.handle_question_text_key(key, &mut input, &mut cursor, &options, allow_free_text);
+            let result = self.handle_question_text_key(
+                key,
+                &mut input,
+                &mut cursor,
+                &options,
+                allow_free_text,
+            );
             // Update the mode with the new values
-            if let ComposerMode::Question { input: mode_input, cursor: mode_cursor, .. } = &mut self.mode {
+            if let ComposerMode::Question {
+                input: mode_input,
+                cursor: mode_cursor,
+                ..
+            } = &mut self.mode
+            {
                 *mode_input = input;
                 *mode_cursor = cursor;
             }
@@ -870,38 +889,56 @@ impl InputComposer {
             }
             KeyCode::Enter => {
                 // Enter confirms the selection
-                self.submit_question_answer(selected, &mut input, &options, allow_free_text);
+                self.submit_question_answer(selected, &input, &options, allow_free_text);
                 true
             }
             KeyCode::Up | KeyCode::BackTab => {
-                if selected > 0 {
-                    selected -= 1;
-                }
-                if let ComposerMode::Question { selected: mode_selected, .. } = &mut self.mode {
+                selected = selected.saturating_sub(1);
+                if let ComposerMode::Question {
+                    selected: mode_selected,
+                    ..
+                } = &mut self.mode
+                {
                     *mode_selected = selected;
                 }
                 true
             }
             KeyCode::Down | KeyCode::Tab => {
-                let max = self.question_row_count(&options, allow_free_text).saturating_sub(1);
+                let max = self
+                    .question_row_count(&options, allow_free_text)
+                    .saturating_sub(1);
                 if selected < max {
                     selected += 1;
                 }
-                if let ComposerMode::Question { selected: mode_selected, .. } = &mut self.mode {
+                if let ComposerMode::Question {
+                    selected: mode_selected,
+                    ..
+                } = &mut self.mode
+                {
                     *mode_selected = selected;
                 }
                 true
             }
             KeyCode::Home => {
                 selected = 0;
-                if let ComposerMode::Question { selected: mode_selected, .. } = &mut self.mode {
+                if let ComposerMode::Question {
+                    selected: mode_selected,
+                    ..
+                } = &mut self.mode
+                {
                     *mode_selected = selected;
                 }
                 true
             }
             KeyCode::End => {
-                selected = self.question_row_count(&options, allow_free_text).saturating_sub(1);
-                if let ComposerMode::Question { selected: mode_selected, .. } = &mut self.mode {
+                selected = self
+                    .question_row_count(&options, allow_free_text)
+                    .saturating_sub(1);
+                if let ComposerMode::Question {
+                    selected: mode_selected,
+                    ..
+                } = &mut self.mode
+                {
                     *mode_selected = selected;
                 }
                 true
@@ -910,76 +947,13 @@ impl InputComposer {
                 let n = c as usize - '1' as usize;
                 if n < self.question_row_count(&options, allow_free_text) {
                     selected = n;
-                    if let ComposerMode::Question { selected: mode_selected, .. } = &mut self.mode {
+                    if let ComposerMode::Question {
+                        selected: mode_selected,
+                        ..
+                    } = &mut self.mode
+                    {
                         *mode_selected = selected;
                     }
-                }
-                true
-            }
-            _ => false,
-        }
-    }
-
-    /// Handle keyboard input when showing a question.
-    fn handle_question_key(
-        &mut self,
-        key: crossterm::event::KeyEvent,
-        selected: &mut usize,
-        typing: &mut bool,
-        input: &mut String,
-        cursor: &mut usize,
-        options: &[QuestionOption],
-        allow_free_text: bool,
-    ) -> bool {
-        use crossterm::event::{KeyCode, KeyModifiers};
-
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        if ctrl && key.code == KeyCode::Char('c') {
-            // Ctrl+C cancels the question
-            self.hide_question();
-            return true;
-        }
-
-        if *typing {
-            return self.handle_question_text_key(key, input, cursor, options, allow_free_text);
-        }
-
-        match key.code {
-            KeyCode::Esc => {
-                // Esc cancels the question
-                self.hide_question();
-                true
-            }
-            KeyCode::Enter => {
-                // Enter confirms the selection
-                self.submit_question_answer(*selected, input, options, allow_free_text);
-                true
-            }
-            KeyCode::Up | KeyCode::BackTab => {
-                if *selected > 0 {
-                    *selected -= 1;
-                }
-                true
-            }
-            KeyCode::Down | KeyCode::Tab => {
-                let max = self.question_row_count(options, allow_free_text).saturating_sub(1);
-                if *selected < max {
-                    *selected += 1;
-                }
-                true
-            }
-            KeyCode::Home => {
-                *selected = 0;
-                true
-            }
-            KeyCode::End => {
-                *selected = self.question_row_count(options, allow_free_text).saturating_sub(1);
-                true
-            }
-            KeyCode::Char(c @ '1'..='9') if !ctrl => {
-                let n = c as usize - '1' as usize;
-                if n < self.question_row_count(options, allow_free_text) {
-                    *selected = n;
                 }
                 true
             }
@@ -1063,17 +1037,25 @@ impl InputComposer {
     fn submit_question_answer(
         &mut self,
         selected: usize,
-        input: &mut String,
+        input: &str,
         options: &[QuestionOption],
         allow_free_text: bool,
     ) {
         let (id, answer, option) = if selected < options.len() {
             // Selected an option
             let opt = &options[selected];
-            (self.current_question_id().unwrap().to_string(), Some(opt.label.clone()), Some(selected))
+            (
+                self.current_question_id().unwrap().to_string(),
+                Some(opt.label.clone()),
+                Some(selected),
+            )
         } else if allow_free_text && !input.trim().is_empty() {
             // Typed free text
-            (self.current_question_id().unwrap().to_string(), Some(input.trim().to_string()), None)
+            (
+                self.current_question_id().unwrap().to_string(),
+                Some(input.trim().to_string()),
+                None,
+            )
         } else {
             // Cancelled or invalid
             (self.current_question_id().unwrap().to_string(), None, None)
@@ -1685,6 +1667,7 @@ impl InputComposer {
     }
 
     /// Render a question in the composer.
+    #[allow(clippy::too_many_arguments)]
     fn render_question(
         &mut self,
         area: RRect,
@@ -1702,7 +1685,7 @@ impl InputComposer {
         let fg = self.theme.style(SemanticRole::CanvasFg);
         let selected_style = self.theme.style(SemanticRole::Selection);
 
-        let mut block = Block::default()
+        let block = Block::default()
             .borders(Borders::ALL)
             .border_set(self.theme.border_set())
             .border_style(self.theme.style(SemanticRole::Warn))
@@ -1743,7 +1726,10 @@ impl InputComposer {
                 Span::styled(after, fg),
             ]));
             lines.push(Line::default());
-            lines.push(Line::from(Span::styled("Enter send · Esc back · Ctrl+C cancel", muted)));
+            lines.push(Line::from(Span::styled(
+                "Enter send · Esc back · Ctrl+C cancel",
+                muted,
+            )));
         } else {
             // Option selection mode
             let row_count = self.question_row_count(options, allow_free_text);
@@ -1755,12 +1741,13 @@ impl InputComposer {
                     let label = format!("{}{}. {}", marker, i + 1, opt.label);
                     let style = if is_selected { selected_style } else { fg };
                     lines.push(Line::from(Span::styled(label, style)));
-                    if let Some(desc) = &opt.description {
-                        if is_selected || options.len() <= 3 {
-                            // Show description for selected or if few options
-                            for line in super::wrap_text(desc, inner_width.saturating_sub(4)) {
-                                lines.push(Line::from(Span::styled(format!("    {}", line), muted)));
-                            }
+                    if let Some(desc) = &opt.description
+                        && (is_selected || options.len() <= 3)
+                    {
+                        // Show description for selected or if few options
+                        for line in super::wrap_text(desc, inner_width.saturating_sub(4)) {
+                            lines
+                                .push(Line::from(Span::styled(format!("    {}", line), muted)));
                         }
                     }
                 } else if allow_free_text && !options.is_empty() {
@@ -1772,7 +1759,10 @@ impl InputComposer {
                 }
             }
             lines.push(Line::default());
-            let keys = format!("↑/↓ or 1-{} choose · Enter confirm · Esc cancel · Ctrl+C cancel", row_count.max(1));
+            let keys = format!(
+                "↑/↓ or 1-{} choose · Enter confirm · Esc cancel · Ctrl+C cancel",
+                row_count.max(1)
+            );
             lines.push(Line::from(Span::styled(keys, muted)));
         }
 
@@ -1819,22 +1809,41 @@ impl InputComposer {
         // Handle question mode rendering
         if matches!(&self.mode, ComposerMode::Question { .. }) {
             // Extract the values we need to avoid double borrow
-            let (question, options, allow_free_text, selected, typing, input, cursor) = if let ComposerMode::Question {
-                question,
-                options,
+            let (question, options, allow_free_text, selected, typing, input, cursor) =
+                if let ComposerMode::Question {
+                    question,
+                    options,
+                    allow_free_text,
+                    selected,
+                    typing,
+                    input,
+                    cursor,
+                    ..
+                } = &self.mode
+                {
+                    (
+                        question.clone(),
+                        options.clone(),
+                        *allow_free_text,
+                        *selected,
+                        *typing,
+                        input.clone(),
+                        *cursor,
+                    )
+                } else {
+                    unreachable!()
+                };
+            self.render_question(
+                area,
+                buf,
+                &question,
+                &options,
                 allow_free_text,
                 selected,
                 typing,
-                input,
+                &input,
                 cursor,
-                ..
-            } = &self.mode
-            {
-                (question.clone(), options.clone(), *allow_free_text, *selected, *typing, input.clone(), *cursor)
-            } else {
-                unreachable!()
-            };
-            self.render_question(area, buf, &question, &options, allow_free_text, selected, typing, &input, cursor);
+            );
             return;
         }
 

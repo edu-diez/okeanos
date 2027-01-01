@@ -1322,6 +1322,7 @@ mod tests {
     async fn background_question_keeps_its_own_answer_route() {
         let root = tempfile::tempdir().unwrap();
         let (mut one, mut app) = fixture(root.path(), "one", None);
+        #[allow(unused_mut)]
         let (mut two, mut second_app) = fixture(root.path(), "two", None);
         app.event_tx
             .send(Event::Question(okeanos::events::Question {
@@ -1336,13 +1337,25 @@ mod tests {
         let mut sessions = vec![one, two];
         let mut active = 0;
         select(&mut sessions, &mut app, &mut active, 1).unwrap();
-        
+
         // After swap, take the answer receivers from the current apps
-        let mut answer_one = sessions[0].app.as_mut().unwrap().take_answer_receiver().unwrap();
+        let mut answer_one = sessions[0]
+            .app
+            .as_mut()
+            .unwrap()
+            .take_answer_receiver()
+            .unwrap();
         let mut answer_two = app.take_answer_receiver().unwrap();
-        
+
         assert!(!app.input_composer.is_showing_question());
-        assert!(sessions[0].app.as_ref().unwrap().input_composer.is_showing_question());
+        assert!(
+            sessions[0]
+                .app
+                .as_ref()
+                .unwrap()
+                .input_composer
+                .is_showing_question()
+        );
         app.answer_tx
             .send(okeanos::events::Answer::text("q-two", "two"))
             .await

@@ -18,8 +18,8 @@ use crate::ui::components::welcome_screen::WelcomeAction;
 use crate::ui::components::{
     AgentReportViewer, ApprovalModal, CommandAction, CommandPalette, ComposerMouse, ConfigModal,
     ConfigModalResult, ConfiguredProviderInfo, ConversationMouse, ConversationPane, FleetView,
-    InputComposer, LogTailPanel, ModelPicker, ModelSource, ReasoningPicker,
-    SessionsPicker, StatusBar, TierPicker, TodoPanel, WelcomeScreen,
+    InputComposer, LogTailPanel, ModelPicker, ModelSource, ReasoningPicker, SessionsPicker,
+    StatusBar, TierPicker, TodoPanel, WelcomeScreen,
 };
 use crate::ui::layout::LayoutRects;
 
@@ -423,11 +423,11 @@ impl TerminalApp {
         );
         self.resize_view(area.width, area.height);
         result?;
-        
+
         // NOTE: We do NOT swap input_composer state here - it's handled by select()
         // We do NOT swap answer_tx/rx or turn_shutdown_tx - each TerminalApp keeps its own
         // so that background tasks and answer routing in other tabs are not affected when switching.
-        
+
         Ok(())
     }
 
@@ -1147,8 +1147,6 @@ impl TerminalApp {
             || self.sessions_picker.is_visible()
         {
             let _ = text;
-        } else if self.input_composer.is_showing_question() && !self.command_palette.is_visible() {
-            self.input_composer.paste(text);
         } else if !self.welcome_screen.is_visible()
             && !self.approval_modal.is_visible()
             && !self.command_palette.is_visible()
@@ -1704,7 +1702,8 @@ impl TerminalApp {
         match action {
             CommandAction::Tabs => self.tab_action = Some(TabAction::List),
             CommandAction::Agents
-                if self.approval_modal.is_visible() || self.input_composer.is_showing_question() => {}
+                if self.approval_modal.is_visible()
+                    || self.input_composer.is_showing_question() => {}
             CommandAction::Agents => self.open_agent_report(),
             CommandAction::Help => {
                 self.emit_log(
@@ -1900,18 +1899,17 @@ impl TerminalApp {
                     self.input_composer.hide_question();
                 }
                 Event::SubAgentComplete(c) => {
-                    // Check if the current question belongs to this sub-agent
-                    if let Some(id) = self.input_composer.current_question_id() {
-                        if id.starts_with(&format!("{}/", c.subagent_id)) {
-                            self.input_composer.hide_question();
-                        }
+                    if let Some(id) = self.input_composer.current_question_id()
+                        && id.starts_with(&format!("{}/", c.subagent_id))
+                    {
+                        self.input_composer.hide_question();
                     }
                 }
                 Event::SubAgentError(e) => {
-                    if let Some(id) = self.input_composer.current_question_id() {
-                        if id.starts_with(&format!("{}/", e.subagent_id)) {
-                            self.input_composer.hide_question();
-                        }
+                    if let Some(id) = self.input_composer.current_question_id()
+                        && id.starts_with(&format!("{}/", e.subagent_id))
+                    {
+                        self.input_composer.hide_question();
                     }
                 }
                 _ => {}

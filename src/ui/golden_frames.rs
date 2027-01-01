@@ -7,8 +7,8 @@
 use super::components::test_util::{assert_golden, buffer_text};
 use super::components::{
     AgentReportViewer, ApprovalModal, CommandPalette, ConfigModal, ConversationPane, FleetView,
-    Header, InputComposer, LogTailPanel, ModelPicker, ReasoningPicker,
-    SessionsPicker, StatusBar, TierPicker, TodoPanel, WelcomeScreen,
+    Header, InputComposer, LogTailPanel, ModelPicker, ReasoningPicker, SessionsPicker, StatusBar,
+    TierPicker, TodoPanel, WelcomeScreen,
 };
 use super::layout::LayoutRects;
 use super::project::ProjectInfo;
