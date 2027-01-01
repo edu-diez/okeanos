@@ -1,0 +1,40 @@
+ ◆ okeanos                                                                                   interactive ●  ≡ sidebar ✓
+                                                                                          │ Todos ─────────────────────
+  ▌ Where is the session log written?                                                     │ ▸ [x] Read the session mod…
+                                                                                          │   [ ] Explain the JSONL fo…
+  ● Let me check the session module.                                                      │   [ ] Check --resume
+    │ ▶ ✓ read src/session.rs · 12ms                                                      │
+▎   Session log                                                                           │
+                                                                                          │
+    Each event is appended as one JSONL line:                                             │
+                                                                                          │
+    • Message and ToolCall events                                                         │
+    • todo and plan state                                                                 │ Agents ────────────────────
+                                                                                          │ No active sub-agents
+                                                                                   rust   │
+      session.append(&event)?;                                                            │
+                                                                                          │
+                                                                                          │
+                                                                                          │
+                                                                                          │ Logs [All] ────────────────
+                                                                                          │   ℹ 09:41:00 session
+                                                                                          │              started
+                                                                                          │   · 09:41:01 loaded
+                                                                                          │              AGENTS.md
+                                                                                          │ ▸ ⚠ 09:41:02 pricing
+                                                                                          │              unknown; cost
+                                                                                          │              shown as $0
+                                                                                          │
+                                                                                          │
+                                                                                          │
+                                                                                          │
+                                                                                          │
+                                                                                          │
+                                                                                          │
+                                                                                          │
+                                                                                          │
+
+╭ Question ────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
+│Which database should the service use?                                                                                │
+╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+ demo-model    tier mid    ~18.4K (14%) ▰▱▱▱▱   ~$0.01

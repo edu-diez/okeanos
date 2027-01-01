@@ -18,7 +18,7 @@ use crate::ui::components::welcome_screen::WelcomeAction;
 use crate::ui::components::{
     AgentReportViewer, ApprovalModal, CommandAction, CommandPalette, ComposerMouse, ConfigModal,
     ConfigModalResult, ConfiguredProviderInfo, ConversationMouse, ConversationPane, FleetView,
-    InputComposer, LogTailPanel, ModelPicker, ModelSource, QuestionCard, ReasoningPicker,
+    InputComposer, LogTailPanel, ModelPicker, ModelSource, ReasoningPicker,
     SessionsPicker, StatusBar, TierPicker, TodoPanel, WelcomeScreen,
 };
 use crate::ui::layout::LayoutRects;
@@ -74,8 +74,6 @@ pub struct TerminalApp {
     pub permission_mode: Option<crate::harness::ModeHandle>,
     pub log_tail: LogTailPanel,
     pub approval_modal: ApprovalModal,
-    /// Overlay for the model's `ask` questions.
-    pub question_card: QuestionCard,
     pub command_palette: CommandPalette,
     pub input_composer: InputComposer,
     pub clipboard: clipboard::Clipboard,
@@ -290,6 +288,7 @@ impl TerminalApp {
         input_composer.on_queue(queue_tx.clone());
         input_composer.on_steer(steer_tx);
         input_composer.on_command(palette_tx.clone());
+        input_composer.on_answer(answer_tx.clone());
         let project = project::ProjectWatcher::new(std::env::current_dir().unwrap_or_default());
         input_composer.set_project(project.info().clone());
 
@@ -306,7 +305,6 @@ impl TerminalApp {
             permission_mode: None,
             log_tail,
             approval_modal,
-            question_card: QuestionCard::new(theme.clone()),
             command_palette,
             input_composer,
             clipboard: clipboard::Clipboard::new(),
@@ -425,6 +423,11 @@ impl TerminalApp {
         );
         self.resize_view(area.width, area.height);
         result?;
+        
+        // NOTE: We do NOT swap input_composer state here - it's handled by select()
+        // We do NOT swap answer_tx/rx or turn_shutdown_tx - each TerminalApp keeps its own
+        // so that background tasks and answer routing in other tabs are not affected when switching.
+        
         Ok(())
     }
 
@@ -951,7 +954,7 @@ impl TerminalApp {
         if let Some(decision) = self.take_pending_decision() {
             self.set_turn_in_progress(false);
             self.approval_modal.hide();
-            self.question_card.dismiss_all();
+            self.input_composer.hide_question();
             self.drain_queue_input();
             self.reclaim_unsent_steering();
 
@@ -1071,7 +1074,6 @@ impl TerminalApp {
                     &mut self.status_bar,
                     &mut self.log_tail,
                     &self.approval_modal,
-                    &self.question_card,
                     &self.command_palette,
                     &mut self.input_composer,
                     &self.welcome_screen,
@@ -1145,8 +1147,8 @@ impl TerminalApp {
             || self.sessions_picker.is_visible()
         {
             let _ = text;
-        } else if self.question_card.is_visible() && !self.command_palette.is_visible() {
-            self.question_card.paste(text);
+        } else if self.input_composer.is_showing_question() && !self.command_palette.is_visible() {
+            self.input_composer.paste(text);
         } else if !self.welcome_screen.is_visible()
             && !self.approval_modal.is_visible()
             && !self.command_palette.is_visible()
@@ -1198,7 +1200,7 @@ impl TerminalApp {
             && !self.tier_picker.is_visible()
             && !self.sessions_picker.is_visible()
             && !self.report_viewer.is_visible()
-            && !self.question_card.is_visible()
+            && !self.input_composer.is_showing_question()
             && !self.approval_modal.is_visible()
             && !self.command_palette.is_visible()
             && !self.status_bar.is_popup_open()
@@ -1292,10 +1294,10 @@ impl TerminalApp {
             return;
         }
 
-        if self.question_card.is_visible() && !self.command_palette.is_visible() {
-            if let Some(answer) = self.question_card.handle_mouse(mouse) {
-                let _ = self.answer_tx.send(answer).await;
-            }
+        // Handle mouse for question in input composer
+        if self.input_composer.is_showing_question() && !self.command_palette.is_visible() {
+            // Let the input composer handle the mouse (it will send the answer via its on_answer channel)
+            self.input_composer.handle_mouse(mouse);
             return;
         }
 
@@ -1488,13 +1490,14 @@ impl TerminalApp {
             return Ok(true);
         }
 
-        // An open question captures every key (Esc and Ctrl+C dismiss it, not the turn);
+        // An open question in the input composer captures every key (Esc and Ctrl+C dismiss it, not the turn);
         // only the command palette, which sits above it, can still be opened.
-        if self.question_card.is_visible() && !self.command_palette.is_visible() {
+        if self.input_composer.is_showing_question() && !self.command_palette.is_visible() {
             if key.code == KeyCode::Char('p') && key.modifiers == KeyModifiers::CONTROL {
                 self.command_palette.show();
-            } else if let Some(answer) = self.question_card.handle_key(key) {
-                let _ = self.answer_tx.send(answer).await;
+            } else {
+                // Let the input composer handle the key (it will send the answer via its on_answer channel)
+                self.input_composer.handle_key(key);
             }
             return Ok(true);
         }
@@ -1701,7 +1704,7 @@ impl TerminalApp {
         match action {
             CommandAction::Tabs => self.tab_action = Some(TabAction::List),
             CommandAction::Agents
-                if self.approval_modal.is_visible() || self.question_card.is_visible() => {}
+                if self.approval_modal.is_visible() || self.input_composer.is_showing_question() => {}
             CommandAction::Agents => self.open_agent_report(),
             CommandAction::Help => {
                 self.emit_log(
@@ -1834,7 +1837,6 @@ impl TerminalApp {
             self.status_bar.set_theme(theme.clone());
             self.log_tail.set_theme(theme.clone());
             self.approval_modal.set_theme(theme.clone());
-            self.question_card.set_theme(theme.clone());
             self.command_palette.set_theme(theme.clone());
             self.model_picker.set_theme(theme.clone());
             self.reasoning_picker.set_theme(theme.clone());
@@ -1882,21 +1884,36 @@ impl TerminalApp {
                 self.approval_modal.show(req.clone());
             }
 
-            // Questions open the card; an answer (or the end of the turn or of the asking
+            // Questions open in the input composer; an answer (or the end of the turn or of the asking
             // sub-agent) closes it, wherever it came from.
             match &event {
                 Event::Question(q) => {
                     self.report_viewer.hide();
-                    self.question_card.show(q.clone());
+                    self.input_composer.show_question(q.clone());
                 }
-                Event::Answer(a) => self.question_card.resolve(&a.id),
-                Event::Interrupted(_) | Event::Error(_) => self.question_card.dismiss_all(),
-                Event::SubAgentComplete(c) => self
-                    .question_card
-                    .dismiss_prefix(&format!("{}/", c.subagent_id)),
-                Event::SubAgentError(e) => self
-                    .question_card
-                    .dismiss_prefix(&format!("{}/", e.subagent_id)),
+                Event::Answer(a) => {
+                    if self.input_composer.current_question_id() == Some(&a.id) {
+                        self.input_composer.hide_question();
+                    }
+                }
+                Event::Interrupted(_) | Event::Error(_) => {
+                    self.input_composer.hide_question();
+                }
+                Event::SubAgentComplete(c) => {
+                    // Check if the current question belongs to this sub-agent
+                    if let Some(id) = self.input_composer.current_question_id() {
+                        if id.starts_with(&format!("{}/", c.subagent_id)) {
+                            self.input_composer.hide_question();
+                        }
+                    }
+                }
+                Event::SubAgentError(e) => {
+                    if let Some(id) = self.input_composer.current_question_id() {
+                        if id.starts_with(&format!("{}/", e.subagent_id)) {
+                            self.input_composer.hide_question();
+                        }
+                    }
+                }
                 _ => {}
             }
 
@@ -1927,7 +1944,6 @@ impl TerminalApp {
         status_bar: &mut StatusBar,
         log_tail: &mut LogTailPanel,
         approval_modal: &ApprovalModal,
-        question_card: &QuestionCard,
         command_palette: &CommandPalette,
         input_composer: &mut InputComposer,
         welcome_screen: &WelcomeScreen,
@@ -1995,7 +2011,6 @@ impl TerminalApp {
             || sessions_picker.is_visible()
             || report_viewer.is_visible()
             || approval_modal.is_visible()
-            || question_card.is_visible()
             || command_palette.is_visible();
         if overlay_open {
             components::overlay::dim_backdrop(frame.buffer_mut(), area, theme);
@@ -2030,11 +2045,6 @@ impl TerminalApp {
         // Render approval modal overlay
         if approval_modal.is_visible() {
             approval_modal.render(area, frame.buffer_mut());
-        }
-
-        // Render the question card above the modals, below the command palette
-        if question_card.is_visible() {
-            question_card.render(area, frame.buffer_mut());
         }
 
         // Render command palette overlay
@@ -2272,7 +2282,7 @@ mod tests {
             app.event_tx.send(event).unwrap();
             app.process_pending().await;
             assert!(!app.report_viewer.is_visible());
-            assert_eq!(app.question_card.is_visible(), question);
+            assert_eq!(app.input_composer.is_showing_question(), question);
             assert_eq!(app.approval_modal.is_visible(), !question);
         }
     }
@@ -2607,7 +2617,6 @@ mod tests {
                         &mut status,
                         &mut logs,
                         &ApprovalModal::new(theme.clone()),
-                        &QuestionCard::new(theme.clone()),
                         &CommandPalette::new(theme.clone(), true),
                         &mut composer,
                         &welcome,

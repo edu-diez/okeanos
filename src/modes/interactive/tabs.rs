@@ -162,7 +162,7 @@ impl Session {
     fn marker(&self, app: &TerminalApp) -> char {
         if app.approval_modal.is_visible() {
             '!'
-        } else if app.question_card.is_visible() {
+        } else if app.input_composer.is_showing_question() {
             '?'
         } else if self.task.is_some() {
             '●'
@@ -213,7 +213,7 @@ fn offer_git_fetch_prompt(app: &mut TerminalApp) -> bool {
         || app.reasoning_picker.is_visible()
         || app.tier_picker.is_visible()
         || app.sessions_picker.is_visible()
-        || app.question_card.is_visible()
+        || app.input_composer.is_showing_question()
         || app.approval_modal.is_visible()
         || app.command_palette.is_visible()
         || app.report_viewer.is_visible()
@@ -1107,14 +1107,14 @@ mod tests {
         assert!(!offer_git_fetch_prompt(&mut app));
         assert_eq!(app.input_composer.get_input(), "An unsent prompt");
         app.input_composer.set_input("");
-        app.question_card.show(okeanos::events::Question {
+        app.input_composer.show_question(okeanos::events::Question {
             id: "question".into(),
             question: "Choose a port".into(),
             options: Vec::new(),
             allow_free_text: true,
         });
         assert!(!offer_git_fetch_prompt(&mut app));
-        app.question_card.dismiss_all();
+        app.input_composer.hide_question();
         app.tab_dialog = Some(TabDialog::new("Existing dialog", String::new(), &["OK"]));
         assert!(!offer_git_fetch_prompt(&mut app));
         assert_eq!(app.tab_dialog.as_ref().unwrap().title, "Existing dialog");
@@ -1322,9 +1322,7 @@ mod tests {
     async fn background_question_keeps_its_own_answer_route() {
         let root = tempfile::tempdir().unwrap();
         let (mut one, mut app) = fixture(root.path(), "one", None);
-        let mut answer_one = app.take_answer_receiver().unwrap();
         let (mut two, mut second_app) = fixture(root.path(), "two", None);
-        let mut answer_two = second_app.take_answer_receiver().unwrap();
         app.event_tx
             .send(Event::Question(okeanos::events::Question {
                 id: "q-one".into(),
@@ -1338,8 +1336,13 @@ mod tests {
         let mut sessions = vec![one, two];
         let mut active = 0;
         select(&mut sessions, &mut app, &mut active, 1).unwrap();
-        assert!(!app.question_card.is_visible());
-        assert!(sessions[0].app.as_ref().unwrap().question_card.is_visible());
+        
+        // After swap, take the answer receivers from the current apps
+        let mut answer_one = sessions[0].app.as_mut().unwrap().take_answer_receiver().unwrap();
+        let mut answer_two = app.take_answer_receiver().unwrap();
+        
+        assert!(!app.input_composer.is_showing_question());
+        assert!(sessions[0].app.as_ref().unwrap().input_composer.is_showing_question());
         app.answer_tx
             .send(okeanos::events::Answer::text("q-two", "two"))
             .await
@@ -1347,7 +1350,7 @@ mod tests {
         assert_eq!(answer_two.try_recv().unwrap().id, "q-two");
         assert!(answer_one.try_recv().is_err());
         select(&mut sessions, &mut app, &mut active, 0).unwrap();
-        assert!(app.question_card.is_visible());
+        assert!(app.input_composer.is_showing_question());
         app.answer_tx
             .send(okeanos::events::Answer::text("q-one", "one"))
             .await

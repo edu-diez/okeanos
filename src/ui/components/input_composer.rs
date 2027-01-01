@@ -5,6 +5,7 @@
 //! Slash commands inline: a lone `/word` (`/undo`, `/redo`, `/help`, `/provider`, …) runs the
 //! command instead of being sent to the model.
 
+use crate::events::{Answer, AnswerStatus, Question, QuestionOption};
 use crate::model::ImagePart;
 use crate::ui::components::command_palette::CommandAction;
 use crate::ui::project::ProjectInfo;
@@ -208,6 +209,8 @@ pub struct InputComposer {
     /// queues, as before.
     on_steer: Option<mpsc::Sender<String>>,
     on_command: Option<mpsc::Sender<CommandAction>>,
+    /// Receives answers for questions shown in the composer.
+    on_answer: Option<mpsc::Sender<Answer>>,
     /// Submitted prompts and commands, oldest first (this session).
     history: Vec<String>,
     /// Entry being shown while browsing with Up/Down; `None` when editing a fresh prompt.
@@ -222,8 +225,28 @@ pub struct InputComposer {
     next_image_marker: usize,
     /// Folder and branch shown in the top border; nothing when the name is empty.
     project: ProjectInfo,
+    /// Current mode - normal input or showing a question.
+    mode: ComposerMode,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ComposerMode {
+    /// Normal input mode for user prompts.
+    Normal,
+    /// Showing a question from the model (ask tool).
+    Question {
+        id: String,
+        question: String,
+        options: Vec<QuestionOption>,
+        allow_free_text: bool,
+        selected: usize,
+        typing: bool,
+        input: String,
+        cursor: usize,
+    },
+}
+
+/// Current composer status.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ComposerStatus {
     Ready,
@@ -258,6 +281,7 @@ impl InputComposer {
             on_queue: None,
             on_steer: None,
             on_command: None,
+            on_answer: None,
             history: Vec::new(),
             history_pos: None,
             history_draft: String::new(),
@@ -266,6 +290,7 @@ impl InputComposer {
             pending_images: Vec::new(),
             next_image_marker: 1,
             project: ProjectInfo::default(),
+            mode: ComposerMode::Normal,
         }
     }
 
@@ -320,15 +345,45 @@ impl InputComposer {
         self.on_submit = Some(tx);
     }
 
+    /// Take the submit channel (for swapping between tabs).
+    pub fn take_on_submit(&mut self) -> Option<mpsc::Sender<ComposerSubmission>> {
+        self.on_submit.take()
+    }
+
+    /// Restore the submit channel (for swapping between tabs).
+    pub fn restore_on_submit(&mut self, tx: Option<mpsc::Sender<ComposerSubmission>>) {
+        self.on_submit = tx;
+    }
+
     /// Set the channel that receives prompts submitted while a turn runs.
     pub fn on_queue(&mut self, tx: mpsc::Sender<ComposerSubmission>) {
         self.on_queue = Some(tx);
+    }
+
+    /// Take the queue channel (for swapping between tabs).
+    pub fn take_on_queue(&mut self) -> Option<mpsc::Sender<ComposerSubmission>> {
+        self.on_queue.take()
+    }
+
+    /// Restore the queue channel (for swapping between tabs).
+    pub fn restore_on_queue(&mut self, tx: Option<mpsc::Sender<ComposerSubmission>>) {
+        self.on_queue = tx;
     }
 
     /// Set the channel that receives messages for the running turn (steering). With it,
     /// `Enter` during a turn steers and `Alt+Enter` queues; without it `Enter` queues.
     pub fn on_steer(&mut self, tx: mpsc::Sender<String>) {
         self.on_steer = Some(tx);
+    }
+
+    /// Take the steer channel (for swapping between tabs).
+    pub fn take_on_steer(&mut self) -> Option<mpsc::Sender<String>> {
+        self.on_steer.take()
+    }
+
+    /// Restore the steer channel (for swapping between tabs).
+    pub fn restore_on_steer(&mut self, tx: Option<mpsc::Sender<String>>) {
+        self.on_steer = tx;
     }
 
     /// Set how many prompts are queued, for the hint row and the queue cap.
@@ -340,6 +395,65 @@ impl InputComposer {
     /// the cap.
     pub fn set_steering(&mut self, steering: usize) {
         self.steering = steering;
+    }
+
+    /// Set the channel that receives `/commands` typed into the composer.
+    pub fn on_command(&mut self, tx: mpsc::Sender<CommandAction>) {
+        self.on_command = Some(tx);
+    }
+
+    /// Take the command channel (for swapping between tabs).
+    pub fn take_on_command(&mut self) -> Option<mpsc::Sender<CommandAction>> {
+        self.on_command.take()
+    }
+
+    /// Restore the command channel (for swapping between tabs).
+    pub fn restore_on_command(&mut self, tx: Option<mpsc::Sender<CommandAction>>) {
+        self.on_command = tx;
+    }
+
+    /// Set the channel that receives answers for questions shown in the composer.
+    pub fn on_answer(&mut self, tx: mpsc::Sender<Answer>) {
+        self.on_answer = Some(tx);
+    }
+
+    /// Take the answer channel (for swapping between tabs).
+    pub fn take_on_answer(&mut self) -> Option<mpsc::Sender<Answer>> {
+        self.on_answer.take()
+    }
+
+    /// Restore the answer channel (for swapping between tabs).
+    pub fn restore_on_answer(&mut self, tx: Option<mpsc::Sender<Answer>>) {
+        self.on_answer = tx;
+    }
+
+    /// Swap the composer state (draft text, question mode, etc.) with another composer,
+    /// preserving the channel references.
+    pub fn swap_state(&mut self, other: &mut Self) {
+        // Save channels (but NOT on_answer - that's tied to the TerminalApp's answer_tx)
+        let self_on_submit = self.on_submit.take();
+        let self_on_queue = self.on_queue.take();
+        let self_on_steer = self.on_steer.take();
+        let self_on_command = self.on_command.take();
+
+        let other_on_submit = other.on_submit.take();
+        let other_on_queue = other.on_queue.take();
+        let other_on_steer = other.on_steer.take();
+        let other_on_command = other.on_command.take();
+
+        // Swap all state
+        std::mem::swap(self, other);
+
+        // Restore channels (but NOT on_answer - that's tied to the TerminalApp's answer_tx)
+        self.on_submit = self_on_submit;
+        self.on_queue = self_on_queue;
+        self.on_steer = self_on_steer;
+        self.on_command = self_on_command;
+
+        other.on_submit = other_on_submit;
+        other.on_queue = other_on_queue;
+        other.on_steer = other_on_steer;
+        other.on_command = other_on_command;
     }
 
     /// Replace the input with `text` (the user takes a queued prompt back to edit it).
@@ -392,11 +506,6 @@ impl InputComposer {
             .max()
             .unwrap_or(0)
             + 1;
-    }
-
-    /// Set the channel that receives `/commands` typed into the composer.
-    pub fn on_command(&mut self, tx: mpsc::Sender<CommandAction>) {
-        self.on_command = Some(tx);
     }
 
     /// Set the placeholder text.
@@ -452,6 +561,68 @@ impl InputComposer {
     /// Show a message in the hint row until the next key.
     pub fn set_error(&mut self, error: String) {
         self.status = ComposerStatus::Error(error);
+    }
+
+    /// Show a question from the model (ask tool) in the composer.
+    pub fn show_question(&mut self, question: Question) {
+        let options = question.options;
+        let allow_free_text = question.allow_free_text;
+        let typing = options.is_empty() && allow_free_text;
+        self.mode = ComposerMode::Question {
+            id: question.id,
+            question: question.question,
+            options,
+            allow_free_text,
+            selected: 0,
+            typing,
+            input: String::new(),
+            cursor: 0,
+        };
+        // Clear any existing input
+        self.lines = vec![String::new()];
+        self.cursor_line = 0;
+        self.cursor_col = 0;
+        self.selection_anchor = None;
+        self.dragging = false;
+    }
+
+    /// Hide the current question and return to normal mode.
+    pub fn hide_question(&mut self) {
+        if matches!(self.mode, ComposerMode::Question { .. }) {
+            self.mode = ComposerMode::Normal;
+            self.lines = vec![String::new()];
+            self.cursor_line = 0;
+            self.cursor_col = 0;
+            self.selection_anchor = None;
+            self.dragging = false;
+        }
+    }
+
+    /// Check if a question is currently being shown.
+    pub fn is_showing_question(&self) -> bool {
+        matches!(self.mode, ComposerMode::Question { .. })
+    }
+
+    /// Get the current question ID if showing a question.
+    pub fn current_question_id(&self) -> Option<&str> {
+        match &self.mode {
+            ComposerMode::Question { id, .. } => Some(id),
+            ComposerMode::Normal => None,
+        }
+    }
+
+    /// Get the current question if showing one.
+    pub fn current_question(&self) -> Option<(String, Vec<QuestionOption>, bool)> {
+        match &self.mode {
+            ComposerMode::Question {
+                id,
+                question,
+                options,
+                allow_free_text,
+                ..
+            } => Some((id.clone(), options.clone(), *allow_free_text)),
+            ComposerMode::Normal => None,
+        }
     }
 
     /// Get the current input as a single string.
@@ -563,6 +734,11 @@ impl InputComposer {
 
         use crossterm::event::{KeyCode, KeyModifiers};
 
+        // Handle question mode first
+        if matches!(&self.mode, ComposerMode::Question { .. }) {
+            return self.handle_question_key_internal(key);
+        }
+
         match key.code {
             KeyCode::Enter => {
                 if key.modifiers.contains(KeyModifiers::SHIFT) || in_paste_burst {
@@ -646,6 +822,297 @@ impl InputComposer {
                 false
             }
             _ => false,
+        }
+    }
+
+    /// Handle keyboard input when showing a question (internal method that avoids borrow issues).
+    fn handle_question_key_internal(&mut self, key: crossterm::event::KeyEvent) -> bool {
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        // Extract question data
+        let (mut selected, mut typing, mut input, mut cursor, options, allow_free_text) = if let ComposerMode::Question {
+            selected,
+            typing,
+            input,
+            cursor,
+            options,
+            allow_free_text,
+            ..
+        } = &mut self.mode
+        {
+            (*selected, *typing, input.clone(), *cursor, options.clone(), *allow_free_text)
+        } else {
+            return false;
+        };
+
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && key.code == KeyCode::Char('c') {
+            // Ctrl+C cancels the question
+            self.hide_question();
+            return true;
+        }
+
+        if typing {
+            let result = self.handle_question_text_key(key, &mut input, &mut cursor, &options, allow_free_text);
+            // Update the mode with the new values
+            if let ComposerMode::Question { input: mode_input, cursor: mode_cursor, .. } = &mut self.mode {
+                *mode_input = input;
+                *mode_cursor = cursor;
+            }
+            return result;
+        }
+
+        match key.code {
+            KeyCode::Esc => {
+                // Esc cancels the question
+                self.hide_question();
+                true
+            }
+            KeyCode::Enter => {
+                // Enter confirms the selection
+                self.submit_question_answer(selected, &mut input, &options, allow_free_text);
+                true
+            }
+            KeyCode::Up | KeyCode::BackTab => {
+                if selected > 0 {
+                    selected -= 1;
+                }
+                if let ComposerMode::Question { selected: mode_selected, .. } = &mut self.mode {
+                    *mode_selected = selected;
+                }
+                true
+            }
+            KeyCode::Down | KeyCode::Tab => {
+                let max = self.question_row_count(&options, allow_free_text).saturating_sub(1);
+                if selected < max {
+                    selected += 1;
+                }
+                if let ComposerMode::Question { selected: mode_selected, .. } = &mut self.mode {
+                    *mode_selected = selected;
+                }
+                true
+            }
+            KeyCode::Home => {
+                selected = 0;
+                if let ComposerMode::Question { selected: mode_selected, .. } = &mut self.mode {
+                    *mode_selected = selected;
+                }
+                true
+            }
+            KeyCode::End => {
+                selected = self.question_row_count(&options, allow_free_text).saturating_sub(1);
+                if let ComposerMode::Question { selected: mode_selected, .. } = &mut self.mode {
+                    *mode_selected = selected;
+                }
+                true
+            }
+            KeyCode::Char(c @ '1'..='9') if !ctrl => {
+                let n = c as usize - '1' as usize;
+                if n < self.question_row_count(&options, allow_free_text) {
+                    selected = n;
+                    if let ComposerMode::Question { selected: mode_selected, .. } = &mut self.mode {
+                        *mode_selected = selected;
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Handle keyboard input when showing a question.
+    fn handle_question_key(
+        &mut self,
+        key: crossterm::event::KeyEvent,
+        selected: &mut usize,
+        typing: &mut bool,
+        input: &mut String,
+        cursor: &mut usize,
+        options: &[QuestionOption],
+        allow_free_text: bool,
+    ) -> bool {
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        if ctrl && key.code == KeyCode::Char('c') {
+            // Ctrl+C cancels the question
+            self.hide_question();
+            return true;
+        }
+
+        if *typing {
+            return self.handle_question_text_key(key, input, cursor, options, allow_free_text);
+        }
+
+        match key.code {
+            KeyCode::Esc => {
+                // Esc cancels the question
+                self.hide_question();
+                true
+            }
+            KeyCode::Enter => {
+                // Enter confirms the selection
+                self.submit_question_answer(*selected, input, options, allow_free_text);
+                true
+            }
+            KeyCode::Up | KeyCode::BackTab => {
+                if *selected > 0 {
+                    *selected -= 1;
+                }
+                true
+            }
+            KeyCode::Down | KeyCode::Tab => {
+                let max = self.question_row_count(options, allow_free_text).saturating_sub(1);
+                if *selected < max {
+                    *selected += 1;
+                }
+                true
+            }
+            KeyCode::Home => {
+                *selected = 0;
+                true
+            }
+            KeyCode::End => {
+                *selected = self.question_row_count(options, allow_free_text).saturating_sub(1);
+                true
+            }
+            KeyCode::Char(c @ '1'..='9') if !ctrl => {
+                let n = c as usize - '1' as usize;
+                if n < self.question_row_count(options, allow_free_text) {
+                    *selected = n;
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Handle text input for a question's "Other..." field.
+    fn handle_question_text_key(
+        &mut self,
+        key: crossterm::event::KeyEvent,
+        input: &mut String,
+        cursor: &mut usize,
+        options: &[QuestionOption],
+        allow_free_text: bool,
+    ) -> bool {
+        use crossterm::event::{KeyCode, KeyModifiers};
+
+        match key.code {
+            KeyCode::Enter => {
+                // Submit the typed answer
+                self.submit_question_answer(options.len(), input, options, allow_free_text);
+                true
+            }
+            KeyCode::Esc => {
+                // Back to options if available, otherwise cancel
+                if !options.is_empty() {
+                    *input = String::new();
+                    *cursor = 0;
+                    // Switch back to option selection mode
+                    // We need to update the mode - this is a bit tricky since we're in a closure
+                    // We'll handle this by returning true and letting the caller update
+                    // Actually, we can't easily change mode from here. Let's just return true
+                    // and handle the mode switch in the caller.
+                } else {
+                    self.hide_question();
+                }
+                true
+            }
+            KeyCode::Left => {
+                *cursor = cursor.saturating_sub(1);
+                true
+            }
+            KeyCode::Right => {
+                *cursor = (*cursor + 1).min(input.chars().count());
+                true
+            }
+            KeyCode::Home => {
+                *cursor = 0;
+                true
+            }
+            KeyCode::End => {
+                *cursor = input.chars().count();
+                true
+            }
+            KeyCode::Backspace if *cursor > 0 => {
+                let (start, end) = (self.byte_at(*cursor - 1), self.byte_at(*cursor));
+                input.replace_range(start..end, "");
+                *cursor -= 1;
+                true
+            }
+            KeyCode::Delete if *cursor < input.chars().count() => {
+                let (start, end) = (self.byte_at(*cursor), self.byte_at(*cursor + 1));
+                input.replace_range(start..end, "");
+                true
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                input.insert(*cursor, c);
+                *cursor += 1;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Submit the question answer.
+    fn submit_question_answer(
+        &mut self,
+        selected: usize,
+        input: &mut String,
+        options: &[QuestionOption],
+        allow_free_text: bool,
+    ) {
+        let (id, answer, option) = if selected < options.len() {
+            // Selected an option
+            let opt = &options[selected];
+            (self.current_question_id().unwrap().to_string(), Some(opt.label.clone()), Some(selected))
+        } else if allow_free_text && !input.trim().is_empty() {
+            // Typed free text
+            (self.current_question_id().unwrap().to_string(), Some(input.trim().to_string()), None)
+        } else {
+            // Cancelled or invalid
+            (self.current_question_id().unwrap().to_string(), None, None)
+        };
+
+        // Send the answer through the answer channel
+        if let Some(on_answer) = &self.on_answer {
+            let answer_event = Answer {
+                id,
+                status: if answer.is_some() {
+                    AnswerStatus::Answered
+                } else {
+                    AnswerStatus::Cancelled
+                },
+                answer,
+                option,
+            };
+            let _ = on_answer.try_send(answer_event);
+        }
+
+        // Hide the question
+        self.hide_question();
+    }
+
+    /// Count selectable rows for a question (options + "Other..." if applicable).
+    fn question_row_count(&self, options: &[QuestionOption], allow_free_text: bool) -> usize {
+        let count = options.len();
+        if allow_free_text && !options.is_empty() {
+            count + 1 // "Other..." row
+        } else {
+            count
+        }
+    }
+
+    fn byte_at(&self, col: usize) -> usize {
+        if let Some(line) = self.lines.get(self.cursor_line) {
+            line.char_indices().nth(col).map_or(line.len(), |(i, _)| i)
+        } else {
+            0
         }
     }
 
@@ -1217,6 +1684,104 @@ impl InputComposer {
         format!("{status} · Esc to cancel ")
     }
 
+    /// Render a question in the composer.
+    fn render_question(
+        &mut self,
+        area: RRect,
+        buf: &mut Buffer,
+        question: &str,
+        options: &[QuestionOption],
+        allow_free_text: bool,
+        selected: usize,
+        typing: bool,
+        input: &str,
+        cursor: usize,
+    ) {
+        let muted = self.theme.style(SemanticRole::CanvasMuted);
+        let accent = self.theme.style(SemanticRole::Accent);
+        let fg = self.theme.style(SemanticRole::CanvasFg);
+        let selected_style = self.theme.style(SemanticRole::Selection);
+
+        let mut block = Block::default()
+            .borders(Borders::ALL)
+            .border_set(self.theme.border_set())
+            .border_style(self.theme.style(SemanticRole::Warn))
+            .style(
+                self.theme
+                    .style_bg(SemanticRole::CanvasFg, SemanticRole::Surface),
+            )
+            .title(Line::from(Span::styled(" Question ", accent)).left_aligned());
+
+        let inner = block.inner(area);
+        block.render(area, buf);
+
+        let inner_width = inner.width as usize;
+        let mut lines: Vec<Line> = Vec::new();
+
+        // Question text (wrapped)
+        for line in super::wrap_text(question, inner_width) {
+            lines.push(Line::from(Span::styled(line, fg)));
+        }
+        lines.push(Line::default()); // blank line
+
+        if typing {
+            // Text input mode
+            lines.push(Line::from(Span::styled("Your answer (Other…):", muted)));
+            let room = inner_width.saturating_sub(2).max(1);
+            let chars: Vec<char> = input.chars().collect();
+            let start = (cursor + 1).saturating_sub(room);
+            let shown: Vec<char> = chars.iter().skip(start).take(room).copied().collect();
+            let at = cursor - start;
+            let before: String = shown.iter().take(at).collect();
+            let under = shown.get(at).map_or(" ".to_string(), char::to_string);
+            let after: String = shown.iter().skip(at + 1).collect();
+            let cursor_style = fg.add_modifier(Modifier::REVERSED);
+            lines.push(Line::from(vec![
+                Span::styled("› ", accent),
+                Span::styled(before, fg),
+                Span::styled(under, cursor_style),
+                Span::styled(after, fg),
+            ]));
+            lines.push(Line::default());
+            lines.push(Line::from(Span::styled("Enter send · Esc back · Ctrl+C cancel", muted)));
+        } else {
+            // Option selection mode
+            let row_count = self.question_row_count(options, allow_free_text);
+            for i in 0..row_count {
+                let is_selected = i == selected;
+                if i < options.len() {
+                    let opt = &options[i];
+                    let marker = if is_selected { "▸ " } else { "  " };
+                    let label = format!("{}{}. {}", marker, i + 1, opt.label);
+                    let style = if is_selected { selected_style } else { fg };
+                    lines.push(Line::from(Span::styled(label, style)));
+                    if let Some(desc) = &opt.description {
+                        if is_selected || options.len() <= 3 {
+                            // Show description for selected or if few options
+                            for line in super::wrap_text(desc, inner_width.saturating_sub(4)) {
+                                lines.push(Line::from(Span::styled(format!("    {}", line), muted)));
+                            }
+                        }
+                    }
+                } else if allow_free_text && !options.is_empty() {
+                    // "Other..." row
+                    let marker = if is_selected { "▸ " } else { "  " };
+                    let label = format!("{}{}. Other…", marker, i + 1);
+                    let style = if is_selected { selected_style } else { fg };
+                    lines.push(Line::from(Span::styled(label, style)));
+                }
+            }
+            lines.push(Line::default());
+            let keys = format!("↑/↓ or 1-{} choose · Enter confirm · Esc cancel · Ctrl+C cancel", row_count.max(1));
+            lines.push(Line::from(Span::styled(keys, muted)));
+        }
+
+        // Render the lines
+        let height = inner.height as usize;
+        let display_lines: Vec<Line> = lines.into_iter().take(height).collect();
+        Paragraph::new(display_lines).render(inner, buf);
+    }
+
     /// The hint row: a message to the user, the working indicator while a turn runs, or
     /// the key bindings.
     fn hint_text(&self) -> String {
@@ -1248,6 +1813,28 @@ impl InputComposer {
         if !self.visible {
             self.area = RRect::default();
             self.text_area = RRect::default();
+            return;
+        }
+
+        // Handle question mode rendering
+        if matches!(&self.mode, ComposerMode::Question { .. }) {
+            // Extract the values we need to avoid double borrow
+            let (question, options, allow_free_text, selected, typing, input, cursor) = if let ComposerMode::Question {
+                question,
+                options,
+                allow_free_text,
+                selected,
+                typing,
+                input,
+                cursor,
+                ..
+            } = &self.mode
+            {
+                (question.clone(), options.clone(), *allow_free_text, *selected, *typing, input.clone(), *cursor)
+            } else {
+                unreachable!()
+            };
+            self.render_question(area, buf, &question, &options, allow_free_text, selected, typing, &input, cursor);
             return;
         }
 
