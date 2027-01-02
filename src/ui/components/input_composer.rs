@@ -1746,8 +1746,7 @@ impl InputComposer {
                     {
                         // Show description for selected or if few options
                         for line in super::wrap_text(desc, inner_width.saturating_sub(4)) {
-                            lines
-                                .push(Line::from(Span::styled(format!("    {}", line), muted)));
+                            lines.push(Line::from(Span::styled(format!("    {}", line), muted)));
                         }
                     }
                 } else if allow_free_text && !options.is_empty() {
