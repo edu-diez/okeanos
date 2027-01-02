@@ -288,7 +288,6 @@ impl TerminalApp {
         input_composer.on_queue(queue_tx.clone());
         input_composer.on_steer(steer_tx);
         input_composer.on_command(palette_tx.clone());
-        input_composer.on_answer(answer_tx.clone());
         let project = project::ProjectWatcher::new(std::env::current_dir().unwrap_or_default());
         input_composer.set_project(project.info().clone());
 
@@ -1292,10 +1291,13 @@ impl TerminalApp {
             return;
         }
 
-        // Handle mouse for question in input composer
-        if self.input_composer.is_showing_question() && !self.command_palette.is_visible() {
-            // Let the input composer handle the mouse (it will send the answer via its on_answer channel)
-            self.input_composer.handle_mouse(mouse);
+        if self.input_composer.is_showing_question()
+            && !self.command_palette.is_visible()
+            && !self.approval_modal.is_visible()
+        {
+            if let Some(answer) = self.input_composer.question_card.handle_mouse(mouse) {
+                let _ = self.answer_tx.send(answer).await;
+            }
             return;
         }
 
@@ -1488,14 +1490,15 @@ impl TerminalApp {
             return Ok(true);
         }
 
-        // An open question in the input composer captures every key (Esc and Ctrl+C dismiss it, not the turn);
-        // only the command palette, which sits above it, can still be opened.
-        if self.input_composer.is_showing_question() && !self.command_palette.is_visible() {
+        // The question owns composer input unless a modal is above it.
+        if self.input_composer.is_showing_question()
+            && !self.command_palette.is_visible()
+            && !self.approval_modal.is_visible()
+        {
             if key.code == KeyCode::Char('p') && key.modifiers == KeyModifiers::CONTROL {
                 self.command_palette.show();
-            } else {
-                // Let the input composer handle the key (it will send the answer via its on_answer channel)
-                self.input_composer.handle_key(key);
+            } else if let Some(answer) = self.input_composer.question_card.handle_key(key) {
+                let _ = self.answer_tx.send(answer).await;
             }
             return Ok(true);
         }
@@ -1888,30 +1891,21 @@ impl TerminalApp {
             match &event {
                 Event::Question(q) => {
                     self.report_viewer.hide();
+                    self.status_bar.close_popups();
                     self.input_composer.show_question(q.clone());
                 }
-                Event::Answer(a) => {
-                    if self.input_composer.current_question_id() == Some(&a.id) {
-                        self.input_composer.hide_question();
-                    }
-                }
+                Event::Answer(a) => self.input_composer.question_card.resolve(&a.id),
                 Event::Interrupted(_) | Event::Error(_) => {
                     self.input_composer.hide_question();
                 }
-                Event::SubAgentComplete(c) => {
-                    if let Some(id) = self.input_composer.current_question_id()
-                        && id.starts_with(&format!("{}/", c.subagent_id))
-                    {
-                        self.input_composer.hide_question();
-                    }
-                }
-                Event::SubAgentError(e) => {
-                    if let Some(id) = self.input_composer.current_question_id()
-                        && id.starts_with(&format!("{}/", e.subagent_id))
-                    {
-                        self.input_composer.hide_question();
-                    }
-                }
+                Event::SubAgentComplete(c) => self
+                    .input_composer
+                    .question_card
+                    .dismiss_prefix(&format!("{}/", c.subagent_id)),
+                Event::SubAgentError(e) => self
+                    .input_composer
+                    .question_card
+                    .dismiss_prefix(&format!("{}/", e.subagent_id)),
                 _ => {}
             }
 
@@ -1968,7 +1962,8 @@ impl TerminalApp {
         // Always render main layout regions (input composer always visible)
         let sidebar = layout.sidebar_available.then_some(layout.has_right_rail());
         header.render(layout.header, frame.buffer_mut(), sidebar);
-        let composer_height = layout.composer_height(input_composer.required_height());
+        let composer_height =
+            layout.composer_height(input_composer.required_height_for(layout.status_bar.width));
         conversation.render(
             LayoutRects::above_composer(layout.conversation, composer_height),
             frame.buffer_mut(),

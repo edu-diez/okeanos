@@ -1,6 +1,6 @@
-//! Question card — the overlay for the `ask` tool (M42), per tui-design.md §5.
+//! Question card — the composer view for the `ask` tool (M42), per tui-design.md §5.
 //!
-//! Centered between the modals and the command palette. `↑`/`↓`, `Tab` or `1`–`9` move the
+//! `↑`/`↓`, `Tab` or `1`–`9` move the
 //! selection, `Enter` confirms, a click selects (a second click on the selected row
 //! confirms), and an "Other…" row opens a text field (the card starts there for a question
 //! without options). `Esc` or `Ctrl+C` dismisses the question. Several open questions
@@ -16,10 +16,10 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Paragraph, Widget},
 };
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::sync::Arc;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 /// Question rows shown before an explicit `…`.
 const QUESTION_ROWS: usize = 6;
@@ -41,8 +41,6 @@ pub struct QuestionCard {
     theme: Arc<Theme>,
     /// `(row, rect)` of each option row from the last render, for mouse hit-testing.
     row_rects: RefCell<Vec<(usize, RRect)>>,
-    /// The card from the last render; clicks outside it are swallowed.
-    card_rect: Cell<RRect>,
 }
 
 impl QuestionCard {
@@ -55,7 +53,6 @@ impl QuestionCard {
             cursor: 0,
             theme,
             row_rects: RefCell::new(Vec::new()),
-            card_rect: Cell::new(RRect::default()),
         }
     }
 
@@ -117,6 +114,7 @@ impl QuestionCard {
     /// Start the front question afresh: first row selected, text field only when there are
     /// no options to choose from.
     fn reset(&mut self) {
+        self.row_rects.get_mut().clear();
         self.selected = 0;
         self.input.clear();
         self.cursor = 0;
@@ -305,67 +303,95 @@ impl QuestionCard {
         None
     }
 
-    /// Render the card.
+    pub(super) fn required_height(&self, width: u16) -> Option<u16> {
+        let question = self.current()?;
+        let width = self.inner_width(width);
+        let prompt = super::wrap_text(&question.question, width);
+        let controls = if self.typing {
+            self.text_rows(question, width)
+        } else {
+            self.option_rows(question, width, true, true)
+        };
+        let height = prompt.len().min(QUESTION_ROWS) + 1 + controls.len();
+        Some(
+            u16::try_from(height)
+                .unwrap_or(u16::MAX)
+                .saturating_add(overlay::chrome_height()),
+        )
+    }
+
+    fn inner_width(&self, width: u16) -> usize {
+        usize::from(width.saturating_sub(overlay::chrome_width(&self.theme))).max(1)
+    }
+
+    /// Render into the rectangle reserved by the composer.
     pub fn render(&self, area: RRect, buf: &mut Buffer) {
         let Some(question) = self.queue.front() else {
             return;
         };
         self.row_rects.borrow_mut().clear();
 
-        let width = ((u32::from(area.width) * 4 / 5) as u16)
-            .clamp(50, 90)
-            .min(area.width);
-        let inner_w = usize::from(width.saturating_sub(overlay::chrome_width(&self.theme))).max(1);
-        // A spare row above and below the card.
-        let avail_h = usize::from(area.height.saturating_sub(2)).max(5);
-
-        let hint = self.hint();
-        let mut question_lines: Vec<String> = super::wrap_text(&question.question, inner_w);
-        let fixed = usize::from(overlay::chrome_height()) + 1 /* gap */;
-        let body = |lines: &Vec<String>, rows: usize| lines.len() + rows;
-        let content = if self.typing {
-            self.text_rows(question, inner_w)
-        } else {
-            self.option_rows(question, inner_w, true)
-        };
-        // Too tall: show only the selected option's description, then cut the question.
-        let content = if fixed + body(&question_lines, content.len()) > avail_h && !self.typing {
-            self.option_rows(question, inner_w, false)
-        } else {
-            content
-        };
-        let room = avail_h.saturating_sub(fixed + content.len()).max(1);
-        if question_lines.len() > room.min(QUESTION_ROWS) {
-            let keep = room.min(QUESTION_ROWS);
-            question_lines.truncate(keep);
-            if let Some(last) = question_lines.last_mut() {
-                *last = format!("{} …", last.trim_end());
-            }
-        }
-
-        let height = (fixed + body(&question_lines, content.len())).min(avail_h) as u16;
-        let x = area.x + area.width.saturating_sub(width) / 2;
-        let y = area.y + area.height.saturating_sub(height) / 2;
-        let card = RRect::new(x, y, width, height);
-        self.card_rect.set(card);
-
         let title = match self.queued() {
             0 => "Question".to_string(),
             n => format!("Question · {n} more waiting"),
         };
-        let inner = overlay::modal_frame(buf, card, &title, Some(&hint), Tone::Normal, &self.theme);
+        let hint = self.hint();
+        let inner = overlay::modal_frame(buf, area, &title, Some(&hint), Tone::Warn, &self.theme);
+        if inner.is_empty() {
+            return;
+        }
+        let width = usize::from(inner.width);
+        let height = usize::from(inner.height);
+        let mut prompt = super::wrap_text(&question.question, width);
+        let prompt_rows = prompt.len().min(QUESTION_ROWS);
+        let control_room = height - usize::from(prompt_rows > 0 && height > 1);
 
-        let mut lines: Vec<Line> = question_lines
+        let mut controls = if self.typing {
+            self.text_rows(question, width)
+        } else {
+            let mut options = self.option_rows(question, width, true, true);
+            if prompt_rows + 1 + options.len() > height {
+                options = self.option_rows(question, width, true, false);
+            }
+            if options.len() > control_room {
+                options = self.option_rows(question, width, false, false);
+            }
+            options
+        };
+        if controls.len() > control_room {
+            // Drop the text field label or scroll options so the active control is visible.
+            let last = if self.typing {
+                controls.len() - 1
+            } else {
+                self.selected
+            };
+            let start = (last + 1).saturating_sub(control_room);
+            controls.drain(..start);
+            controls.truncate(control_room);
+        }
+        let remaining = height - controls.len();
+        let gap = usize::from(remaining > 1 && prompt_rows > 0);
+        let keep = (remaining - gap).min(prompt_rows);
+        if prompt.len() > keep {
+            prompt.truncate(keep);
+            if let Some(last) = prompt.last_mut() {
+                *last = fit(&format!("{} …", last.trim_end()), width);
+            }
+        }
+
+        let mut lines: Vec<Line> = prompt
             .into_iter()
             .map(|l| Line::from(Span::styled(l, self.theme.style(SemanticRole::CanvasFg))))
             .collect();
-        lines.push(Line::default());
+        if gap > 0 {
+            lines.push(Line::default());
+        }
         let first_row_y = inner.y + lines.len() as u16;
         let mut rects = Vec::new();
-        for (i, (line, row)) in content.into_iter().enumerate() {
+        for (i, (line, row)) in controls.into_iter().enumerate() {
             if let Some(row) = row {
                 let rect = RRect::new(inner.x, first_row_y + i as u16, inner.width, 1);
-                rects.push((row, rect.intersection(inner)));
+                rects.push((row, rect));
             }
             lines.push(line);
         }
@@ -393,6 +419,7 @@ impl QuestionCard {
         &self,
         question: &Question,
         width: usize,
+        descriptions: bool,
         all_descriptions: bool,
     ) -> Vec<(Line<'static>, Option<usize>)> {
         let mut rows = Vec::new();
@@ -420,6 +447,7 @@ impl QuestionCard {
                 Some(i),
             ));
             if let Some(description) = description
+                && descriptions
                 && (all_descriptions || selected)
             {
                 let indent = " ".repeat(head_w);
@@ -449,14 +477,19 @@ impl QuestionCard {
         };
         let room = width.saturating_sub(2).max(1);
         let chars: Vec<char> = self.input.chars().collect();
-        // Keep one cell free at the end for the cursor.
-        let start = (self.cursor + 1).saturating_sub(room);
-        let shown: Vec<char> = chars.iter().skip(start).take(room).copied().collect();
-        let at = self.cursor - start;
         let plain = self.theme.style(SemanticRole::CanvasFg);
-        let before: String = shown.iter().take(at).collect();
-        let under = shown.get(at).map_or(" ".to_string(), char::to_string);
-        let after: String = shown.iter().skip(at + 1).collect();
+        let under = chars.get(self.cursor).copied().unwrap_or(' ');
+        let mut used = under.width().unwrap_or(0).max(1);
+        let mut start = self.cursor;
+        for c in chars[..self.cursor].iter().rev() {
+            used += c.width().unwrap_or(0);
+            if used > room {
+                break;
+            }
+            start -= 1;
+        }
+        let before: String = chars[start..self.cursor].iter().collect();
+        let after: String = chars.iter().skip(self.cursor + 1).take(room).collect();
         let cursor: Style = plain.add_modifier(Modifier::REVERSED);
         vec![
             (
@@ -470,7 +503,7 @@ impl QuestionCard {
                 Line::from(vec![
                     Span::styled("› ", self.theme.style(SemanticRole::Accent)),
                     Span::styled(before, plain),
-                    Span::styled(under, cursor),
+                    Span::styled(under.to_string(), cursor),
                     Span::styled(after, plain),
                 ]),
                 None,
@@ -773,10 +806,27 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains(" …"),
+            text.lines()
+                .any(|line| line.contains("word") && line.contains('…')),
             "a cut question ends in an explicit ellipsis:\n{text}"
         );
         assert!(text.contains("Esc cancel"), "{text}");
+    }
+
+    #[test]
+    fn a_short_composer_keeps_the_selected_option_and_text_field_visible() {
+        let mut card = card();
+        let mut q = choices();
+        q.question = "A long question ".repeat(50);
+        card.show(q);
+        card.handle_key(key(KeyCode::End));
+        let text = screen(&card, 50, 7);
+        assert!(text.contains('…') && text.contains("▸ 3. Other…"), "{text}");
+
+        card.handle_key(key(KeyCode::Enter));
+        card.paste("a custom answer");
+        let text = screen(&card, 50, 6);
+        assert!(text.contains("› a custom answer"), "{text}");
     }
 
     #[test]
@@ -791,27 +841,23 @@ mod tests {
 
     #[test]
     fn option_descriptions_wrap_under_the_label() {
-        let q = question(
-            "q1",
-            &[(
-                "Right-rail tabs",
-                Some(
-                    "Tabs inside the right rail (sidebar) to switch between the todo panel, \
-                     fleet/agents view, and the log tail without leaving the layout.",
-                ),
-            )],
-            false,
-        );
+        let description = "Tabs inside the right rail (sidebar) to switch between the todo panel, \
+                           fleet/agents view, and the log tail without leaving the layout.";
+        let q = question("q1", &[("Right-rail tabs", Some(description))], false);
         let mut wrap_card = card();
         wrap_card.show(q);
         let text = screen(&wrap_card, 80, 24);
+        let wrapped: Vec<_> = text
+            .lines()
+            .filter_map(|line| line.strip_prefix("│       ")?.strip_suffix('│'))
+            .map(str::trim_end)
+            .filter(|line| !line.is_empty())
+            .collect();
         assert!(
-            text.contains("1. Right-rail tabs")
-                && text.contains("todo panel")
-                && text.contains("log tail")
-                && !text.contains("fleet/a…"),
+            text.contains("1. Right-rail tabs") && wrapped.len() > 1,
             "description should wrap instead of cutting with …:\n{text}"
         );
+        assert_eq!(wrapped.join(" "), description);
         // Control characters in a description become dots and still wrap.
         let q = question(
             "q2",

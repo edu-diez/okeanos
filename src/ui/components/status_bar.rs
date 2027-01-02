@@ -524,7 +524,7 @@ impl StatusBar {
         true
     }
 
-    fn close_popups(&mut self) {
+    pub(in crate::ui) fn close_popups(&mut self) {
         self.mcp_open = false;
         self.context_open = false;
     }

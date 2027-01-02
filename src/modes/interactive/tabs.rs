@@ -1320,15 +1320,21 @@ mod tests {
 
     #[tokio::test]
     async fn background_question_keeps_its_own_answer_route() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use okeanos::events::{Answer, Question, QuestionOption};
+
         let root = tempfile::tempdir().unwrap();
         let (mut one, mut app) = fixture(root.path(), "one", None);
-        #[allow(unused_mut)]
-        let (mut two, mut second_app) = fixture(root.path(), "two", None);
+        let (mut two, second_app) = fixture(root.path(), "two", None);
+        app.input_composer.set_input("unsent draft");
         app.event_tx
-            .send(Event::Question(okeanos::events::Question {
+            .send(Event::Question(Question {
                 id: "q-one".into(),
                 question: "Continue?".into(),
-                options: Vec::new(),
+                options: vec![QuestionOption {
+                    label: "Yes".into(),
+                    description: None,
+                }],
                 allow_free_text: true,
             }))
             .unwrap();
@@ -1356,19 +1362,50 @@ mod tests {
                 .input_composer
                 .is_showing_question()
         );
-        app.answer_tx
-            .send(okeanos::events::Answer::text("q-two", "two"))
-            .await
+        app.event_tx
+            .send(Event::Question(Question {
+                id: "q-two".into(),
+                question: "Which option?".into(),
+                options: vec![
+                    QuestionOption {
+                        label: "First".into(),
+                        description: None,
+                    },
+                    QuestionOption {
+                        label: "Second".into(),
+                        description: None,
+                    },
+                ],
+                allow_free_text: false,
+            }))
             .unwrap();
-        assert_eq!(answer_two.try_recv().unwrap().id, "q-two");
+        app.process_pending().await;
+        for code in [KeyCode::Down, KeyCode::Enter] {
+            app.handle_key(KeyEvent::new(code, KeyModifiers::NONE))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            answer_two.try_recv().unwrap(),
+            Answer::choice("q-two", 1, "Second")
+        );
         assert!(answer_one.try_recv().is_err());
         select(&mut sessions, &mut app, &mut active, 0).unwrap();
         assert!(app.input_composer.is_showing_question());
-        app.answer_tx
-            .send(okeanos::events::Answer::text("q-one", "one"))
+        for code in [KeyCode::End, KeyCode::Enter, KeyCode::Char('é')] {
+            app.handle_key(KeyEvent::new(code, KeyModifiers::NONE))
+                .await
+                .unwrap();
+        }
+        app.handle_paste(" one\ntwo");
+        app.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
             .await
             .unwrap();
-        assert_eq!(answer_one.try_recv().unwrap().id, "q-one");
+        assert_eq!(
+            answer_one.try_recv().unwrap(),
+            Answer::text("q-one", "é one two")
+        );
+        assert_eq!(app.input_composer.get_input(), "unsent draft");
     }
 
     #[tokio::test]

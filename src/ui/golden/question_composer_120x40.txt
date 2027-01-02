@@ -7,16 +7,12 @@
 ▎   Session log                                                                           │
                                                                                           │
     Each event is appended as one JSONL line:                                             │
+                                                                                          │ Agents ────────────────────
+    • Message and ToolCall events                                                         │ No active sub-agents
+    • todo and plan state                                                                 │
                                                                                           │
-    • Message and ToolCall events                                                         │
-    • todo and plan state                                                                 │ Agents ────────────────────
-                                                                                          │ No active sub-agents
                                                                                    rust   │
-      session.append(&event)?;                                                            │
-                                                                                          │
-                                                                                          │
-                                                                                          │
-                                                                                          │ Logs [All] ────────────────
+      session.append(&event)?;                                                            │ Logs [All] ────────────────
                                                                                           │   ℹ 09:41:00 session
                                                                                           │              started
                                                                                           │   · 09:41:01 loaded
@@ -29,12 +25,16 @@
                                                                                           │
                                                                                           │
                                                                                           │
-                                                                                          │
-                                                                                          │
-                                                                                          │
-                                                                                          │
 
 ╭ Question ────────────────────────────────────────────────────────────────────────────────────────────────────────────╮
-│Which database should the service use?                                                                                │
-╰──────────────────────────────────────────────────────────────────────────────────────────────────────────────────────╯
+│                                                                                                                      │
+│  Which database should the service use?                                                                              │
+│                                                                                                                      │
+│  ▸ 1. SQLite                                                                                                         │
+│       embedded, zero setup                                                                                           │
+│    2. Postgres                                                                                                       │
+│       hosted, concurrent writers                                                                                     │
+│    3. Other…                                                                                                         │
+│                                                                                                                      │
+╰────────────────────────────────────────────────────────────────────── ↑/↓ or 1-3 choose · Enter confirm · Esc cancel ╯
  demo-model    tier mid    ~18.4K (14%) ▰▱▱▱▱   ~$0.01

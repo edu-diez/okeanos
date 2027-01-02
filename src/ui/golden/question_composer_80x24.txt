@@ -1,24 +1,24 @@
  ◆ okeanos                                                        interactive ●
-
-  ▌ Where is the session log written?
-
-  ● Let me check the session module.
-    │ ▶ ✓ read src/session.rs · 12ms
-▎   Session log
-
-    Each event is appended as one JSONL line:
-
-    • Message and ToolCall events
-    • todo and plan state
-
-                                                                         rust
-      session.append(&event)?;
-
-
-
-
+▎   Session log                                                                │
+                                                                               │
+    Each event is appended as one JSONL line:                                  │
+                                                                               ▐
+    • Message and ToolCall events                                              ▐
+    • todo and plan state                                                      ▐
+                                                                               ▐
+                                                                         rust  ▐
+      session.append(&event)?;                                                 ▐
+                                                                               ▐
 
 ╭ Question ────────────────────────────────────────────────────────────────────╮
-│Which database should the service use?                                        │
-╰──────────────────────────────────────────────────────────────────────────────╯
+│                                                                              │
+│  Which database should the service use?                                      │
+│                                                                              │
+│  ▸ 1. SQLite                                                                 │
+│       embedded, zero setup                                                   │
+│    2. Postgres                                                               │
+│       hosted, concurrent writers                                             │
+│    3. Other…                                                                 │
+│                                                                              │
+╰────────────────────────────── ↑/↓ or 1-3 choose · Enter confirm · Esc cancel ╯
  demo-model    tier mid    ~18.4K (14%)   ~$0.01
