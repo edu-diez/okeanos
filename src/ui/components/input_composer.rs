@@ -5,6 +5,8 @@
 //! Slash commands inline: a lone `/word` (`/undo`, `/redo`, `/help`, `/provider`, …) runs the
 //! command instead of being sent to the model.
 
+use super::QuestionCard;
+use crate::events::Question;
 use crate::model::ImagePart;
 use crate::ui::components::command_palette::CommandAction;
 use crate::ui::project::ProjectInfo;
@@ -222,6 +224,7 @@ pub struct InputComposer {
     next_image_marker: usize,
     /// Folder and branch shown in the top border; nothing when the name is empty.
     project: ProjectInfo,
+    pub(in crate::ui) question_card: QuestionCard,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -244,6 +247,7 @@ impl InputComposer {
             last_key_at: None,
             area: RRect::default(),
             text_area: RRect::default(),
+            question_card: QuestionCard::new(theme.clone()),
             theme,
             reduced_motion,
             visible: true,
@@ -307,6 +311,7 @@ impl InputComposer {
     /// Set the theme (for runtime theme switching).
     pub fn set_theme(&mut self, theme: Arc<Theme>) {
         self.reduced_motion = theme.reduced_motion.enabled;
+        self.question_card.set_theme(theme.clone());
         self.theme = theme;
     }
 
@@ -320,15 +325,45 @@ impl InputComposer {
         self.on_submit = Some(tx);
     }
 
+    /// Take the submit channel (for swapping between tabs).
+    pub fn take_on_submit(&mut self) -> Option<mpsc::Sender<ComposerSubmission>> {
+        self.on_submit.take()
+    }
+
+    /// Restore the submit channel (for swapping between tabs).
+    pub fn restore_on_submit(&mut self, tx: Option<mpsc::Sender<ComposerSubmission>>) {
+        self.on_submit = tx;
+    }
+
     /// Set the channel that receives prompts submitted while a turn runs.
     pub fn on_queue(&mut self, tx: mpsc::Sender<ComposerSubmission>) {
         self.on_queue = Some(tx);
+    }
+
+    /// Take the queue channel (for swapping between tabs).
+    pub fn take_on_queue(&mut self) -> Option<mpsc::Sender<ComposerSubmission>> {
+        self.on_queue.take()
+    }
+
+    /// Restore the queue channel (for swapping between tabs).
+    pub fn restore_on_queue(&mut self, tx: Option<mpsc::Sender<ComposerSubmission>>) {
+        self.on_queue = tx;
     }
 
     /// Set the channel that receives messages for the running turn (steering). With it,
     /// `Enter` during a turn steers and `Alt+Enter` queues; without it `Enter` queues.
     pub fn on_steer(&mut self, tx: mpsc::Sender<String>) {
         self.on_steer = Some(tx);
+    }
+
+    /// Take the steer channel (for swapping between tabs).
+    pub fn take_on_steer(&mut self) -> Option<mpsc::Sender<String>> {
+        self.on_steer.take()
+    }
+
+    /// Restore the steer channel (for swapping between tabs).
+    pub fn restore_on_steer(&mut self, tx: Option<mpsc::Sender<String>>) {
+        self.on_steer = tx;
     }
 
     /// Set how many prompts are queued, for the hint row and the queue cap.
@@ -340,6 +375,48 @@ impl InputComposer {
     /// the cap.
     pub fn set_steering(&mut self, steering: usize) {
         self.steering = steering;
+    }
+
+    /// Set the channel that receives `/commands` typed into the composer.
+    pub fn on_command(&mut self, tx: mpsc::Sender<CommandAction>) {
+        self.on_command = Some(tx);
+    }
+
+    /// Take the command channel (for swapping between tabs).
+    pub fn take_on_command(&mut self) -> Option<mpsc::Sender<CommandAction>> {
+        self.on_command.take()
+    }
+
+    /// Restore the command channel (for swapping between tabs).
+    pub fn restore_on_command(&mut self, tx: Option<mpsc::Sender<CommandAction>>) {
+        self.on_command = tx;
+    }
+
+    /// Swap the composer state (draft text, question mode, etc.) with another composer,
+    /// preserving the channel references.
+    pub fn swap_state(&mut self, other: &mut Self) {
+        let self_on_submit = self.on_submit.take();
+        let self_on_queue = self.on_queue.take();
+        let self_on_steer = self.on_steer.take();
+        let self_on_command = self.on_command.take();
+
+        let other_on_submit = other.on_submit.take();
+        let other_on_queue = other.on_queue.take();
+        let other_on_steer = other.on_steer.take();
+        let other_on_command = other.on_command.take();
+
+        // Swap all state
+        std::mem::swap(self, other);
+
+        self.on_submit = self_on_submit;
+        self.on_queue = self_on_queue;
+        self.on_steer = self_on_steer;
+        self.on_command = self_on_command;
+
+        other.on_submit = other_on_submit;
+        other.on_queue = other_on_queue;
+        other.on_steer = other_on_steer;
+        other.on_command = other_on_command;
     }
 
     /// Replace the input with `text` (the user takes a queued prompt back to edit it).
@@ -392,11 +469,6 @@ impl InputComposer {
             .max()
             .unwrap_or(0)
             + 1;
-    }
-
-    /// Set the channel that receives `/commands` typed into the composer.
-    pub fn on_command(&mut self, tx: mpsc::Sender<CommandAction>) {
-        self.on_command = Some(tx);
     }
 
     /// Set the placeholder text.
@@ -452,6 +524,19 @@ impl InputComposer {
     /// Show a message in the hint row until the next key.
     pub fn set_error(&mut self, error: String) {
         self.status = ComposerStatus::Error(error);
+    }
+
+    pub fn show_question(&mut self, question: Question) {
+        self.dragging = false;
+        self.question_card.show(question);
+    }
+
+    pub fn hide_question(&mut self) {
+        self.question_card.dismiss_all();
+    }
+
+    pub fn is_showing_question(&self) -> bool {
+        self.question_card.is_visible()
     }
 
     /// Get the current input as a single string.
@@ -734,6 +819,10 @@ impl InputComposer {
     /// Insert pasted text at the cursor, replacing any selection. Line endings are
     /// normalized, tabs become two spaces and other control characters are dropped.
     pub fn paste(&mut self, text: &str) {
+        if self.is_showing_question() {
+            self.question_card.paste(text);
+            return;
+        }
         let text: String = text
             .replace("\r\n", "\n")
             .replace('\r', "\n")
@@ -1133,6 +1222,12 @@ impl InputComposer {
         self.visual_rows().len().clamp(1, MAX_ROWS) as u16 + 2
     }
 
+    pub(in crate::ui) fn required_height_for(&self, width: u16) -> u16 {
+        self.question_card
+            .required_height(width)
+            .unwrap_or_else(|| self.required_height())
+    }
+
     /// Build the styled spans of one visual row (chars `row.start..row.end` of its line).
     /// The cursor is drawn over the character it is on (or a blank cell at the end of the
     /// line) so it never shifts the text, which keeps screen columns and text columns
@@ -1248,6 +1343,12 @@ impl InputComposer {
         if !self.visible {
             self.area = RRect::default();
             self.text_area = RRect::default();
+            return;
+        }
+        if self.is_showing_question() {
+            self.area = RRect::default();
+            self.text_area = RRect::default();
+            self.question_card.render(area, buf);
             return;
         }
 

@@ -7,8 +7,8 @@
 use super::components::test_util::{assert_golden, buffer_text};
 use super::components::{
     AgentReportViewer, ApprovalModal, CommandPalette, ConfigModal, ConversationPane, FleetView,
-    Header, InputComposer, LogTailPanel, ModelPicker, QuestionCard, ReasoningPicker,
-    SessionsPicker, StatusBar, TierPicker, TodoPanel, WelcomeScreen,
+    Header, InputComposer, LogTailPanel, ModelPicker, ReasoningPicker, SessionsPicker, StatusBar,
+    TierPicker, TodoPanel, WelcomeScreen,
 };
 use super::layout::LayoutRects;
 use super::project::ProjectInfo;
@@ -44,7 +44,6 @@ struct Scene {
     status: StatusBar,
     composer: InputComposer,
     approval: ApprovalModal,
-    question: QuestionCard,
     palette: CommandPalette,
     welcome: WelcomeScreen,
     report_viewer: AgentReportViewer,
@@ -81,7 +80,6 @@ impl Scene {
             status: StatusBar::new(theme.clone()),
             composer,
             approval: ApprovalModal::new(theme.clone()),
-            question: QuestionCard::new(theme.clone()),
             palette: CommandPalette::new(theme.clone(), true),
             welcome: WelcomeScreen::new(theme.clone(), "0.0.0".into()),
             report_viewer: AgentReportViewer::new(theme.clone()),
@@ -115,7 +113,7 @@ impl Scene {
             Overlay::None | Overlay::Welcome => {}
             Overlay::Approval => scene.approval.show(approval_request()),
             Overlay::Palette => scene.palette.show(),
-            Overlay::Question => scene.question.show(question()),
+            Overlay::Question => scene.composer.show_question(question()),
             Overlay::AgentReport => {
                 scene
                     .fleet
@@ -221,7 +219,6 @@ impl Scene {
                     &mut self.status,
                     &mut self.logs,
                     &self.approval,
-                    &self.question,
                     &self.palette,
                     &mut self.composer,
                     &self.welcome,
@@ -326,7 +323,7 @@ fn golden_command_palette() {
 
 #[test]
 fn golden_question_card() {
-    check("question", Overlay::Question, false);
+    check("question_composer", Overlay::Question, true);
 }
 
 #[test]

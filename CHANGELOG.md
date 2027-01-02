@@ -6,6 +6,9 @@ Milestone-level detail (scope, acceptance criteria) lives in [docs/roadmap.md](d
 
 ## [Unreleased]
 
+### Fixed
+- Questions in the input composer now show their options and answer field, accept keyboard and mouse selection, and keep the unsent prompt intact.
+
 ## [0.54.2]
 
 ### Fixed

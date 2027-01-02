@@ -814,7 +814,6 @@ async fn pump_ui(
     }
     let welcome_screen = &tui_app.welcome_screen;
     let approval_modal = &tui_app.approval_modal;
-    let question_card = &tui_app.question_card;
     let command_palette = &tui_app.command_palette;
 
     tui_app.terminal.draw(|frame| {
@@ -828,7 +827,6 @@ async fn pump_ui(
             &mut tui_app.status_bar,
             &mut tui_app.log_tail,
             approval_modal,
-            question_card,
             command_palette,
             &mut tui_app.input_composer,
             welcome_screen,
